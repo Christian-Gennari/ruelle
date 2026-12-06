@@ -1,0 +1,10 @@
+.claude/worktrees/
+target/
+/out/
+*.tgz
+*.tar.gz
+*.img
+*.raw
+__pycache__/
+.ruelle-keys/
+.ruelle-device.env

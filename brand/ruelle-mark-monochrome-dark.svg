@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">Ruelle mark</title>
+  <path d="M 290 764 L 290 510 A 232 234 0 0 1 716 381 L 587 448 A 106 108 0 0 0 394 510 L 394 764 Z" fill="#262523"/>
+  <circle cx="646" cy="676" r="88" fill="#262523"/>
+</svg>
