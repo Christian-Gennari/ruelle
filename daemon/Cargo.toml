@@ -1,0 +1,10 @@
+[package]
+name = "ruelled"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Ruelle local daemon for Nostos sync, Wi-Fi gating, and device control"
+
+[dependencies]
+ruelle-protocol = { path = "../protocol" }
+serde_json.workspace = true
