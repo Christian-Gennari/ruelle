@@ -1,6 +1,8 @@
 //! Hardware abstraction traits shared between real Kobo hardware and the
 //! local Simulated E-Ink Backend (`ruelle-sim`).
 
+pub mod kobo;
+
 use serde::{Deserialize, Serialize};
 
 /// Canonical Kobo device profiles supported by the simulator and hardware table.
@@ -147,6 +149,7 @@ pub trait HardwareControls {
     fn set_frontlight(&mut self, brightness_pct: u8, warmth_pct: u8);
     fn battery_percent(&self) -> u8;
     fn is_charging(&self) -> bool;
+    fn suspend(&mut self) {}
 }
 
 #[cfg(test)]
