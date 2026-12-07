@@ -76,8 +76,8 @@ Every highlight and margin note made on Ruelle maps 1-to-1 to Nostos's
     notes)
   - `content`: reader's written margin note in plain text / Markdown (may
     include `[[Topic]]` wikilinks; empty string for a highlight without a note)
-  - `highlight_colour`: Nostos pen name — `"amber"` | `"sage"` | `"blue"` |
-    `"rose"` | `null` (never a raw hex code; `null` renders as `amber`)
+  - `highlight_colour`: Nostos pen name — `"sage"` | `"amber"` | `"blue"` |
+    `"rose"` | `null` (never a raw hex code; `null` renders as `sage`)
   - `cfi_range`: EPUB CFI range string (e.g. `epubcfi(/6/4!/4/2,/1:0,/1:42)`)
   - `source_anchor_kind`: `"epub_cfi"` | `"pdf_page"` | `"unknown"`
   - `source_anchor_value`: start anchor (`cfi` or 1-based PDF page number)

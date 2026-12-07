@@ -87,7 +87,7 @@ fn run() -> Result<(), String> {
 
     // 6. Reader with Annotation Sheet visible
     shell.state.annotation_sheet_open = true;
-    shell.apply_action(Action::SelectPen(HighlightColour::Amber), &mut display);
+    shell.apply_action(Action::SelectPen(HighlightColour::Sage), &mut display);
     display.save_png(&out_dir.join("07-reader-annotation.png"))?;
 
     // 7. Topic Picker with live FTS5 prefix search & inline Create Topic

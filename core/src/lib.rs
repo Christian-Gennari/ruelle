@@ -114,6 +114,7 @@ pub struct AppState {
     pub selected_topic_id: Option<String>,
     pub highlights: Vec<Highlight>,
     pub active_highlight_index: Option<usize>,
+    pub active_pen: HighlightColour,
 
     // Reader sheets & overlays
     pub reader_overlay_open: bool,
@@ -258,6 +259,11 @@ impl AppState {
             .unwrap_or_else(|| "Not synced yet".into());
         let nostos_connected = store.get_kv("paired")?.as_deref() == Some("1");
         let auto_sync_progress = store.get_kv("auto_sync_progress")?.as_deref() != Some("0");
+        let active_pen = store
+            .get_kv("default_pen")?
+            .as_deref()
+            .map(HighlightColour::from_name)
+            .unwrap_or_default();
 
         let screen = if books.is_empty() && !nostos_connected {
             Screen::FirstRun
@@ -277,6 +283,7 @@ impl AppState {
             selected_topic_id: None,
             highlights,
             active_highlight_index: None,
+            active_pen,
             reader_overlay_open: false,
             toc_open: false,
             typography_sheet_open: false,
@@ -491,7 +498,7 @@ impl AppState {
                 1usize,
                 "nowhere either with more quiet or more freedom from trouble does a man retire than into his own soul",
                 "Direct echo of Montaigne's back shop — compare with [[Solitude]] and [[Stoicism]].",
-                HighlightColour::Amber,
+                HighlightColour::Sage,
                 vec!["t-stoicism", "t-solitude", "t-marcus"],
                 true,
             ),
@@ -501,7 +508,7 @@ impl AppState {
                 0usize,
                 "reserve a back shop all our own, entirely free",
                 "The exact metaphor behind a quiet reading alcove.",
-                HighlightColour::Sage,
+                HighlightColour::Amber,
                 vec!["t-solitude", "t-essays"],
                 true,
             ),
@@ -589,6 +596,7 @@ impl AppState {
             selected_topic_id: Some("t-solitude".into()),
             highlights,
             active_highlight_index: Some(0),
+            active_pen: HighlightColour::default(),
             reader_overlay_open: false,
             toc_open: false,
             typography_sheet_open: false,
@@ -1180,6 +1188,8 @@ impl AppState {
     }
 
     pub fn set_active_highlight_colour(&mut self, colour: HighlightColour) {
+        self.active_pen = colour;
+        let _ = self.store.set_kv("default_pen", colour.as_str());
         if let Some(idx) = self.active_highlight_index {
             if let Some(h) = self.highlights.get_mut(idx) {
                 h.colour = colour;
@@ -1281,6 +1291,20 @@ fn resolve_paragraph_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_highlight_pen_is_sage_and_persists_last_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        {
+            let mut state = AppState::open(&db, 1072, 1448).unwrap();
+            assert_eq!(state.active_pen, HighlightColour::Sage);
+            state.set_active_highlight_colour(HighlightColour::Amber);
+            assert_eq!(state.active_pen, HighlightColour::Amber);
+        }
+        let reloaded = AppState::open(&db, 1072, 1448).unwrap();
+        assert_eq!(reloaded.active_pen, HighlightColour::Amber);
+    }
 
     #[test]
     fn adding_highlight_links_existing_and_new_wikilink_topics_and_persists() {

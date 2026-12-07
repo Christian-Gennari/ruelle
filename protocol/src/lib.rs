@@ -13,19 +13,37 @@ use unicode_normalization::UnicodeNormalization;
 #[serde(rename_all = "lowercase")]
 pub enum HighlightColour {
     #[default]
-    Amber,
     Sage,
+    Amber,
     Blue,
     Rose,
 }
 
 impl HighlightColour {
-    pub const ALL: [Self; 4] = [Self::Amber, Self::Sage, Self::Blue, Self::Rose];
+    pub const ALL: [Self; 4] = [Self::Sage, Self::Amber, Self::Blue, Self::Rose];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sage => "sage",
+            Self::Amber => "amber",
+            Self::Blue => "blue",
+            Self::Rose => "rose",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Self {
+        match s {
+            "amber" => Self::Amber,
+            "blue" => Self::Blue,
+            "rose" => Self::Rose,
+            _ => Self::Sage,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Amber => "Amber",
             Self::Sage => "Sage",
+            Self::Amber => "Amber",
             Self::Blue => "Blue",
             Self::Rose => "Rose",
         }
@@ -465,6 +483,15 @@ mod tests {
         assert_eq!(seeds[0].color_key, "kind-1");
         assert_eq!(seeds[5].name, "Field");
         assert_eq!(seeds[5].color_key, "kind-6");
+    }
+
+    #[test]
+    fn highlight_colour_defaults_to_sage_matching_nostos() {
+        assert_eq!(HighlightColour::default(), HighlightColour::Sage);
+        assert_eq!(HighlightColour::ALL[0], HighlightColour::Sage);
+        assert_eq!(HighlightColour::from_name("sage"), HighlightColour::Sage);
+        assert_eq!(HighlightColour::from_name("amber"), HighlightColour::Amber);
+        assert_eq!(HighlightColour::from_name("unknown"), HighlightColour::Sage);
     }
 
     #[test]

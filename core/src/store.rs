@@ -267,7 +267,7 @@ impl RuelleStore {
                 kind TEXT NOT NULL DEFAULT 'note',
                 selected_text TEXT,
                 content TEXT NOT NULL DEFAULT '',
-                highlight_colour TEXT NOT NULL DEFAULT 'amber',
+                highlight_colour TEXT NOT NULL DEFAULT 'sage',
                 cfi_range TEXT,
                 source_anchor_kind TEXT NOT NULL DEFAULT 'unknown',
                 source_anchor_value TEXT,
@@ -1405,21 +1405,11 @@ fn row_to_annotation_no_topics(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stored
 }
 
 fn colour_to_str(c: HighlightColour) -> &'static str {
-    match c {
-        HighlightColour::Amber => "amber",
-        HighlightColour::Sage => "sage",
-        HighlightColour::Blue => "blue",
-        HighlightColour::Rose => "rose",
-    }
+    c.as_str()
 }
 
 fn str_to_colour(s: &str) -> HighlightColour {
-    match s {
-        "sage" => HighlightColour::Sage,
-        "blue" => HighlightColour::Blue,
-        "rose" => HighlightColour::Rose,
-        _ => HighlightColour::Amber,
-    }
+    HighlightColour::from_name(s)
 }
 
 fn note_kind_to_str(k: NoteKind) -> &'static str {

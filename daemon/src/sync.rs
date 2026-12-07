@@ -4,10 +4,9 @@
 use chrono::Utc;
 use ruelle_core::store::{RuelleStore, StoredAnnotation, StoredBook, StoredTopic};
 use ruelle_protocol::{
-    AnnotationsSyncRequest, AnnotationsSyncResponse, HighlightColour, LibraryBookDto,
-    LibrarySyncResponse, PairPollResponse, PairStartRequest, PairStartResponse, ProgressEntryDto,
-    ProgressSyncRequest, ProgressSyncResponse, SyncReason, SyncSummaryDto, TopicsSyncRequest,
-    TopicsSyncResponse,
+    AnnotationsSyncRequest, AnnotationsSyncResponse, LibraryBookDto, LibrarySyncResponse,
+    PairPollResponse, PairStartRequest, PairStartResponse, ProgressEntryDto, ProgressSyncRequest,
+    ProgressSyncResponse, SyncReason, SyncSummaryDto, TopicsSyncRequest, TopicsSyncResponse,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -329,7 +328,7 @@ impl SyncClient {
                 kind: dto.kind,
                 selected_text: dto.selected_text.clone(),
                 content: dto.content.clone(),
-                highlight_colour: dto.highlight_colour.unwrap_or(HighlightColour::Amber),
+                highlight_colour: dto.highlight_colour.unwrap_or_default(),
                 cfi_range: dto.cfi_range.clone(),
                 source_anchor_kind: dto.source_anchor_kind,
                 source_anchor_value: dto.source_anchor_value.clone(),
