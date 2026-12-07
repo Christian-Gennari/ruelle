@@ -1,10 +1,10 @@
-//! `ruelle-shell` binary entry point (runs on real ARMv7 Kobo hardware or
-//! headless smoke mode under `qemu-arm`).
+//! Ruelle OS on-device framebuffer shell (`ruelle-shell`).
 //!
-//! Strictly zero network I/O — all Nostos sync & system requests go to
+//! Runs directly on Kobo Linux (`/dev/fb0` + `/dev/input/event*` + frontlight
+//! sysfs) with zero network access — all sync & pairing is delegated to
 //! `ruelled` over a local Unix domain socket (`/tmp/ruelled.sock`).
 
-use ruelle_core::AppState;
+use ruelle_core::{AppState, Screen};
 use ruelle_platform::kobo::{detect, KoboControls, KoboDisplay, KoboInput};
 use ruelle_platform::{
     DeviceProfile, Display, DisplaySpec, HardwareButton, HardwareControls, InputEvent, Rect,
@@ -49,16 +49,23 @@ impl Display for HeadlessBuffer {
     }
 }
 
-fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Option<DaemonResponse> {
-    let mut stream = UnixStream::connect(socket).ok()?;
-    let encoded = serde_json::to_string(req).ok()?;
-    stream.write_all(encoded.as_bytes()).ok()?;
-    stream.write_all(b"\n").ok()?;
-    stream.flush().ok()?;
+fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("ruelled unreachable: {e}"))?;
+    let encoded = serde_json::to_string(req).map_err(|e| format!("encode error: {e}"))?;
+    stream
+        .write_all(encoded.as_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    stream
+        .write_all(b"\n")
+        .map_err(|e| format!("write newline error: {e}"))?;
+    stream.flush().map_err(|e| format!("flush error: {e}"))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    serde_json::from_str(line.trim()).ok()
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read error: {e}"))?;
+    serde_json::from_str(line.trim()).map_err(|e| format!("decode error: {e}"))
 }
 
 fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
@@ -109,9 +116,9 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
                         );
                     }
                     let _ = shell.state.store.checkpoint_and_integrity_check();
-                    shell.render(&mut display, RefreshMode::Full);
+                    shell.render_sleep_screen(&mut display);
                     controls.suspend();
-                    // Woke up from suspend-to-RAM: refresh battery & redraw page
+                    // Woke up from suspend-to-RAM: refresh battery & redraw active screen
                     shell.state.battery_percent = controls.battery_percent();
                     shell.render(&mut display, RefreshMode::Full);
                 }
@@ -123,27 +130,184 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
                                     controls.set_frontlight(brightness, warmth);
                                 }
                                 ShellSignal::RequestSync => {
-                                    if let Some(DaemonResponse::Ok {
-                                        sync: Some(summary),
-                                        ..
-                                    }) = send_daemon_ipc(
+                                    match send_daemon_ipc(
                                         &socket_path,
                                         &DaemonRequest::SyncNow {
                                             reason: SyncReason::Manual,
                                         },
                                     ) {
-                                        shell.state.sync_steps = summary.steps;
-                                        shell.state.last_sync_label = "Just now".into();
-                                        shell.render(&mut display, RefreshMode::Partial);
+                                        Ok(DaemonResponse::Ok {
+                                            sync: Some(summary),
+                                            message,
+                                            ..
+                                        }) => {
+                                            shell.state.sync_steps = summary.steps;
+                                            let _ = shell.state.reload_from_store();
+                                            shell.state.last_sync_label = "Just now".into();
+                                            shell.state.set_status(message);
+                                        }
+                                        Ok(DaemonResponse::Ok { message, .. }) => {
+                                            let _ = shell.state.reload_from_store();
+                                            shell.state.set_status(message);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell
+                                                .state
+                                                .set_status(format!("Sync failed: {message}"));
+                                        }
+                                        Err(e) => {
+                                            shell.state.set_status(format!("Sync error: {e}"));
+                                        }
                                     }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestStartPair {
+                                    server_url,
+                                    device_name,
+                                } => {
+                                    match send_daemon_ipc(
+                                        &socket_path,
+                                        &DaemonRequest::StartPair {
+                                            server_url,
+                                            device_name,
+                                        },
+                                    ) {
+                                        Ok(DaemonResponse::Ok {
+                                            pair: Some(pair), ..
+                                        }) => {
+                                            shell.state.pair_code = Some(pair.code);
+                                            shell.state.pair_id = Some(pair.pair_id);
+                                            shell.state.pair_status =
+                                                Some("Waiting for approval in Nostos…".into());
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell.state.pair_status = Some(message.clone());
+                                            shell
+                                                .state
+                                                .set_status(format!("Pairing failed: {message}"));
+                                        }
+                                        Ok(_) => {
+                                            shell.state.pair_status =
+                                                Some("Unexpected daemon response".into());
+                                        }
+                                        Err(e) => {
+                                            shell.state.pair_status = Some(e.clone());
+                                            shell.state.set_status(e);
+                                        }
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestPollPair {
+                                    server_url,
+                                    pair_id,
+                                } => {
+                                    match send_daemon_ipc(
+                                        &socket_path,
+                                        &DaemonRequest::PollPair {
+                                            server_url,
+                                            pair_id,
+                                        },
+                                    ) {
+                                        Ok(DaemonResponse::Ok {
+                                            pair_poll: Some(poll),
+                                            ..
+                                        }) => {
+                                            if poll.status == "approved" {
+                                                let _ = shell.state.reload_from_store();
+                                                shell.state.nostos_connected = true;
+                                                shell.state.pair_code = None;
+                                                shell.state.pair_id = None;
+                                                shell.state.pair_status = None;
+                                                shell.state.screen = Screen::Sync;
+                                                shell.state.set_status(
+                                                    "Paired with Nostos! Tap Sync Now to download your books & Topics.",
+                                                );
+                                            } else {
+                                                shell.state.pair_status = Some(format!(
+                                                    "Status: {} — tap Check Approval once approved",
+                                                    poll.status
+                                                ));
+                                            }
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell.state.pair_status = Some(message.clone());
+                                            shell.state.set_status(format!(
+                                                "Pair check failed: {message}"
+                                            ));
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            shell.state.pair_status = Some(e.clone());
+                                            shell.state.set_status(e);
+                                        }
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestUnpair => {
+                                    match send_daemon_ipc(&socket_path, &DaemonRequest::Unpair) {
+                                        Ok(DaemonResponse::Ok { message, .. }) => {
+                                            let _ = shell.state.reload_from_store();
+                                            shell.state.set_status(message);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell
+                                                .state
+                                                .set_status(format!("Unpair failed: {message}"));
+                                        }
+                                        Err(e) => shell.state.set_status(e),
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestUsbConnect => {
+                                    match send_daemon_ipc(&socket_path, &DaemonRequest::UsbConnect)
+                                    {
+                                        Ok(DaemonResponse::Ok { message, .. }) => {
+                                            let _ = shell.state.reload_from_store();
+                                            shell.state.set_status(message);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell.state.set_status(format!("USB error: {message}"));
+                                        }
+                                        Err(e) => shell.state.set_status(e),
+                                    }
+                                    shell.render(&mut display, RefreshMode::Full);
+                                }
+                                ShellSignal::RequestReindexBooks => {
+                                    match send_daemon_ipc(
+                                        &socket_path,
+                                        &DaemonRequest::ReindexBooks,
+                                    ) {
+                                        Ok(DaemonResponse::Ok { message, .. }) => {
+                                            let _ = shell.state.reload_from_store();
+                                            shell.state.set_status(message);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell
+                                                .state
+                                                .set_status(format!("Re-index failed: {message}"));
+                                        }
+                                        Err(e) => shell.state.set_status(e),
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestExportMarkdown => {
-                                    let _ = send_daemon_ipc(
+                                    match send_daemon_ipc(
                                         &socket_path,
                                         &DaemonRequest::ExportMarkdown {
                                             output_path: "/mnt/onboard/Ruelle-Highlights.md".into(),
                                         },
-                                    );
+                                    ) {
+                                        Ok(DaemonResponse::Ok { message, .. }) => {
+                                            shell.state.set_status(message);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell
+                                                .state
+                                                .set_status(format!("Export failed: {message}"));
+                                        }
+                                        Err(e) => shell.state.set_status(e),
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestRevertToNickel => {
                                     let _ = send_daemon_ipc(

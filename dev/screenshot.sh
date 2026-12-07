@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Render headless simulated e-ink screenshots for monochrome and color Kobo profiles.
 set -euo pipefail
 
-out_dir="${1:-out/screens}"
-mkdir -p "$out_dir"
+OUT_ROOT="${1:-out/screens}"
+rm -rf "$OUT_ROOT"
+mkdir -p "$OUT_ROOT"
 
-cargo run --quiet -p ruelle-sim -- --profile clara-bw --out-dir "$out_dir/clara-bw"
-cargo run --quiet -p ruelle-sim -- --profile libra-colour --out-dir "$out_dir/libra-colour"
+for profile in clara-bw libra-colour; do
+  cargo run --quiet -p ruelle-sim -- --profile "$profile" --out "$OUT_ROOT/$profile"
+done
 
-ls -lh "$out_dir/clara-bw" "$out_dir/libra-colour"
+echo "Screenshots written under $OUT_ROOT/{clara-bw,libra-colour}"

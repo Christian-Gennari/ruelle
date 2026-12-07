@@ -1,14 +1,22 @@
-//! Headless scripted e-ink simulator CLI (`ruelle-sim`).
-
-use std::path::PathBuf;
+//! `ruelle-sim` CLI: renders the Ruelle OS visual tour across Kobo device
+//! profiles (`clara-bw`, `libra-2`, `libra-colour`, `elipsa-2e`) for fast
+//! headless verification & screenshot inspection.
 
 use ruelle_core::AppState;
 use ruelle_platform::{DeviceProfile, InputEvent, RefreshMode};
 use ruelle_protocol::HighlightColour;
 use ruelle_shell::{Action, FontPack, Shell};
 use ruelle_sim::SimDisplay;
+use std::path::PathBuf;
 
-fn main() -> Result<(), String> {
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("ruelle-sim error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut profile = DeviceProfile::ClaraBw;
     let mut out_dir = PathBuf::from("out/screens/clara-bw");
@@ -16,78 +24,102 @@ fn main() -> Result<(), String> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--profile" if i + 1 < args.len() => {
-                profile = DeviceProfile::from_slug(&args[i + 1])
-                    .ok_or_else(|| format!("unknown profile: {}", args[i + 1]))?;
-                i += 2;
+            "--profile" => {
+                i += 1;
+                let slug = args.get(i).ok_or("--profile requires a value")?;
+                profile = DeviceProfile::from_slug(slug)
+                    .ok_or_else(|| format!("unknown profile '{slug}'"))?;
             }
-            "--out-dir" if i + 1 < args.len() => {
-                out_dir = PathBuf::from(&args[i + 1]);
-                i += 2;
+            "--out" => {
+                i += 1;
+                out_dir = PathBuf::from(args.get(i).ok_or("--out requires a path")?);
             }
-            other => return Err(format!("unknown argument: {other}")),
+            "--version" | "-V" => {
+                println!("ruelle-sim {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            other => return Err(format!("unknown argument '{other}'")),
         }
+        i += 1;
     }
 
     let fonts = FontPack::load_default()?;
-    let mut shell = Shell::new(AppState::sample(), fonts);
     let mut display = SimDisplay::new(profile);
+    let mut shell = Shell::new(AppState::sample(), fonts);
 
-    // 1. First Run screen
+    // 1. First Run
     shell.render(&mut display, RefreshMode::Full);
     display.save_png(&out_dir.join("01-first-run.png"))?;
 
-    // 2. Tap through to Library
-    let (x, y) = shell
-        .hit_center(&Action::OpenLibrary)
-        .ok_or("missing Library hit target")?;
-    shell.handle_input(InputEvent::TouchUp { x, y }, &mut display);
-    display.save_png(&out_dir.join("02-library.png"))?;
+    // 1b. Pair with Nostos (active code view)
+    shell.apply_action(Action::OpenPair, &mut display);
+    shell.state.pair_code = Some("K7M-4QP".into());
+    shell.state.pair_id = Some("pair-sample".into());
+    shell.state.pair_status = Some("Waiting for approval in Nostos…".into());
+    shell.render(&mut display, RefreshMode::Partial);
+    display.save_png(&out_dir.join("02-pair.png"))?;
 
-    // 3. Tap Topics
+    // 2. Library
+    shell.apply_action(Action::OpenLibrary, &mut display);
+    display.save_png(&out_dir.join("03-library.png"))?;
+
+    // 3. Topics Index
     let (x, y) = shell
         .hit_center(&Action::OpenTopics)
         .ok_or("missing Topics hit target")?;
     shell.handle_input(InputEvent::TouchUp { x, y }, &mut display);
-    display.save_png(&out_dir.join("03-topics.png"))?;
+    display.save_png(&out_dir.join("04-topics.png"))?;
 
-    // 4. Open Solitude Topic Detail (cross-book highlights & margin notes)
+    // 4. Solitude Topic Detail (cross-book highlights & margin notes)
     let (x, y) = shell
         .hit_center(&Action::OpenTopicDetail("t-solitude".into()))
         .ok_or("missing Solitude topic row")?;
     shell.handle_input(InputEvent::TouchUp { x, y }, &mut display);
-    display.save_png(&out_dir.join("04-topic-detail.png"))?;
+    display.save_png(&out_dir.join("05-topic-detail.png"))?;
 
-    // 5. Open Meditations in Reader with Annotation Sheet visible
+    // 5. Reader clean page with non-blocking Nostos remote-progress sync banner
     shell.apply_action(Action::OpenLibrary, &mut display);
     let (x, y) = shell
         .hit_center(&Action::OpenBook(0))
         .ok_or("missing book 0")?;
     shell.handle_input(InputEvent::TouchUp { x, y }, &mut display);
+    display.save_png(&out_dir.join("06-reader-clean.png"))?;
+
+    // 6. Reader with Annotation Sheet visible
     shell.state.annotation_sheet_open = true;
     shell.apply_action(Action::SelectPen(HighlightColour::Amber), &mut display);
-    display.save_png(&out_dir.join("05-reader-annotation.png"))?;
+    display.save_png(&out_dir.join("07-reader-annotation.png"))?;
 
-    // 6. Topic Picker with live FTS5 prefix search & inline Create Topic
+    // 7. Topic Picker with live FTS5 prefix search & inline Create Topic
     shell.apply_action(Action::OpenTopicPicker, &mut display);
     for ch in "Inner".chars() {
         shell.apply_action(Action::KeyChar(ch), &mut display);
     }
-    display.save_png(&out_dir.join("06-topic-picker.png"))?;
+    display.save_png(&out_dir.join("08-topic-picker.png"))?;
 
-    // 7. Margin Note Composer with [[ inline Nostos Topic autocomplete
+    // 8. Margin Note Composer with [[ inline Nostos Topic autocomplete
     shell.apply_action(Action::CloseTopicPicker, &mut display);
     shell.apply_action(Action::OpenNoteComposer, &mut display);
     shell.state.note_draft = "Echoes Montaigne's back shop — tie to [[So".into();
     shell.render(&mut display, RefreshMode::Partial);
-    display.save_png(&out_dir.join("07-note-composer.png"))?;
+    display.save_png(&out_dir.join("09-note-composer.png"))?;
 
-    // 8. Settings screen (Nostos pairing, Auto-progress sync, Frontlight, Export, Revert)
+    // 9. Settings screen (Nostos pairing, Auto-progress sync, Frontlight, USB, Export, Revert)
     shell.apply_action(Action::OpenSettings, &mut display);
-    display.save_png(&out_dir.join("08-settings.png"))?;
+    display.save_png(&out_dir.join("10-settings.png"))?;
+
+    // 10. Sleep screen (full refresh before suspend)
+    shell.render_sleep_screen(&mut display);
+    display.save_png(&out_dir.join("11-sleep.png"))?;
+
+    // 11. Empty Library cold-start view
+    let empty_fonts = FontPack::load_default()?;
+    let mut empty_shell = Shell::new(AppState::empty_offline(), empty_fonts);
+    empty_shell.apply_action(Action::OpenLibrary, &mut display);
+    display.save_png(&out_dir.join("12-empty-library.png"))?;
 
     println!(
-        "ruelle-sim [{}] rendered 8 screens to {} (full={}, partial={}, fast={})",
+        "ruelle-sim [{}] rendered 12 screens to {} (full={}, partial={}, fast={})",
         profile.slug(),
         out_dir.display(),
         display.metrics.full_count,

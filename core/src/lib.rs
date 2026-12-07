@@ -20,6 +20,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     FirstRun,
+    Pair,
     Library,
     Topics,
     TopicDetail,
@@ -141,6 +142,19 @@ pub struct AppState {
     pub revert_confirmation_armed: bool,
     pub viewport_w: u32,
     pub viewport_h: u32,
+
+    // Pagination, keyboard modes, pairing flow & status feedback
+    pub library_page: usize,
+    pub topics_page: usize,
+    pub topic_detail_page: usize,
+    pub kbd_shift: bool,
+    pub kbd_symbols: bool,
+    pub status_banner: Option<String>,
+    pub pair_code: Option<String>,
+    pub pair_id: Option<String>,
+    pub pair_status: Option<String>,
+    pub pair_editing_url: bool,
+    pub remote_progress_dismissed_books: Vec<String>,
 }
 
 impl AppState {
@@ -214,16 +228,21 @@ impl AppState {
         let stored_anns = store.list_all_annotations()?;
         let highlights: Vec<Highlight> = stored_anns
             .into_iter()
-            .map(|a| Highlight {
-                id: a.note_id,
-                book_id: a.book_id,
-                paragraph_index: 0,
-                selected_text: a.selected_text.unwrap_or_default(),
-                note: a.content,
-                colour: a.highlight_colour,
-                cfi_range: a.cfi_range,
-                topic_ids: a.topic_ids,
-                synced: !a.dirty,
+            .map(|a| {
+                let selected = a.selected_text.unwrap_or_default();
+                let para_idx =
+                    resolve_paragraph_index(&books, &a.book_id, a.cfi_range.as_deref(), &selected);
+                Highlight {
+                    id: a.note_id,
+                    book_id: a.book_id,
+                    paragraph_index: para_idx,
+                    selected_text: selected,
+                    note: a.content,
+                    colour: a.highlight_colour,
+                    cfi_range: a.cfi_range,
+                    topic_ids: a.topic_ids,
+                    synced: !a.dirty,
+                }
             })
             .collect();
 
@@ -279,7 +298,25 @@ impl AppState {
             revert_confirmation_armed: false,
             viewport_w,
             viewport_h,
+            library_page: 0,
+            topics_page: 0,
+            topic_detail_page: 0,
+            kbd_shift: false,
+            kbd_symbols: false,
+            status_banner: None,
+            pair_code: None,
+            pair_id: None,
+            pair_status: None,
+            pair_editing_url: false,
+            remote_progress_dismissed_books: Vec::new(),
         })
+    }
+
+    /// Empty, unpaired offline state backed by an in-memory SQLite store.
+    /// Useful for testing and verifying cold-start / empty-library UX.
+    pub fn empty_offline() -> Self {
+        let store = RuelleStore::open_in_memory().expect("in-memory sqlite");
+        Self::from_store(store, 1072, 1448).expect("hydrate empty store")
     }
 
     /// Rich offline sample state backed by a live in-memory SQLite + FTS5 store,
@@ -578,6 +615,17 @@ impl AppState {
             revert_confirmation_armed: false,
             viewport_w: 1072,
             viewport_h: 1448,
+            library_page: 0,
+            topics_page: 0,
+            topic_detail_page: 0,
+            kbd_shift: false,
+            kbd_symbols: false,
+            status_banner: None,
+            pair_code: None,
+            pair_id: None,
+            pair_status: None,
+            pair_editing_url: false,
+            remote_progress_dismissed_books: Vec::new(),
         }
     }
 
@@ -646,8 +694,188 @@ impl AppState {
         self.highlights.iter().filter(|h| !h.synced).count()
     }
 
-    pub fn active_book(&self) -> &Book {
-        &self.books[self.active_book_index]
+    pub fn active_book(&self) -> Option<&Book> {
+        self.books.get(self.active_book_index)
+    }
+
+    pub fn set_status(&mut self, message: impl Into<String>) {
+        self.status_banner = Some(message.into());
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status_banner = None;
+    }
+
+    pub fn toggle_auto_sync_progress(&mut self) {
+        self.auto_sync_progress = !self.auto_sync_progress;
+        let _ = self.store.set_kv(
+            "auto_sync_progress",
+            if self.auto_sync_progress { "1" } else { "0" },
+        );
+    }
+
+    pub fn set_nostos_server_url(&mut self, url: String) {
+        self.nostos_server_url = url;
+        let _ = self.store.set_kv("server_url", &self.nostos_server_url);
+    }
+
+    /// Re-hydrate books, topics, highlights, and Nostos pairing/sync metadata
+    /// from SQLite after an out-of-process `ruelled` sync, USB session, or re-index.
+    pub fn reload_from_store(&mut self) -> store::Result<()> {
+        let prev_book_id = self.active_book().map(|b| b.id.clone());
+        let prev_hl_id = self
+            .active_highlight_index
+            .and_then(|i| self.highlights.get(i))
+            .map(|h| h.id.clone());
+
+        self.topic_kinds = self.store.list_topic_kinds()?;
+        self.topics = self
+            .store
+            .list_topics(None)?
+            .into_iter()
+            .map(|t| Topic {
+                id: t.topic_id,
+                name: t.name,
+                normalized_name: t.normalized_name,
+                kind_id: t.kind_id,
+                description: t.description,
+            })
+            .collect();
+
+        let stored_books = self.store.list_books()?;
+        let mut books = Vec::new();
+        for sb in stored_books {
+            let doc = sb
+                .file_path
+                .as_deref()
+                .and_then(|p| BookDocument::open(p).ok())
+                .unwrap_or_else(|| {
+                    BookDocument::from_paragraphs(
+                        sb.title.clone(),
+                        sb.author.clone(),
+                        sb.title.clone(),
+                        vec![format!(
+                            "Book '{}' by {} is indexed from Nostos. Tap Sync to download the full file.",
+                            sb.title, sb.author
+                        )],
+                    )
+                });
+            let prog = self.store.get_progress(&sb.id)?;
+            let mut book = Book {
+                id: sb.id,
+                title: sb.title,
+                author: sb.author,
+                format: if sb.format == "pdf" {
+                    BookFormat::Pdf
+                } else {
+                    BookFormat::Epub
+                },
+                file_path: sb.file_path,
+                percent: prog.as_ref().map(|p| p.percent).unwrap_or(0),
+                current_page: prog.as_ref().map(|p| p.page_index).unwrap_or(0),
+                total_pages: 1,
+                chapter_title: String::new(),
+                remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
+                remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
+                document: doc,
+                pages: Vec::new(),
+            };
+            book.repaginate(self.viewport_w, self.viewport_h, &self.typography);
+            books.push(book);
+        }
+        self.books = books;
+
+        let stored_anns = self.store.list_all_annotations()?;
+        self.highlights = stored_anns
+            .into_iter()
+            .map(|a| {
+                let selected = a.selected_text.unwrap_or_default();
+                let para_idx = resolve_paragraph_index(
+                    &self.books,
+                    &a.book_id,
+                    a.cfi_range.as_deref(),
+                    &selected,
+                );
+                Highlight {
+                    id: a.note_id,
+                    book_id: a.book_id,
+                    paragraph_index: para_idx,
+                    selected_text: selected,
+                    note: a.content,
+                    colour: a.highlight_colour,
+                    cfi_range: a.cfi_range,
+                    topic_ids: a.topic_ids,
+                    synced: !a.dirty,
+                }
+            })
+            .collect();
+
+        if let Some(url) = self.store.get_kv("server_url")? {
+            if !url.trim().is_empty() {
+                self.nostos_server_url = url;
+            }
+        }
+        if let Some(last) = self.store.get_kv("last_sync_at")? {
+            self.last_sync_label = last;
+        }
+        self.nostos_connected = self.store.get_kv("paired")?.as_deref() == Some("1");
+        self.auto_sync_progress = self.store.get_kv("auto_sync_progress")?.as_deref() != Some("0");
+
+        self.active_book_index = prev_book_id
+            .and_then(|id| self.books.iter().position(|b| b.id == id))
+            .unwrap_or(0);
+        self.active_highlight_index =
+            prev_hl_id.and_then(|id| self.highlights.iter().position(|h| h.id == id));
+        if self.books.is_empty() && self.screen == Screen::Reader {
+            self.screen = Screen::Library;
+        }
+        Ok(())
+    }
+
+    /// Jump straight to a highlight's book and page and open its Annotation Sheet.
+    pub fn open_highlight(&mut self, highlight_idx: usize) -> bool {
+        let Some(hl) = self.highlights.get(highlight_idx).cloned() else {
+            return false;
+        };
+        let Some(book_idx) = self.books.iter().position(|b| b.id == hl.book_id) else {
+            return false;
+        };
+        self.active_book_index = book_idx;
+        if let Some(book) = self.books.get_mut(book_idx) {
+            if let Some(page_idx) = book.pages.iter().position(|p| {
+                p.paragraphs
+                    .iter()
+                    .any(|pp| pp.paragraph_index == hl.paragraph_index)
+            }) {
+                book.current_page = page_idx;
+                book.chapter_title = book.pages[page_idx].chapter_title.clone();
+            }
+        }
+        self.active_highlight_index = Some(highlight_idx);
+        self.screen = Screen::Reader;
+        self.reader_overlay_open = false;
+        self.toc_open = false;
+        self.typography_sheet_open = false;
+        self.highlights_panel_open = false;
+        self.annotation_sheet_open = true;
+        true
+    }
+
+    pub fn dismiss_remote_progress_for_active_book(&mut self) {
+        if let Some(book) = self.books.get(self.active_book_index) {
+            if !self.remote_progress_dismissed_books.contains(&book.id) {
+                self.remote_progress_dismissed_books.push(book.id.clone());
+            }
+        }
+    }
+
+    pub fn should_show_remote_progress_banner(&self) -> Option<u8> {
+        let book = self.active_book()?;
+        if self.remote_progress_dismissed_books.contains(&book.id) {
+            return None;
+        }
+        let remote = book.remote_percent?;
+        (remote > book.percent).then_some(remote)
     }
 
     pub fn open_book(&mut self, idx: usize) {
@@ -1004,6 +1232,36 @@ impl AppState {
     }
 }
 
+fn resolve_paragraph_index(
+    books: &[Book],
+    book_id: &str,
+    cfi_range: Option<&str>,
+    selected_text: &str,
+) -> usize {
+    if let Some(book) = books.iter().find(|b| b.id == book_id) {
+        if !selected_text.trim().is_empty() {
+            for ch in &book.document.chapters {
+                if let Some(pos) = ch
+                    .paragraphs
+                    .iter()
+                    .position(|p| p.contains(selected_text.trim()))
+                {
+                    return pos;
+                }
+            }
+        }
+    }
+    if let Some(cfi) = cfi_range {
+        if let Some(after) = cfi.split("!/4/").nth(1) {
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(step) = digits.parse::<usize>() {
+                return (step / 2).saturating_sub(1);
+            }
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1062,5 +1320,68 @@ mod tests {
         state.insert_wikilink_completion("Solitude");
         assert_eq!(state.note_draft, "Compare with [[Solitude]] ");
         assert!(state.wikilink_autocomplete().is_none());
+    }
+
+    #[test]
+    fn empty_library_is_safe_and_starts_on_first_run() {
+        let mut state = AppState::empty_offline();
+        assert_eq!(state.screen, Screen::FirstRun);
+        assert!(state.active_book().is_none());
+        assert!(!state.next_page());
+        assert!(!state.prev_page());
+        assert!(state.should_show_remote_progress_banner().is_none());
+    }
+
+    #[test]
+    fn reload_from_store_hydrates_newly_added_books_and_topics() {
+        let mut state = AppState::empty_offline();
+        assert!(state.books.is_empty());
+
+        state
+            .store
+            .upsert_book(&StoredBook {
+                id: "b-new".into(),
+                title: "Walden".into(),
+                author: "Henry David Thoreau".into(),
+                format: "epub".into(),
+                file_path: None,
+                file_sha256: "sha-walden".into(),
+                file_size: 42_000,
+                cover_sha256: None,
+                shelf_tags: vec![],
+                reading_status: "unread".into(),
+                updated_at: "2026-12-07T00:00:00Z".into(),
+                deleted: false,
+            })
+            .unwrap();
+        state.store.set_kv("paired", "1").unwrap();
+        state.reload_from_store().unwrap();
+
+        assert!(state.nostos_connected);
+        assert_eq!(state.books.len(), 1);
+        assert_eq!(state.books[0].title, "Walden");
+    }
+
+    #[test]
+    fn open_highlight_jumps_to_book_and_opens_annotation_sheet() {
+        let mut state = AppState::sample();
+        state.screen = Screen::TopicDetail;
+        state.annotation_sheet_open = false;
+
+        // h-2 belongs to Essays (book index 1)
+        assert!(state.open_highlight(1));
+        assert_eq!(state.screen, Screen::Reader);
+        assert_eq!(state.active_book().unwrap().id, "b-essays");
+        assert_eq!(state.active_highlight_index, Some(1));
+        assert!(state.annotation_sheet_open);
+    }
+
+    #[test]
+    fn dismiss_remote_progress_hides_banner() {
+        let mut state = AppState::sample();
+        state.open_book(0);
+        assert_eq!(state.should_show_remote_progress_banner(), Some(44));
+        state.dismiss_remote_progress_for_active_book();
+        assert_eq!(state.should_show_remote_progress_banner(), None);
     }
 }
