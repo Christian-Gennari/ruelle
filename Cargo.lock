@@ -805,6 +805,7 @@ dependencies = [
 name = "ruelle-platform"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
 ]
 
@@ -825,6 +826,7 @@ dependencies = [
  "ruelle-core",
  "ruelle-platform",
  "ruelle-protocol",
+ "serde_json",
  "tiny-skia",
 ]
 
