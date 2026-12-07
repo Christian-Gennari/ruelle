@@ -1,0 +1,619 @@
+//! Nostos sync engine (`ruelled`), token security, resumable book download,
+//! and strict Wi-Fi radio gating.
+
+use chrono::Utc;
+use ruelle_core::store::{RuelleStore, StoredAnnotation, StoredBook, StoredTopic};
+use ruelle_protocol::{
+    AnnotationsSyncRequest, AnnotationsSyncResponse, HighlightColour, LibraryBookDto,
+    LibrarySyncResponse, PairPollResponse, PairStartRequest, PairStartResponse, ProgressEntryDto,
+    ProgressSyncRequest, ProgressSyncResponse, SyncReason, SyncSummaryDto, TopicsSyncRequest,
+    TopicsSyncResponse,
+};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug)]
+pub enum SyncError {
+    Http(String),
+    Io(std::io::Error),
+    Store(ruelle_core::store::StoreError),
+    Radio(String),
+    NotPaired,
+    IntegrityMismatch { expected: String, actual: String },
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(e) => write!(f, "http error: {e}"),
+            Self::Io(e) => write!(f, "io error: {e}"),
+            Self::Store(e) => write!(f, "store error: {e}"),
+            Self::Radio(e) => write!(f, "radio error: {e}"),
+            Self::NotPaired => write!(f, "device is not paired with Nostos"),
+            Self::IntegrityMismatch { expected, actual } => {
+                write!(f, "sha256 mismatch (expected {expected}, got {actual})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<std::io::Error> for SyncError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<ruelle_core::store::StoreError> for SyncError {
+    fn from(value: ruelle_core::store::StoreError) -> Self {
+        Self::Store(value)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, SyncError>;
+
+/// Abstracts Kobo Wi-Fi power-on / power-off so every sync window is strictly
+/// bounded and testable.
+pub trait RadioGate {
+    fn power_on(&mut self) -> std::result::Result<(), String>;
+    fn power_off(&mut self) -> std::result::Result<(), String>;
+}
+
+/// No-op radio gate used on desktop / tests / USBNet dev links.
+#[derive(Default)]
+pub struct NoopRadioGate;
+
+impl RadioGate for NoopRadioGate {
+    fn power_on(&mut self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn power_off(&mut self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+/// RAII guard guaranteeing `RadioGate::power_off()` runs whenever a sync
+/// session exits (normal return or error).
+struct RadioGuard<'a, R: RadioGate> {
+    gate: &'a mut R,
+}
+
+impl<'a, R: RadioGate> RadioGuard<'a, R> {
+    fn acquire(gate: &'a mut R) -> Result<Self> {
+        gate.power_on().map_err(SyncError::Radio)?;
+        Ok(Self { gate })
+    }
+}
+
+impl<R: RadioGate> Drop for RadioGuard<'_, R> {
+    fn drop(&mut self) {
+        let _ = self.gate.power_off();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonPaths {
+    pub data_dir: PathBuf,
+    pub books_dir: PathBuf,
+}
+
+impl DaemonPaths {
+    pub fn token_path(&self) -> PathBuf {
+        self.data_dir.join("auth.token")
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("ruelle.db")
+    }
+}
+
+pub struct SyncClient {
+    agent: ureq::Agent,
+    paths: DaemonPaths,
+}
+
+impl SyncClient {
+    pub fn new(paths: DaemonPaths) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(30))
+            .user_agent(concat!("RuelleOS/", env!("CARGO_PKG_VERSION")))
+            .build();
+        Self { agent, paths }
+    }
+
+    fn api_url(server_url: &str, suffix: &str) -> String {
+        let base = server_url.trim_end_matches('/');
+        if base.ends_with("/ruelle/v1") {
+            format!("{base}{suffix}")
+        } else {
+            format!("{base}/ruelle/v1{suffix}")
+        }
+    }
+
+    pub fn save_token(&self, token: &str) -> Result<()> {
+        fs::create_dir_all(&self.paths.data_dir)?;
+        let path = self.paths.token_path();
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    pub fn load_token(&self) -> Result<Option<String>> {
+        let path = self.paths.token_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(path)?;
+        let trimmed = raw.trim().to_string();
+        Ok((!trimmed.is_empty()).then_some(trimmed))
+    }
+
+    pub fn unpair(&self, store: &RuelleStore) -> Result<()> {
+        let path = self.paths.token_path();
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        store.set_kv("paired", "0")?;
+        store.delete_kv("server_cert_sha256")?;
+        Ok(())
+    }
+
+    /// Step 1 of Carrel/Ruelle pairing: request short pairing code.
+    pub fn start_pair<R: RadioGate>(
+        &self,
+        radio: &mut R,
+        server_url: &str,
+        device_name: &str,
+        device_pubkey: &str,
+    ) -> Result<PairStartResponse> {
+        let _guard = RadioGuard::acquire(radio)?;
+        let url = Self::api_url(server_url, "/pair/start");
+        let req = PairStartRequest {
+            device_name: device_name.to_string(),
+            device_pubkey: device_pubkey.to_string(),
+        };
+        let resp: PairStartResponse = self
+            .agent
+            .post(&url)
+            .send_json(&req)
+            .map_err(|e| SyncError::Http(e.to_string()))?
+            .into_json()
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+        Ok(resp)
+    }
+
+    /// Step 2 of pairing: poll until approved, then save bearer token (`0600`)
+    /// and server metadata into `RuelleStore`.
+    pub fn poll_pair<R: RadioGate>(
+        &self,
+        radio: &mut R,
+        store: &RuelleStore,
+        server_url: &str,
+        device_name: &str,
+        pair_id: &str,
+    ) -> Result<PairPollResponse> {
+        let _guard = RadioGuard::acquire(radio)?;
+        let url = Self::api_url(server_url, &format!("/pair/{pair_id}"));
+        let resp: PairPollResponse = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(|e| SyncError::Http(e.to_string()))?
+            .into_json()
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+
+        if resp.status == "approved" {
+            if let Some(ref token) = resp.token {
+                self.save_token(token)?;
+                store.set_kv("server_url", server_url.trim_end_matches('/'))?;
+                store.set_kv("device_name", device_name)?;
+                store.set_kv("paired", "1")?;
+                if let Some(ref cert) = resp.server_cert_sha256 {
+                    store.set_kv("server_cert_sha256", cert)?;
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Run a full or fast-path Nostos sync cycle inside a strict `RadioGuard`:
+    /// 1. `POST /topics/sync` (remaps local UUIDs before annotations push)
+    /// 2. `POST /annotations/sync` (highlights, passages, margin notes & topic links)
+    /// 3. `POST /progress/sync` (automatic two-way reading progress)
+    /// 4. `GET /library` + optional resumable book downloads (for `Manual` / `DownloadBook`)
+    pub fn sync_all<R: RadioGate>(
+        &self,
+        radio: &mut R,
+        store: &RuelleStore,
+        reason: SyncReason,
+    ) -> Result<SyncSummaryDto> {
+        let token = self.load_token()?.ok_or(SyncError::NotPaired)?;
+        let server_url = store.get_kv("server_url")?.ok_or(SyncError::NotPaired)?;
+        let auth = format!("Bearer {token}");
+
+        let _guard = RadioGuard::acquire(radio)?;
+        let mut steps = vec!["Wi-Fi connected".to_string()];
+
+        // 1. Topics & TopicKinds
+        let dirty_topics = store.dirty_topics()?;
+        let topics_req = TopicsSyncRequest {
+            since: store.get_kv("topics_cursor")?,
+            kinds_cursor: store.get_kv("kinds_cursor")?,
+            topics_upserted: dirty_topics.iter().map(StoredTopic::to_dto).collect(),
+        };
+        let topics_resp: TopicsSyncResponse = self
+            .agent
+            .post(&Self::api_url(&server_url, "/topics/sync"))
+            .set("Authorization", &auth)
+            .send_json(&topics_req)
+            .map_err(|e| SyncError::Http(e.to_string()))?
+            .into_json()
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+
+        if !topics_resp.topic_kinds.is_empty() {
+            store.upsert_topic_kinds(&topics_resp.topic_kinds)?;
+        }
+
+        // Apply remapped IDs FIRST so annotation_topics point to canonical Nostos UUIDs!
+        for (local_id, canonical_id) in &topics_resp.remapped_ids {
+            store.remap_topic_id(local_id, canonical_id)?;
+        }
+        for remote_topic in &topics_resp.topics {
+            store.upsert_topic(&StoredTopic {
+                topic_id: remote_topic.topic_id.clone(),
+                name: remote_topic.name.clone(),
+                normalized_name: remote_topic.normalized_name.clone(),
+                description: remote_topic.description.clone(),
+                kind_id: remote_topic.kind_id.clone(),
+                kind_source: remote_topic.kind_source,
+                updated_at: remote_topic.updated_at.clone(),
+                deleted: remote_topic.deleted,
+                dirty: false,
+            })?;
+        }
+        let pushed_topic_ids: Vec<String> = dirty_topics
+            .iter()
+            .map(|t| {
+                topics_resp
+                    .remapped_ids
+                    .get(&t.topic_id)
+                    .cloned()
+                    .unwrap_or_else(|| t.topic_id.clone())
+            })
+            .collect();
+        store.mark_topics_synced(&pushed_topic_ids)?;
+        store.set_kv("topics_cursor", &topics_resp.cursor)?;
+        if let Some(ref kc) = topics_resp.kinds_cursor {
+            store.set_kv("kinds_cursor", kc)?;
+        }
+        steps.push(format!(
+            "Synced {} Nostos topics ({} remapped)",
+            topics_resp.topics.len(),
+            topics_resp.remapped_ids.len()
+        ));
+
+        // 2. Highlights, Passages & Margin Notes
+        let dirty_anns = store.dirty_annotations()?;
+        let anns_pushed = dirty_anns.len();
+        let anns_req = AnnotationsSyncRequest {
+            since: store.get_kv("annotations_cursor")?,
+            annotations: dirty_anns.iter().map(StoredAnnotation::to_dto).collect(),
+        };
+        let anns_resp: AnnotationsSyncResponse = self
+            .agent
+            .post(&Self::api_url(&server_url, "/annotations/sync"))
+            .set("Authorization", &auth)
+            .send_json(&anns_req)
+            .map_err(|e| SyncError::Http(e.to_string()))?
+            .into_json()
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+
+        for dto in &anns_resp.annotations {
+            store.upsert_annotation(&StoredAnnotation {
+                note_id: dto.note_id.clone(),
+                book_id: dto.book_id.clone(),
+                kind: dto.kind,
+                selected_text: dto.selected_text.clone(),
+                content: dto.content.clone(),
+                highlight_colour: dto.highlight_colour.unwrap_or(HighlightColour::Amber),
+                cfi_range: dto.cfi_range.clone(),
+                source_anchor_kind: dto.source_anchor_kind,
+                source_anchor_value: dto.source_anchor_value.clone(),
+                context_before: dto.context_before.clone(),
+                context_after: dto.context_after.clone(),
+                passage_title: dto.passage_title.clone(),
+                passage_end: dto.passage_end.clone(),
+                topic_ids: dto.topic_ids.clone(),
+                created_at: dto.created_at.clone(),
+                updated_at: dto.updated_at.clone(),
+                base_updated_at: Some(dto.updated_at.clone()),
+                deleted_at: dto.deleted_at.clone(),
+                dirty: false,
+            })?;
+        }
+        let pushed_note_ids: Vec<String> = dirty_anns.into_iter().map(|a| a.note_id).collect();
+        store.mark_annotations_synced(&pushed_note_ids)?;
+        store.set_kv("annotations_cursor", &anns_resp.cursor)?;
+        steps.push(format!(
+            "Synced highlights & margin notes ({anns_pushed} pushed, {} pulled)",
+            anns_resp.annotations.len()
+        ));
+
+        // 3. Automatic Two-Way Reading Progress
+        let dirty_prog = store.dirty_progress()?;
+        let progress_pushed = dirty_prog.len();
+        let entries: Vec<ProgressEntryDto> = dirty_prog
+            .iter()
+            .map(|p| {
+                let status = if p.percent >= 98 {
+                    "finished"
+                } else if p.percent > 0 || p.page_index > 0 {
+                    "reading"
+                } else {
+                    "unread"
+                };
+                ProgressEntryDto {
+                    book_id: p.book_id.clone(),
+                    locator: p.locator.clone(),
+                    percent: p.percent as f32,
+                    reading_status: Some(status.to_string()),
+                    updated_at: p.updated_at.clone(),
+                }
+            })
+            .collect();
+        let prog_req = ProgressSyncRequest {
+            since: store.get_kv("progress_cursor")?,
+            entries,
+        };
+        let prog_resp: ProgressSyncResponse = self
+            .agent
+            .post(&Self::api_url(&server_url, "/progress/sync"))
+            .set("Authorization", &auth)
+            .send_json(&prog_req)
+            .map_err(|e| SyncError::Http(e.to_string()))?
+            .into_json()
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+
+        for p in &dirty_prog {
+            store.mark_progress_synced(&p.book_id)?;
+        }
+        let mut progress_pulled = 0usize;
+        for remote in &prog_resp.entries {
+            let pct = remote.percent.round().clamp(0.0, 100.0) as u8;
+            if store.get_book(&remote.book_id)?.is_some()
+                && store.record_remote_progress(
+                    &remote.book_id,
+                    &remote.locator,
+                    pct,
+                    &remote.updated_at,
+                )?
+            {
+                progress_pulled += 1;
+            }
+        }
+        store.set_kv("progress_cursor", &prog_resp.cursor)?;
+        steps.push(format!(
+            "Synced reading progress ({progress_pushed} pushed, {progress_pulled} updated)"
+        ));
+
+        // 4. Library catalog & book downloads (full sync only; skip heavy file
+        // transfers on quick BookClosed / PreSleep auto-progress bursts)
+        let mut books_updated = 0usize;
+        let mut books_downloaded = 0usize;
+        if matches!(reason, SyncReason::Manual | SyncReason::DownloadBook) {
+            let lib_cursor = store.get_kv("library_cursor")?;
+            let lib_url = match lib_cursor {
+                Some(ref c) if !c.is_empty() => {
+                    Self::api_url(&server_url, &format!("/library?since={c}"))
+                }
+                _ => Self::api_url(&server_url, "/library"),
+            };
+            let lib_resp: LibrarySyncResponse = self
+                .agent
+                .get(&lib_url)
+                .set("Authorization", &auth)
+                .call()
+                .map_err(|e| SyncError::Http(e.to_string()))?
+                .into_json()
+                .map_err(|e| SyncError::Http(e.to_string()))?;
+
+            for b in &lib_resp.books {
+                let existing = store.get_book(&b.book_id)?;
+                let existing_path = existing.and_then(|e| e.file_path);
+                store.upsert_book(&StoredBook {
+                    id: b.book_id.clone(),
+                    title: b.title.clone(),
+                    author: b.author.clone(),
+                    format: b.format.clone(),
+                    file_path: existing_path.clone(),
+                    file_sha256: b.file_sha256.clone(),
+                    file_size: b.file_size,
+                    cover_sha256: b.cover_sha256.clone(),
+                    shelf_tags: b.shelf_tags.clone(),
+                    reading_status: b.reading_status.clone(),
+                    updated_at: b.updated_at.clone(),
+                    deleted: b.deleted,
+                })?;
+                books_updated += 1;
+
+                let should_download = !b.deleted
+                    && existing_path.is_none()
+                    && (b.reading_status == "reading"
+                        || b.shelf_tags.iter().any(|t| t.eq_ignore_ascii_case("kobo")));
+                if should_download {
+                    let saved = self.download_book_inner(&server_url, &auth, b)?;
+                    store.upsert_book(&StoredBook {
+                        id: b.book_id.clone(),
+                        title: b.title.clone(),
+                        author: b.author.clone(),
+                        format: b.format.clone(),
+                        file_path: Some(saved.to_string_lossy().into_owned()),
+                        file_sha256: b.file_sha256.clone(),
+                        file_size: b.file_size,
+                        cover_sha256: b.cover_sha256.clone(),
+                        shelf_tags: b.shelf_tags.clone(),
+                        reading_status: b.reading_status.clone(),
+                        updated_at: b.updated_at.clone(),
+                        deleted: false,
+                    })?;
+                    books_downloaded += 1;
+                }
+            }
+            store.set_kv("library_cursor", &lib_resp.cursor)?;
+            steps.push(format!(
+                "Synced library ({books_updated} books, {books_downloaded} downloaded)"
+            ));
+        }
+
+        store.set_kv("last_sync_at", &Utc::now().to_rfc3339())?;
+        steps.push("Wi-Fi powered off.".to_string());
+
+        Ok(SyncSummaryDto {
+            topics_pulled: topics_resp.topics.len(),
+            topics_remapped: topics_resp.remapped_ids.len(),
+            annotations_pushed: anns_pushed,
+            annotations_pulled: anns_resp.annotations.len(),
+            progress_pushed,
+            progress_pulled,
+            books_updated,
+            books_downloaded,
+            steps,
+        })
+    }
+
+    /// Download a single book by ID with HTTP `Range` resume and SHA-256 verification.
+    pub fn download_book<R: RadioGate>(
+        &self,
+        radio: &mut R,
+        store: &RuelleStore,
+        book_id: &str,
+    ) -> Result<PathBuf> {
+        let token = self.load_token()?.ok_or(SyncError::NotPaired)?;
+        let server_url = store.get_kv("server_url")?.ok_or(SyncError::NotPaired)?;
+        let book = store
+            .get_book(book_id)?
+            .ok_or_else(|| SyncError::Http(format!("book {book_id} not in local catalog")))?;
+        let auth = format!("Bearer {token}");
+
+        let _guard = RadioGuard::acquire(radio)?;
+        let dto = LibraryBookDto {
+            book_id: book.id.clone(),
+            title: book.title.clone(),
+            author: book.author.clone(),
+            format: book.format.clone(),
+            file_sha256: book.file_sha256.clone(),
+            file_size: book.file_size,
+            cover_sha256: book.cover_sha256.clone(),
+            shelf_tags: book.shelf_tags.clone(),
+            reading_status: book.reading_status.clone(),
+            updated_at: book.updated_at.clone(),
+            deleted: book.deleted,
+        };
+        let saved = self.download_book_inner(&server_url, &auth, &dto)?;
+        let mut updated = book;
+        updated.file_path = Some(saved.to_string_lossy().into_owned());
+        store.upsert_book(&updated)?;
+        Ok(saved)
+    }
+
+    fn download_book_inner(
+        &self,
+        server_url: &str,
+        auth: &str,
+        book: &LibraryBookDto,
+    ) -> Result<PathBuf> {
+        fs::create_dir_all(&self.paths.books_dir)?;
+        let ext = if book.format.eq_ignore_ascii_case("pdf") {
+            "pdf"
+        } else {
+            "epub"
+        };
+        let final_path = self.paths.books_dir.join(format!("{}.{ext}", book.book_id));
+        let part_path = self
+            .paths
+            .books_dir
+            .join(format!("{}.{ext}.part", book.book_id));
+
+        let existing_len = part_path.metadata().map(|m| m.len()).unwrap_or(0);
+        let url = Self::api_url(server_url, &format!("/books/{}/file", book.book_id));
+        let mut req = self.agent.get(&url).set("Authorization", auth);
+        if existing_len > 0 {
+            req = req.set("Range", &format!("bytes={existing_len}-"));
+        }
+
+        let resp = req.call().map_err(|e| SyncError::Http(e.to_string()))?;
+        let status = resp.status();
+        let append = status == 206 && existing_len > 0;
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(&part_path)?;
+
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 16384];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+        }
+        file.sync_all()?;
+        drop(file);
+
+        // Verify size & SHA-256 if specified by server before atomic rename.
+        if book.file_size > 0 {
+            let actual_len = part_path.metadata()?.len();
+            if actual_len < book.file_size {
+                return Err(SyncError::Http(format!(
+                    "truncated download: got {actual_len} of {} bytes",
+                    book.file_size
+                )));
+            }
+        }
+        if !book.file_sha256.is_empty() {
+            let actual = sha256_file(&part_path)?;
+            if !actual.eq_ignore_ascii_case(&book.file_sha256) {
+                let _ = fs::remove_file(&part_path);
+                return Err(SyncError::IntegrityMismatch {
+                    expected: book.file_sha256.clone(),
+                    actual,
+                });
+            }
+        }
+
+        fs::rename(&part_path, &final_path)?;
+        Ok(final_path)
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
