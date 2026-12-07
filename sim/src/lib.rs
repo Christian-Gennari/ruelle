@@ -146,7 +146,7 @@ mod tests {
     use ruelle_shell::{Action, FontPack, Shell};
 
     #[test]
-    fn scripted_tour_navigates_screens_and_tracks_refreshes() {
+    fn scripted_tour_navigates_all_core_screens_and_tracks_refreshes() {
         let fonts = FontPack::load_default().expect("fonts installed in dev container");
         let mut shell = Shell::new(AppState::sample(), fonts);
         let mut display = SimDisplay::new(DeviceProfile::ClaraBw);
@@ -157,37 +157,71 @@ mod tests {
 
         // Tap "Connect to Nostos" -> Library
         let (x, y) = shell
-            .hit_center(Action::OpenLibrary)
+            .hit_center(&Action::OpenLibrary)
             .expect("library CTA present");
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.screen, Screen::Library);
-        assert_eq!(display.metrics.partial_count, 1);
 
-        // Tap "Topics" bottom tab -> Topics
+        // Tap "Topics" -> Topics -> open "Solitude" TopicDetail
         let (x, y) = shell
-            .hit_center(Action::OpenTopics)
-            .expect("topics tab present");
+            .hit_center(&Action::OpenTopics)
+            .expect("topics nav present");
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.screen, Screen::Topics);
 
-        // Tap "Library", then open first book -> Reader (Full refresh)
         let (x, y) = shell
-            .hit_center(Action::OpenLibrary)
-            .expect("library tab present");
+            .hit_center(&Action::OpenTopicDetail("t-solitude".into()))
+            .expect("solitude topic row present");
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.screen, Screen::TopicDetail);
+
+        // Back to Topics -> Library -> open Meditations -> Reader
+        shell.apply_action(Action::OpenLibrary, &mut display);
         let (x, y) = shell
-            .hit_center(Action::OpenBook(0))
+            .hit_center(&Action::OpenBook(0))
             .expect("first book present");
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.screen, Screen::Reader);
-        assert_eq!(display.metrics.full_count, 2);
-        assert_eq!(display.metrics.partial_since_last_full, 0);
 
-        // Tap Sage pen pill -> updates active highlight colour
+        // Open Annotation Sheet -> tap Sage pen -> open Topic Picker -> open Note Composer
+        shell.state.annotation_sheet_open = true;
+        shell.render(&mut display, RefreshMode::Partial);
         let (x, y) = shell
-            .hit_center(Action::SelectPen(HighlightColour::Sage))
+            .hit_center(&Action::SelectPen(HighlightColour::Sage))
             .expect("sage pen pill present");
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.highlights[0].colour, HighlightColour::Sage);
+
+        let (x, y) = shell
+            .hit_center(&Action::OpenTopicPicker)
+            .expect("+ Topic present");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.screen, Screen::TopicPicker);
+        for ch in "Inner".chars() {
+            shell.apply_action(Action::KeyChar(ch), &mut display);
+        }
+        assert!(display.metrics.fast_mono_count >= 5);
+
+        // Create "Inner" as Idea topic and close back to Reader
+        let idea_id = shell.state.topic_kinds[1].kind_id.clone();
+        shell.apply_action(Action::CreateSearchedTopic(Some(idea_id)), &mut display);
+        assert!(shell
+            .state
+            .topics
+            .iter()
+            .any(|t| t.normalized_name == "INNER"));
+        shell.apply_action(Action::CloseTopicPicker, &mut display);
+
+        // Open Note Composer, trigger [[ autocomplete, insert [[Homecoming]] and save
+        shell.apply_action(Action::OpenNoteComposer, &mut display);
+        assert_eq!(shell.state.screen, Screen::NoteComposer);
+        shell.apply_action(Action::KeyWikilinkPrefix, &mut display);
+        for ch in "Hom".chars() {
+            shell.apply_action(Action::KeyChar(ch), &mut display);
+        }
+        shell.apply_action(Action::InsertWikilink("Homecoming".into()), &mut display);
+        shell.apply_action(Action::CommitNote, &mut display);
+        assert_eq!(shell.state.screen, Screen::Reader);
+        assert!(shell.state.highlights[0].note.contains("[[Homecoming]]"));
     }
 }

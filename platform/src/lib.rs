@@ -131,6 +131,7 @@ pub enum InputEvent {
     TouchMove { x: i32, y: i32 },
     TouchUp { x: i32, y: i32 },
     ButtonPress(HardwareButton),
+    KeyChar(char),
     CoverClosed,
     CoverOpened,
 }

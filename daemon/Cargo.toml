@@ -7,4 +7,3 @@ description = "Ruelle local daemon for Nostos sync, Wi-Fi gating, and device con
 
 [dependencies]
 ruelle-protocol = { path = "../protocol" }
-serde_json.workspace = true

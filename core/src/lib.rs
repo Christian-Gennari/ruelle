@@ -1,16 +1,42 @@
-//! Pure-Rust Ruelle domain state: library, reading state, highlights, margin
-//! notes, and Nostos topics / topic kinds. Zero display or OS dependencies.
+//! Pure-Rust Ruelle application state, durable SQLite store, and EPUB/PDF reader
+//! core. Decoupled from framebuffer / hardware drivers so every flow runs
+//! identically in the Simulated E-Ink Backend and on real Kobo devices.
 
+pub mod reader;
+pub mod store;
+
+use chrono::Utc;
+use reader::{BookDocument, BookFormat, Paginator, RenderedPage, TypographySettings};
 use ruelle_protocol::{
-    extract_wikilink_topics, normalize_topic_name, HighlightColour, TopicKindDto,
+    extract_wikilink_topics, normalize_topic_name, HighlightColour, NoteKind, SourceAnchorKind,
+    TopicKindDto,
 };
+use std::path::Path;
+use store::{
+    NewAnnotation, RuelleStore, StoredAnnotation, StoredBook, StoredProgress, StoredTopic,
+};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     FirstRun,
     Library,
     Topics,
+    TopicDetail,
     Reader,
+    TopicPicker,
+    NoteComposer,
+    Sync,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryFilter {
+    #[default]
+    All,
+    Reading,
+    Unread,
+    Highlights,
 }
 
 #[derive(Debug, Clone)]
@@ -18,11 +44,39 @@ pub struct Book {
     pub id: String,
     pub title: String,
     pub author: String,
+    pub format: BookFormat,
+    pub file_path: Option<String>,
     pub percent: u8,
-    pub current_page: u32,
-    pub total_pages: u32,
+    pub current_page: usize,
+    pub total_pages: usize,
     pub chapter_title: String,
-    pub paragraphs: Vec<String>,
+    pub remote_percent: Option<u8>,
+    pub remote_locator: Option<String>,
+    pub document: BookDocument,
+    pub pages: Vec<RenderedPage>,
+}
+
+impl Book {
+    pub fn repaginate(&mut self, width: u32, height: u32, typo: &TypographySettings) {
+        self.pages = Paginator::paginate(&self.document, width, height, typo);
+        self.total_pages = self.pages.len().max(1);
+        if self.current_page >= self.total_pages {
+            self.current_page = self.total_pages - 1;
+        }
+        if let Some(p) = self.pages.get(self.current_page) {
+            self.chapter_title = p.chapter_title.clone();
+        }
+    }
+
+    pub fn active_page(&self) -> Option<&RenderedPage> {
+        self.pages.get(self.current_page)
+    }
+
+    pub fn paragraphs(&self) -> Vec<String> {
+        self.active_page()
+            .map(|p| p.paragraphs.iter().map(|pp| pp.text.clone()).collect())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,182 +96,549 @@ pub struct Highlight {
     pub selected_text: String,
     pub note: String,
     pub colour: HighlightColour,
+    pub cfi_range: Option<String>,
     pub topic_ids: Vec<String>,
     pub synced: bool,
 }
 
-#[derive(Debug, Clone)]
 pub struct AppState {
+    pub store: RuelleStore,
     pub screen: Screen,
+    pub library_filter: LibraryFilter,
     pub books: Vec<Book>,
     pub active_book_index: usize,
     pub topic_kinds: Vec<TopicKindDto>,
     pub topics: Vec<Topic>,
     pub active_kind_filter: Option<String>,
+    pub selected_topic_id: Option<String>,
     pub highlights: Vec<Highlight>,
     pub active_highlight_index: Option<usize>,
+
+    // Reader sheets & overlays
+    pub reader_overlay_open: bool,
+    pub toc_open: bool,
+    pub typography_sheet_open: bool,
+    pub highlights_panel_open: bool,
+    pub annotation_sheet_open: bool,
+    pub typography: TypographySettings,
+
+    // Topic picker & margin note composer buffers
+    pub topic_search_query: String,
+    pub new_topic_kind_id: Option<String>,
+    pub note_draft: String,
+
+    // Sync, radio & device state
     pub battery_percent: u8,
+    pub frontlight_percent: u8,
+    pub warmth_percent: u8,
     pub nostos_connected: bool,
+    pub nostos_server_url: String,
+    pub device_name: String,
+    pub auto_sync_progress: bool,
+    pub last_sync_label: String,
+    pub sync_steps: Vec<String>,
+    pub wifi_active: bool,
+    pub revert_confirmation_armed: bool,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
 }
 
 impl AppState {
-    /// Rich literary sample state used by the e-ink simulator and UI tests.
-    pub fn sample() -> Self {
-        let topic_kinds = TopicKindDto::built_in_seeds();
-        let person_id = topic_kinds[0].kind_id.clone();
-        let idea_id = topic_kinds[1].kind_id.clone();
-        let place_id = topic_kinds[2].kind_id.clone();
-        let work_id = topic_kinds[3].kind_id.clone();
+    /// Open a persistent Ruelle SQLite store on disk and hydrate `AppState`.
+    pub fn open<P: AsRef<Path>>(
+        db_path: P,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> store::Result<Self> {
+        let store = RuelleStore::open(db_path)?;
+        Self::from_store(store, viewport_w, viewport_h)
+    }
 
-        let topics = vec![
-            Topic {
-                id: "t-stoicism".into(),
-                name: "Stoicism".into(),
-                normalized_name: normalize_topic_name("Stoicism"),
-                kind_id: Some(idea_id.clone()),
-                description: Some(
-                    "Attention to what lies within our own will, and equanimity toward what does not."
-                        .into(),
-                ),
-            },
-            Topic {
-                id: "t-homecoming".into(),
-                name: "Homecoming".into(),
-                normalized_name: normalize_topic_name("Homecoming"),
-                kind_id: Some(idea_id.clone()),
-                description: Some(
-                    "Nostos: returning to what endures after long wandering.".into(),
-                ),
-            },
-            Topic {
-                id: "t-marcus".into(),
-                name: "Marcus Aurelius".into(),
-                normalized_name: normalize_topic_name("Marcus Aurelius"),
-                kind_id: Some(person_id),
-                description: Some("Roman emperor and Stoic diarist (121–180 CE).".into()),
-            },
-            Topic {
-                id: "t-solitude".into(),
-                name: "Solitude".into(),
-                normalized_name: normalize_topic_name("Solitude"),
-                kind_id: Some(idea_id),
-                description: Some(
-                    "Montaigne's back shop of the mind: quiet space reserved for oneself.".into(),
-                ),
-            },
-            Topic {
-                id: "t-ithaca".into(),
-                name: "Ithaca".into(),
-                normalized_name: normalize_topic_name("Ithaca"),
-                kind_id: Some(place_id),
-                description: None,
-            },
-            Topic {
-                id: "t-essays".into(),
-                name: "Essais".into(),
-                normalized_name: normalize_topic_name("Essais"),
-                kind_id: Some(work_id),
-                description: None,
-            },
-        ];
+    pub fn from_store(store: RuelleStore, viewport_w: u32, viewport_h: u32) -> store::Result<Self> {
+        let typography = TypographySettings::default();
+        let topic_kinds = store.list_topic_kinds()?;
+        let stored_topics = store.list_topics(None)?;
+        let topics: Vec<Topic> = stored_topics
+            .into_iter()
+            .map(|t| Topic {
+                id: t.topic_id,
+                name: t.name,
+                normalized_name: t.normalized_name,
+                kind_id: t.kind_id,
+                description: t.description,
+            })
+            .collect();
 
-        let books = vec![
-            Book {
-                id: "b-meditations".into(),
-                title: "Meditations".into(),
-                author: "Marcus Aurelius".into(),
-                percent: 42,
-                current_page: 64,
-                total_pages: 152,
-                chapter_title: "Book IV — The Inner Citadel".into(),
-                paragraphs: vec![
-                    "Men seek retreats for themselves, houses in the country, sea-shores, and mountains; and thou too art wont to desire such things very much. But this is altogether a mark of the most common sort of men, for it is in thy power whenever thou shalt choose to retire into thyself.".into(),
-                    "For nowhere either with more quiet or more freedom from trouble does a man retire than into his own soul, particularly when he has within him such thoughts that by looking into them he is immediately in perfect tranquillity.".into(),
-                    "Constantly then give to thyself this retreat, and renew thyself; and let thy principles be brief and fundamental, which, as soon as thou shalt recur to them, will be sufficient to cleanse the soul completely.".into(),
-                ],
-            },
-            Book {
-                id: "b-essays".into(),
-                title: "Complete Essays".into(),
-                author: "Michel de Montaigne".into(),
-                percent: 18,
-                current_page: 112,
-                total_pages: 620,
-                chapter_title: "I.39 — Of Solitude".into(),
-                paragraphs: vec![
-                    "We must reserve a back shop all our own, entirely free, in which to establish our real liberty and our principal retreat and solitude.".into(),
-                ],
-            },
-            Book {
-                id: "b-odyssey".into(),
-                title: "The Odyssey".into(),
-                author: "Homer".into(),
-                percent: 76,
-                current_page: 318,
-                total_pages: 418,
-                chapter_title: "Book XIII — Return to Ithaca".into(),
-                paragraphs: vec![
-                    "Tell me, Muse, of the man of many turns, who wandered far and wide after he had sacked the sacred citadel of Troy.".into(),
-                ],
-            },
-            Book {
-                id: "b-notes-on-craft".into(),
-                title: "The Elements of Typographic Style".into(),
-                author: "Robert Bringhurst".into(),
-                percent: 100,
-                current_page: 398,
-                total_pages: 398,
-                chapter_title: "Chapter 2 — Rhythm & Proportion".into(),
-                paragraphs: vec![
-                    "Typography exists to honor content.".into(),
-                ],
-            },
-        ];
+        let stored_books = store.list_books()?;
+        let mut books = Vec::new();
+        for sb in stored_books {
+            let doc = sb
+                .file_path
+                .as_deref()
+                .and_then(|p| BookDocument::open(p).ok())
+                .unwrap_or_else(|| {
+                    BookDocument::from_paragraphs(
+                        sb.title.clone(),
+                        sb.author.clone(),
+                        sb.title.clone(),
+                        vec![format!(
+                            "Book '{}' by {} is indexed from Nostos. Tap Sync to download the full file.",
+                            sb.title, sb.author
+                        )],
+                    )
+                });
+            let prog = store.get_progress(&sb.id)?;
+            let mut book = Book {
+                id: sb.id,
+                title: sb.title,
+                author: sb.author,
+                format: if sb.format == "pdf" {
+                    BookFormat::Pdf
+                } else {
+                    BookFormat::Epub
+                },
+                file_path: sb.file_path,
+                percent: prog.as_ref().map(|p| p.percent).unwrap_or(0),
+                current_page: prog.as_ref().map(|p| p.page_index).unwrap_or(0),
+                total_pages: 1,
+                chapter_title: String::new(),
+                remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
+                remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
+                document: doc,
+                pages: Vec::new(),
+            };
+            book.repaginate(viewport_w, viewport_h, &typography);
+            books.push(book);
+        }
 
-        let highlights = vec![
-            Highlight {
-                id: "h-1".into(),
-                book_id: "b-meditations".into(),
-                paragraph_index: 1,
-                selected_text: "nowhere either with more quiet or more freedom from trouble does a man retire than into his own soul".into(),
-                note: "Direct echo of Montaigne's back shop — compare with [[Solitude]] and [[Stoicism]].".into(),
-                colour: HighlightColour::Amber,
-                topic_ids: vec!["t-stoicism".into(), "t-solitude".into(), "t-marcus".into()],
-                synced: false,
-            },
-            Highlight {
-                id: "h-2".into(),
-                book_id: "b-essays".into(),
+        let stored_anns = store.list_all_annotations()?;
+        let highlights: Vec<Highlight> = stored_anns
+            .into_iter()
+            .map(|a| Highlight {
+                id: a.note_id,
+                book_id: a.book_id,
                 paragraph_index: 0,
-                selected_text: "reserve a back shop all our own, entirely free".into(),
-                note: "The exact metaphor behind a quiet reading alcove.".into(),
-                colour: HighlightColour::Sage,
-                topic_ids: vec!["t-solitude".into(), "t-essays".into()],
-                synced: false,
-            },
-            Highlight {
-                id: "h-3".into(),
-                book_id: "b-odyssey".into(),
-                paragraph_index: 0,
-                selected_text: "the man of many turns, who wandered far and wide".into(),
-                note: "Root of Nostos — returning home changed.".into(),
-                colour: HighlightColour::Blue,
-                topic_ids: vec!["t-homecoming".into(), "t-ithaca".into()],
-                synced: true,
-            },
-        ];
+                selected_text: a.selected_text.unwrap_or_default(),
+                note: a.content,
+                colour: a.highlight_colour,
+                cfi_range: a.cfi_range,
+                topic_ids: a.topic_ids,
+                synced: !a.dirty,
+            })
+            .collect();
 
-        Self {
-            screen: Screen::FirstRun,
+        let server_url = store
+            .get_kv("server_url")?
+            .unwrap_or_else(|| "https://app.nostos.page".into());
+        let device_name = store
+            .get_kv("device_name")?
+            .unwrap_or_else(|| "Kobo Ruelle".into());
+        let last_sync_label = store
+            .get_kv("last_sync_at")?
+            .unwrap_or_else(|| "Not synced yet".into());
+        let nostos_connected = store.get_kv("paired")?.as_deref() == Some("1");
+        let auto_sync_progress = store.get_kv("auto_sync_progress")?.as_deref() != Some("0");
+
+        let screen = if books.is_empty() && !nostos_connected {
+            Screen::FirstRun
+        } else {
+            Screen::Library
+        };
+
+        Ok(Self {
+            store,
+            screen,
+            library_filter: LibraryFilter::All,
             books,
             active_book_index: 0,
             topic_kinds,
             topics,
             active_kind_filter: None,
+            selected_topic_id: None,
+            highlights,
+            active_highlight_index: None,
+            reader_overlay_open: false,
+            toc_open: false,
+            typography_sheet_open: false,
+            highlights_panel_open: false,
+            annotation_sheet_open: false,
+            typography,
+            topic_search_query: String::new(),
+            new_topic_kind_id: None,
+            note_draft: String::new(),
+            battery_percent: 84,
+            frontlight_percent: 35,
+            warmth_percent: 40,
+            nostos_connected,
+            nostos_server_url: server_url,
+            device_name,
+            auto_sync_progress,
+            last_sync_label,
+            sync_steps: Vec::new(),
+            wifi_active: false,
+            revert_confirmation_armed: false,
+            viewport_w,
+            viewport_h,
+        })
+    }
+
+    /// Rich offline sample state backed by a live in-memory SQLite + FTS5 store,
+    /// used by the simulator and unit tests.
+    pub fn sample() -> Self {
+        let store = RuelleStore::open_in_memory().expect("in-memory sqlite");
+        let kinds = store.list_topic_kinds().expect("seeded topic kinds");
+        let person_id = kinds[0].kind_id.clone();
+        let idea_id = kinds[1].kind_id.clone();
+        let place_id = kinds[2].kind_id.clone();
+        let work_id = kinds[3].kind_id.clone();
+
+        let seed_topics = [
+            (
+                "t-stoicism",
+                "Stoicism",
+                Some(idea_id.clone()),
+                Some("Hellenistic school focused on virtue, stillness, and agency."),
+            ),
+            (
+                "t-marcus",
+                "Marcus Aurelius",
+                Some(person_id.clone()),
+                Some("Roman emperor and author of the Meditations."),
+            ),
+            (
+                "t-homecoming",
+                "Homecoming",
+                Some(idea_id.clone()),
+                Some("Nostos — returning home changed by the voyage."),
+            ),
+            (
+                "t-solitude",
+                "Solitude",
+                Some(idea_id.clone()),
+                Some("Montaigne's back shop of the mind: quiet space reserved for oneself."),
+            ),
+            ("t-ithaca", "Ithaca", Some(place_id.clone()), None),
+            ("t-essays", "Essais", Some(work_id.clone()), None),
+        ];
+
+        for (id, name, kid, desc) in seed_topics {
+            store
+                .upsert_topic(&StoredTopic {
+                    topic_id: id.into(),
+                    name: name.into(),
+                    normalized_name: normalize_topic_name(name),
+                    description: desc.map(str::to_string),
+                    kind_id: kid,
+                    kind_source: Some(ruelle_protocol::TopicKindSource::Reader),
+                    updated_at: "2026-12-06T10:00:00Z".into(),
+                    deleted: false,
+                    dirty: false,
+                })
+                .expect("seed topic");
+        }
+
+        let meditations_doc = BookDocument::from_paragraphs(
+            "Meditations",
+            "Marcus Aurelius",
+            "Book IV — The Inner Citadel",
+            vec![
+                "Men seek retreats for themselves, houses in the country, sea-shores, and mountains; and thou too art wont to desire such things very much. But this is altogether a mark of the most common sort of men, for it is in thy power whenever thou shalt choose to retire into thyself.".into(),
+                "For nowhere either with more quiet or more freedom from trouble does a man retire than into his own soul, particularly when he has within him such thoughts that by looking into them he is immediately in perfect tranquillity.".into(),
+                "Constantly then give to thyself this retreat, and renew thyself; and let thy principles be brief and fundamental, which, as soon as thou shalt recur to them, will be sufficient to cleanse the soul completely.".into(),
+                "Remember how long thou hast been putting off these things, and how often thou hast received an opportunity from the gods, and yet dost not use it. Thou must now at last perceive of what universe thou art a part.".into(),
+            ],
+        );
+
+        let essays_doc = BookDocument::from_paragraphs(
+            "Essays",
+            "Michel de Montaigne",
+            "Of Solitude",
+            vec![
+                "We must reserve a back shop all our own, entirely free, in which to establish our real liberty and our principal retreat and solitude.".into(),
+                "Here our ordinary conversation must be between us and ourselves, and so private that no outside association or communication can find a place.".into(),
+            ],
+        );
+
+        let odyssey_doc = BookDocument::from_paragraphs(
+            "The Odyssey",
+            "Homer",
+            "Book XIII — Return to Ithaca",
+            vec![
+                "Tell me, Muse, of the man of many turns, who wandered far and wide after he had sacked the sacred citadel of Troy.".into(),
+                "Many were the men whose cities he saw and whose mind he learned, and many the woes he suffered in his heart upon the sea.".into(),
+            ],
+        );
+
+        let bringhurst_doc = BookDocument::from_paragraphs(
+            "The Elements of Typographic Style",
+            "Robert Bringhurst",
+            "Chapter 2 — Rhythm & Proportion",
+            vec![
+                "Typography exists to honor content. Like oratory, music, dance, calligraphy — like anything that lends its grace to language — typography is an art that can be deliberately misused.".into(),
+            ],
+        );
+
+        let seed_books = [
+            (
+                "b-meditations",
+                &meditations_doc,
+                "reading",
+                38u8,
+                Some(44u8),
+            ),
+            ("b-essays", &essays_doc, "reading", 14u8, None),
+            ("b-odyssey", &odyssey_doc, "reading", 76u8, None),
+            ("b-notes-on-craft", &bringhurst_doc, "finished", 100u8, None),
+        ];
+
+        let mut books = Vec::new();
+        let typo = TypographySettings::default();
+        for (id, doc, status, pct, remote_pct) in seed_books {
+            store
+                .upsert_book(&StoredBook {
+                    id: id.into(),
+                    title: doc.title.clone(),
+                    author: doc.author.clone(),
+                    format: "epub".into(),
+                    file_path: None,
+                    file_sha256: format!("sha-{id}"),
+                    file_size: 102_400,
+                    cover_sha256: None,
+                    shelf_tags: vec![],
+                    reading_status: status.into(),
+                    updated_at: "2026-12-06T12:00:00Z".into(),
+                    deleted: false,
+                })
+                .expect("seed book");
+            store
+                .save_progress(&StoredProgress {
+                    book_id: id.into(),
+                    locator: "epubcfi(/6/2!/4/2)".into(),
+                    chapter_index: 0,
+                    page_index: 0,
+                    total_pages: 1,
+                    percent: pct,
+                    updated_at: "2026-12-06T12:00:00Z".into(),
+                    remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
+                    remote_percent: remote_pct,
+                    remote_updated_at: remote_pct.map(|_| "2026-12-06T14:20:00Z".into()),
+                    dirty: false,
+                })
+                .expect("seed progress");
+
+            let mut b = Book {
+                id: id.into(),
+                title: doc.title.clone(),
+                author: doc.author.clone(),
+                format: BookFormat::Epub,
+                file_path: None,
+                percent: pct,
+                current_page: 0,
+                total_pages: 1,
+                chapter_title: doc.chapters[0].title.clone(),
+                remote_percent: remote_pct,
+                remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
+                document: doc.clone(),
+                pages: Vec::new(),
+            };
+            b.repaginate(1072, 1448, &typo);
+            books.push(b);
+        }
+
+        let seed_anns = [
+            (
+                "h-1",
+                "b-meditations",
+                1usize,
+                "nowhere either with more quiet or more freedom from trouble does a man retire than into his own soul",
+                "Direct echo of Montaigne's back shop — compare with [[Solitude]] and [[Stoicism]].",
+                HighlightColour::Amber,
+                vec!["t-stoicism", "t-solitude", "t-marcus"],
+                true,
+            ),
+            (
+                "h-2",
+                "b-essays",
+                0usize,
+                "reserve a back shop all our own, entirely free",
+                "The exact metaphor behind a quiet reading alcove.",
+                HighlightColour::Sage,
+                vec!["t-solitude", "t-essays"],
+                true,
+            ),
+            (
+                "h-3",
+                "b-odyssey",
+                0usize,
+                "the man of many turns, who wandered far and wide",
+                "Root of Nostos — returning home changed.",
+                HighlightColour::Blue,
+                vec!["t-homecoming", "t-ithaca"],
+                false,
+            ),
+        ];
+
+        let mut highlights = Vec::new();
+        for (id, book_id, para, quote, note, colour, tids, dirty) in seed_anns {
+            let topic_ids: Vec<String> = tids.into_iter().map(str::to_string).collect();
+            store
+                .upsert_annotation(&StoredAnnotation {
+                    note_id: id.into(),
+                    book_id: book_id.into(),
+                    kind: NoteKind::Note,
+                    selected_text: Some(quote.into()),
+                    content: note.into(),
+                    highlight_colour: colour,
+                    cfi_range: Some(format!(
+                        "epubcfi(/6/2!/4/{},/1:0,/1:{})",
+                        (para + 1) * 2,
+                        quote.len()
+                    )),
+                    source_anchor_kind: SourceAnchorKind::EpubCfi,
+                    source_anchor_value: Some(format!("epubcfi(/6/2!/4/{})", (para + 1) * 2)),
+                    context_before: None,
+                    context_after: None,
+                    passage_title: None,
+                    passage_end: None,
+                    topic_ids: topic_ids.clone(),
+                    created_at: "2026-12-06T11:00:00Z".into(),
+                    updated_at: "2026-12-06T11:30:00Z".into(),
+                    base_updated_at: (!dirty).then(|| "2026-12-06T11:30:00Z".into()),
+                    deleted_at: None,
+                    dirty,
+                })
+                .expect("seed annotation");
+            highlights.push(Highlight {
+                id: id.into(),
+                book_id: book_id.into(),
+                paragraph_index: para,
+                selected_text: quote.into(),
+                note: note.into(),
+                colour,
+                cfi_range: Some(format!(
+                    "epubcfi(/6/2!/4/{},/1:0,/1:{})",
+                    (para + 1) * 2,
+                    quote.len()
+                )),
+                topic_ids,
+                synced: !dirty,
+            });
+        }
+
+        let topics: Vec<Topic> = store
+            .list_topics(None)
+            .expect("list topics")
+            .into_iter()
+            .map(|t| Topic {
+                id: t.topic_id,
+                name: t.name,
+                normalized_name: t.normalized_name,
+                kind_id: t.kind_id,
+                description: t.description,
+            })
+            .collect();
+
+        Self {
+            store,
+            screen: Screen::FirstRun,
+            library_filter: LibraryFilter::All,
+            books,
+            active_book_index: 0,
+            topic_kinds: kinds,
+            topics,
+            active_kind_filter: None,
+            selected_topic_id: Some("t-solitude".into()),
             highlights,
             active_highlight_index: Some(0),
+            reader_overlay_open: false,
+            toc_open: false,
+            typography_sheet_open: false,
+            highlights_panel_open: false,
+            annotation_sheet_open: true,
+            typography: typo,
+            topic_search_query: String::new(),
+            new_topic_kind_id: None,
+            note_draft: String::new(),
             battery_percent: 84,
+            frontlight_percent: 35,
+            warmth_percent: 40,
             nostos_connected: true,
+            nostos_server_url: "https://app.nostos.page".into(),
+            device_name: "Kobo Libra".into(),
+            auto_sync_progress: true,
+            last_sync_label: "2h ago".into(),
+            sync_steps: vec![
+                "Wi-Fi connected".into(),
+                "Synced 6 Nostos topics".into(),
+                "Pushed 2 highlights & margin notes".into(),
+                "Synced reading progress for 4 books".into(),
+                "Wi-Fi powered off.".into(),
+            ],
+            wifi_active: false,
+            revert_confirmation_armed: false,
+            viewport_w: 1072,
+            viewport_h: 1448,
+        }
+    }
+
+    /// Import an EPUB or PDF file from disk into the SQLite store & active library.
+    pub fn import_book_file<P: AsRef<Path>>(&mut self, path: P) -> Result<usize, String> {
+        let doc = BookDocument::open(&path).map_err(|e| e.to_string())?;
+        if let Ok(Some(existing)) = self.store.find_book_by_sha256(&doc.file_sha256) {
+            if let Some(pos) = self.books.iter().position(|b| b.id == existing.id) {
+                return Ok(pos);
+            }
+        }
+        let id = Uuid::now_v7().to_string();
+        let file_path = path.as_ref().to_string_lossy().into_owned();
+        let stored = StoredBook {
+            id: id.clone(),
+            title: doc.title.clone(),
+            author: doc.author.clone(),
+            format: doc.format.as_str().into(),
+            file_path: Some(file_path.clone()),
+            file_sha256: doc.file_sha256.clone(),
+            file_size: doc.file_size,
+            cover_sha256: None,
+            shelf_tags: vec![],
+            reading_status: "unread".into(),
+            updated_at: Utc::now().to_rfc3339(),
+            deleted: false,
+        };
+        self.store.upsert_book(&stored).map_err(|e| e.to_string())?;
+
+        let mut book = Book {
+            id,
+            title: doc.title.clone(),
+            author: doc.author.clone(),
+            format: doc.format,
+            file_path: Some(file_path),
+            percent: 0,
+            current_page: 0,
+            total_pages: 1,
+            chapter_title: doc
+                .chapters
+                .first()
+                .map(|c| c.title.clone())
+                .unwrap_or_default(),
+            remote_percent: None,
+            remote_locator: None,
+            document: doc,
+            pages: Vec::new(),
+        };
+        book.repaginate(self.viewport_w, self.viewport_h, &self.typography);
+        self.books.insert(0, book);
+        Ok(0)
+    }
+
+    pub fn set_viewport(&mut self, width: u32, height: u32) {
+        if self.viewport_w == width && self.viewport_h == height {
+            return;
+        }
+        self.viewport_w = width;
+        self.viewport_h = height;
+        for b in &mut self.books {
+            b.repaginate(width, height, &self.typography);
         }
     }
 
@@ -227,6 +648,105 @@ impl AppState {
 
     pub fn active_book(&self) -> &Book {
         &self.books[self.active_book_index]
+    }
+
+    pub fn open_book(&mut self, idx: usize) {
+        if idx < self.books.len() {
+            self.active_book_index = idx;
+            self.screen = Screen::Reader;
+            self.reader_overlay_open = false;
+            self.toc_open = false;
+            self.typography_sheet_open = false;
+            self.highlights_panel_open = false;
+            self.annotation_sheet_open = false;
+        }
+    }
+
+    pub fn next_page(&mut self) -> bool {
+        let Some(book) = self.books.get_mut(self.active_book_index) else {
+            return false;
+        };
+        if book.current_page + 1 >= book.total_pages {
+            return false;
+        }
+        book.current_page += 1;
+        self.persist_active_progress();
+        true
+    }
+
+    pub fn prev_page(&mut self) -> bool {
+        let Some(book) = self.books.get_mut(self.active_book_index) else {
+            return false;
+        };
+        if book.current_page == 0 {
+            return false;
+        }
+        book.current_page -= 1;
+        self.persist_active_progress();
+        true
+    }
+
+    pub fn jump_to_chapter(&mut self, chapter_index: usize) {
+        let Some(book) = self.books.get_mut(self.active_book_index) else {
+            return;
+        };
+        if let Some(pos) = book
+            .pages
+            .iter()
+            .position(|p| p.chapter_index == chapter_index)
+        {
+            book.current_page = pos;
+            self.toc_open = false;
+            self.reader_overlay_open = false;
+            self.persist_active_progress();
+        }
+    }
+
+    pub fn accept_remote_progress_for_active_book(&mut self) -> bool {
+        let Some(book) = self.books.get_mut(self.active_book_index) else {
+            return false;
+        };
+        let Some(remote_pct) = book.remote_percent.take() else {
+            return false;
+        };
+        book.remote_locator = None;
+        let target_page = ((remote_pct as usize * book.total_pages.saturating_sub(1)) / 100)
+            .min(book.total_pages.saturating_sub(1));
+        book.current_page = target_page;
+        book.percent = remote_pct;
+        if let Some(page) = book.pages.get(book.current_page) {
+            book.chapter_title = page.chapter_title.clone();
+        }
+        let _ = self.store.accept_remote_progress(&book.id);
+        true
+    }
+
+    fn persist_active_progress(&mut self) {
+        let Some(book) = self.books.get_mut(self.active_book_index) else {
+            return;
+        };
+        let page = book.pages.get(book.current_page).cloned();
+        let (locator, chapter_index, chapter_title) = match page {
+            Some(p) => (p.locator, p.chapter_index, p.chapter_title),
+            None => ("epubcfi(/6/2!/4/2)".into(), 0, book.chapter_title.clone()),
+        };
+        book.chapter_title = chapter_title;
+        let denom = book.total_pages.saturating_sub(1).max(1);
+        let pct = ((book.current_page * 100) / denom).min(100) as u8;
+        book.percent = pct;
+        let _ = self.store.save_progress(&StoredProgress {
+            book_id: book.id.clone(),
+            locator,
+            chapter_index,
+            page_index: book.current_page,
+            total_pages: book.total_pages,
+            percent: pct,
+            updated_at: Utc::now().to_rfc3339(),
+            remote_locator: book.remote_locator.clone(),
+            remote_percent: book.remote_percent,
+            remote_updated_at: None,
+            dirty: true,
+        });
     }
 
     pub fn highlights_for_book(&self, book_id: &str) -> usize {
@@ -241,6 +761,14 @@ impl AppState {
             .iter()
             .filter(|h| h.topic_ids.iter().any(|id| id == topic_id))
             .count()
+    }
+
+    pub fn book_title(&self, book_id: &str) -> &str {
+        self.books
+            .iter()
+            .find(|b| b.id == book_id)
+            .map(|b| b.title.as_str())
+            .unwrap_or("Unknown Book")
     }
 
     pub fn kind_name(&self, kind_id: Option<&str>) -> Option<&str> {
@@ -258,44 +786,96 @@ impl AppState {
             .map(|t| t.name.as_str())
     }
 
-    pub fn filtered_topics(&self, query: &str) -> Vec<&Topic> {
-        let norm_query = normalize_topic_name(query);
-        self.topics
+    pub fn filtered_books(&self) -> Vec<(usize, &Book)> {
+        self.books
             .iter()
-            .filter(|t| {
-                if let Some(ref kind) = self.active_kind_filter {
-                    if t.kind_id.as_deref() != Some(kind.as_str()) {
-                        return false;
-                    }
-                }
-                if norm_query.is_empty() {
-                    true
-                } else {
-                    t.normalized_name.contains(&norm_query)
-                }
+            .enumerate()
+            .filter(|(_, b)| match self.library_filter {
+                LibraryFilter::All => true,
+                LibraryFilter::Reading => b.percent > 0 && b.percent < 100,
+                LibraryFilter::Unread => b.percent == 0,
+                LibraryFilter::Highlights => self.highlights_for_book(&b.id) > 0,
             })
             .collect()
     }
 
-    /// Ensure a topic exists by Nostos's normalized identity; returns its ID.
+    /// Search topics via SQLite FTS5 prefix search (falling back cleanly to
+    /// in-memory normalized substring matching for non-FTS queries).
+    pub fn filtered_topics(&self, query: &str) -> Vec<&Topic> {
+        let kind = self.active_kind_filter.as_deref();
+        if let Ok(rows) = self.store.search_topics_fts(query, kind) {
+            let ids: Vec<String> = rows.into_iter().map(|r| r.topic_id).collect();
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(t) = self.topics.iter().find(|t| t.id == id) {
+                    out.push(t);
+                }
+            }
+            if !out.is_empty() || query.trim().is_empty() {
+                return out;
+            }
+        }
+        let norm_query = normalize_topic_name(query);
+        self.topics
+            .iter()
+            .filter(|t| {
+                if let Some(k) = kind {
+                    if t.kind_id.as_deref() != Some(k) {
+                        return false;
+                    }
+                }
+                norm_query.is_empty() || t.normalized_name.contains(&norm_query)
+            })
+            .collect()
+    }
+
+    /// Returns inline `[[Topic]]` autocomplete suggestions if the note draft
+    /// currently ends with an unclosed `[[prefix`.
+    pub fn wikilink_autocomplete(&self) -> Option<(String, Vec<&Topic>)> {
+        let open = self.note_draft.rfind("[[")?;
+        let tail = &self.note_draft[open + 2..];
+        if tail.contains("]]") || tail.contains('\n') {
+            return None;
+        }
+        let matches: Vec<&Topic> = self.filtered_topics(tail).into_iter().take(5).collect();
+        Some((tail.to_string(), matches))
+    }
+
+    /// Complete the active `[[...` token in `note_draft` with `[[topic_name]]`
+    /// and attach the topic to the active highlight.
+    pub fn insert_wikilink_completion(&mut self, topic_name: &str) {
+        if let Some(open) = self.note_draft.rfind("[[") {
+            self.note_draft.truncate(open);
+            self.note_draft.push_str("[[");
+            self.note_draft.push_str(topic_name);
+            self.note_draft.push_str("]] ");
+        }
+    }
+
+    /// Ensure a topic exists by Nostos's normalized identity in both SQLite and
+    /// memory; returns its ID.
     pub fn ensure_topic(&mut self, name: &str, kind_id: Option<String>) -> String {
         let norm = normalize_topic_name(name);
         if let Some(existing) = self.topics.iter().find(|t| t.normalized_name == norm) {
             return existing.id.clone();
         }
-        let id = format!("t-local-{}", self.topics.len() + 1);
+        let stored = self
+            .store
+            .ensure_topic(name, kind_id.as_deref(), None)
+            .expect("ensure_topic sqlite");
+        let id = stored.topic_id.clone();
         self.topics.push(Topic {
-            id: id.clone(),
-            name: name.trim().to_string(),
-            normalized_name: norm,
-            kind_id,
-            description: None,
+            id: stored.topic_id,
+            name: stored.name,
+            normalized_name: stored.normalized_name,
+            kind_id: stored.kind_id,
+            description: stored.description,
         });
         id
     }
 
-    /// Add a highlight with optional margin note; automatically parses `[[Topic]]`
-    /// wikilinks and attaches matching (or newly created) topics.
+    /// Add a highlight with optional margin note; durably persists to SQLite WAL
+    /// and automatically parses `[[Topic]]` wikilinks.
     pub fn add_highlight(
         &mut self,
         book_id: String,
@@ -311,19 +891,48 @@ impl AppState {
                 topic_ids.push(tid);
             }
         }
-        let id = format!("h-local-{}", self.highlights.len() + 1);
+
+        let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
+            b.document
+                .build_anchor(0, paragraph_index, 0, selected_text.chars().count())
+        });
+
+        let stored = self
+            .store
+            .create_annotation(NewAnnotation {
+                book_id: book_id.clone(),
+                kind: NoteKind::Note,
+                selected_text: Some(selected_text.clone()),
+                content: note.clone(),
+                highlight_colour: colour,
+                cfi_range: anchor.as_ref().and_then(|a| a.cfi_range.clone()),
+                source_anchor_kind: anchor
+                    .as_ref()
+                    .map(|a| a.source_anchor_kind)
+                    .unwrap_or(SourceAnchorKind::EpubCfi),
+                source_anchor_value: anchor.as_ref().and_then(|a| a.source_anchor_value.clone()),
+                context_before: anchor.as_ref().and_then(|a| a.context_before.clone()),
+                context_after: anchor.as_ref().and_then(|a| a.context_after.clone()),
+                passage_title: None,
+                passage_end: None,
+                topic_ids: topic_ids.clone(),
+            })
+            .expect("persist annotation");
+
         self.highlights.push(Highlight {
-            id,
+            id: stored.note_id,
             book_id,
             paragraph_index,
             selected_text,
             note,
             colour,
-            topic_ids,
+            cfi_range: stored.cfi_range,
+            topic_ids: stored.topic_ids,
             synced: false,
         });
         let idx = self.highlights.len() - 1;
         self.active_highlight_index = Some(idx);
+        self.annotation_sheet_open = true;
         idx
     }
 
@@ -332,7 +941,65 @@ impl AppState {
             if let Some(h) = self.highlights.get_mut(idx) {
                 h.colour = colour;
                 h.synced = false;
+                let _ = self.store.update_annotation_colour(&h.id, colour);
             }
+        }
+    }
+
+    pub fn toggle_topic_on_active_highlight(&mut self, topic_id: &str) {
+        let Some(idx) = self.active_highlight_index else {
+            return;
+        };
+        let Some(h) = self.highlights.get_mut(idx) else {
+            return;
+        };
+        if let Some(pos) = h.topic_ids.iter().position(|id| id == topic_id) {
+            h.topic_ids.remove(pos);
+            let _ = self.store.detach_topic(&h.id, topic_id);
+        } else {
+            h.topic_ids.push(topic_id.to_string());
+            let _ = self.store.attach_topic(&h.id, topic_id);
+        }
+        h.synced = false;
+    }
+
+    pub fn commit_note_draft(&mut self) {
+        let draft = self.note_draft.trim().to_string();
+        let linked = extract_wikilink_topics(&draft);
+        let mut new_tids = Vec::new();
+        for name in linked {
+            new_tids.push(self.ensure_topic(&name, None));
+        }
+        if let Some(idx) = self.active_highlight_index {
+            if let Some(h) = self.highlights.get_mut(idx) {
+                h.note = draft.clone();
+                for tid in new_tids {
+                    if !h.topic_ids.contains(&tid) {
+                        h.topic_ids.push(tid);
+                    }
+                }
+                h.synced = false;
+                let _ = self.store.update_annotation_note(&h.id, &draft);
+            }
+        }
+        self.screen = Screen::Reader;
+        self.annotation_sheet_open = true;
+    }
+
+    pub fn delete_active_highlight(&mut self) {
+        if let Some(idx) = self.active_highlight_index.take() {
+            if idx < self.highlights.len() {
+                let removed = self.highlights.remove(idx);
+                let _ = self.store.soft_delete_annotation(&removed.id);
+            }
+        }
+        self.annotation_sheet_open = false;
+    }
+
+    pub fn adjust_typography(&mut self, f: impl FnOnce(&mut TypographySettings)) {
+        f(&mut self.typography);
+        for b in &mut self.books {
+            b.repaginate(self.viewport_w, self.viewport_h, &self.typography);
         }
     }
 }
@@ -342,7 +1009,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adding_highlight_links_existing_and_new_wikilink_topics() {
+    fn adding_highlight_links_existing_and_new_wikilink_topics_and_persists() {
         let mut state = AppState::sample();
         let initial_topics = state.topics.len();
 
@@ -364,10 +1031,15 @@ mod tests {
             .topics
             .iter()
             .any(|t| t.normalized_name == "INNER CITADEL"));
+
+        // Verify persisted inside SQLite WAL store.
+        let from_db = state.store.get_annotation(&h.id).unwrap().unwrap();
+        assert_eq!(from_db.highlight_colour, HighlightColour::Rose);
+        assert_eq!(from_db.topic_ids.len(), 2);
     }
 
     #[test]
-    fn topics_filter_by_kind_and_prefix() {
+    fn topics_filter_by_kind_and_fts_prefix() {
         let mut state = AppState::sample();
         let idea_id = state.topic_kinds[1].kind_id.clone();
         state.active_kind_filter = Some(idea_id);
@@ -377,5 +1049,18 @@ mod tests {
         let matching = state.filtered_topics("sto");
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].name, "Stoicism");
+    }
+
+    #[test]
+    fn wikilink_autocomplete_triggers_and_inserts() {
+        let mut state = AppState::sample();
+        state.note_draft = "Compare with [[Sol".into();
+        let (prefix, matches) = state.wikilink_autocomplete().unwrap();
+        assert_eq!(prefix, "Sol");
+        assert_eq!(matches[0].name, "Solitude");
+
+        state.insert_wikilink_completion("Solitude");
+        assert_eq!(state.note_draft, "Compare with [[Solitude]] ");
+        assert!(state.wikilink_autocomplete().is_none());
     }
 }

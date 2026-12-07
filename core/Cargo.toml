@@ -3,8 +3,18 @@ name = "ruelle-core"
 version.workspace = true
 edition.workspace = true
 license = "GPL-3.0-or-later"
-description = "Pure-Rust reader, library, highlight, and Nostos topic domain model"
 
 [dependencies]
 ruelle-protocol = { path = "../protocol" }
-serde.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }
+zip = { workspace = true }
+quick-xml = { workspace = true }
+lopdf = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
