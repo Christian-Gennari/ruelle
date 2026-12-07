@@ -142,6 +142,7 @@ pub struct AppState {
     pub revert_confirmation_armed: bool,
     pub viewport_w: u32,
     pub viewport_h: u32,
+    pub viewport_dpi: u16,
 
     // Pagination, keyboard modes, pairing flow & status feedback
     pub library_page: usize,
@@ -298,6 +299,7 @@ impl AppState {
             revert_confirmation_armed: false,
             viewport_w,
             viewport_h,
+            viewport_dpi: 300,
             library_page: 0,
             topics_page: 0,
             topic_detail_page: 0,
@@ -615,6 +617,7 @@ impl AppState {
             revert_confirmation_armed: false,
             viewport_w: 1072,
             viewport_h: 1448,
+            viewport_dpi: 300,
             library_page: 0,
             topics_page: 0,
             topic_detail_page: 0,
@@ -674,19 +677,31 @@ impl AppState {
             document: doc,
             pages: Vec::new(),
         };
-        book.repaginate(self.viewport_w, self.viewport_h, &self.typography);
+        let scaled = self.scaled_typography();
+        book.repaginate(self.viewport_w, self.viewport_h, &scaled);
         self.books.insert(0, book);
         Ok(0)
     }
 
+    pub fn scaled_typography(&self) -> TypographySettings {
+        self.typography.scaled_for_dpi(self.viewport_dpi)
+    }
+
     pub fn set_viewport(&mut self, width: u32, height: u32) {
-        if self.viewport_w == width && self.viewport_h == height {
+        self.set_viewport_with_dpi(width, height, self.viewport_dpi);
+    }
+
+    pub fn set_viewport_with_dpi(&mut self, width: u32, height: u32, dpi: u16) {
+        let dpi = dpi.clamp(160, 400);
+        if self.viewport_w == width && self.viewport_h == height && self.viewport_dpi == dpi {
             return;
         }
         self.viewport_w = width;
         self.viewport_h = height;
+        self.viewport_dpi = dpi;
+        let scaled = self.scaled_typography();
         for b in &mut self.books {
-            b.repaginate(width, height, &self.typography);
+            b.repaginate(width, height, &scaled);
         }
     }
 
@@ -1226,8 +1241,9 @@ impl AppState {
 
     pub fn adjust_typography(&mut self, f: impl FnOnce(&mut TypographySettings)) {
         f(&mut self.typography);
+        let scaled = self.scaled_typography();
         for b in &mut self.books {
-            b.repaginate(self.viewport_w, self.viewport_h, &self.typography);
+            b.repaginate(self.viewport_w, self.viewport_h, &scaled);
         }
     }
 }

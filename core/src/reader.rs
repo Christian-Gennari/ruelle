@@ -85,9 +85,10 @@ pub struct TypographySettings {
 impl Default for TypographySettings {
     fn default() -> Self {
         Self {
-            font_size_px: 32.0,
+            // Stored in 300-PPI reference pixels: 48 px == 11.5 pt paperback body size.
+            font_size_px: 48.0,
             line_height: 1.48,
-            margin_px: 72,
+            margin_px: 64,
             typeface: Typeface::Serif,
             full_refresh_interval: 6,
             night_mode: false,
@@ -96,18 +97,33 @@ impl Default for TypographySettings {
 }
 
 impl TypographySettings {
+    /// Scale reference 300-PPI typography settings to the active panel's physical DPI
+    /// so text and margins keep identical physical point/mm sizes across 300 PPI
+    /// (Clara/Libra/Sage), 227 PPI (Elipsa 2E), and 212 PPI (Nia) displays.
+    pub fn scaled_for_dpi(&self, dpi: u16) -> Self {
+        let scale = dpi.clamp(160, 400) as f32 / 300.0;
+        Self {
+            font_size_px: (self.font_size_px * scale).max(16.0),
+            line_height: self.line_height,
+            margin_px: ((self.margin_px as f32) * scale).round().max(24.0) as u32,
+            typeface: self.typeface,
+            full_refresh_interval: self.full_refresh_interval,
+            night_mode: self.night_mode,
+        }
+    }
+
     pub fn increase_font(&mut self) {
-        self.font_size_px = (self.font_size_px + 2.0).min(46.0);
+        self.font_size_px = (self.font_size_px + 4.0).min(84.0);
     }
 
     pub fn decrease_font(&mut self) {
-        self.font_size_px = (self.font_size_px - 2.0).max(22.0);
+        self.font_size_px = (self.font_size_px - 4.0).max(36.0);
     }
 
     pub fn cycle_margin(&mut self) {
         self.margin_px = match self.margin_px {
-            0..=56 => 72,
-            57..=84 => 96,
+            0..=55 => 64,
+            56..=76 => 88,
             _ => 48,
         };
     }
@@ -422,9 +438,10 @@ impl Paginator {
         typo: &TypographySettings,
     ) -> Vec<RenderedPage> {
         let usable_w = viewport_w.saturating_sub(typo.margin_px * 2).max(200) as f32;
-        // Reserve top header + bottom footer margins.
-        let usable_h = viewport_h.saturating_sub(240).max(240) as f32;
-        let avg_char_w = (typo.font_size_px * 0.50).max(8.0);
+        // Reserve top running header + bottom running footer margins proportionally.
+        let vertical_chrome = ((viewport_h as f32) * 0.18).clamp(180.0, 270.0) as u32;
+        let usable_h = viewport_h.saturating_sub(vertical_chrome).max(240) as f32;
+        let avg_char_w = (typo.font_size_px * 0.49).max(8.0);
         let chars_per_line = (usable_w / avg_char_w).floor().max(20.0) as usize;
         let line_h = typo.font_size_px * typo.line_height;
         let max_lines = (usable_h / line_h).floor().max(6.0) as usize;
@@ -1054,5 +1071,29 @@ mod tests {
         let anchor = parsed.build_anchor(0, 0, 0, 19);
         assert_eq!(anchor.source_anchor_kind, SourceAnchorKind::PdfPage);
         assert_eq!(anchor.source_anchor_value.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn typography_scaled_for_dpi_preserves_physical_points() {
+        let base = TypographySettings::default();
+        assert_eq!(base.font_size_px, 48.0);
+        assert_eq!(base.margin_px, 64);
+
+        let at_300 = base.scaled_for_dpi(300);
+        assert!((at_300.font_size_px - 48.0).abs() < 0.01);
+        assert_eq!(at_300.margin_px, 64);
+
+        // Elipsa 2E (227 PPI): ~11.5 pt physical body size preserved
+        let at_227 = base.scaled_for_dpi(227);
+        let pts_300 = at_300.font_size_px * 72.0 / 300.0;
+        let pts_227 = at_227.font_size_px * 72.0 / 227.0;
+        assert!((pts_300 - pts_227).abs() < 0.05);
+        assert_eq!(at_227.margin_px, 48);
+
+        // Nia (212 PPI)
+        let at_212 = base.scaled_for_dpi(212);
+        let pts_212 = at_212.font_size_px * 72.0 / 212.0;
+        assert!((pts_300 - pts_212).abs() < 0.05);
+        assert_eq!(at_212.margin_px, 45);
     }
 }
