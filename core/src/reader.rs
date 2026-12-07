@@ -1,0 +1,1058 @@
+//! EPUB & PDF book parser, typography settings, and deterministic e-ink
+//! paginator with EPUB CFI and PDF page anchoring.
+
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use ruelle_protocol::SourceAnchorKind;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub enum ReaderError {
+    Io(std::io::Error),
+    Zip(zip::result::ZipError),
+    Xml(String),
+    Pdf(String),
+    UnsupportedFormat(String),
+}
+
+impl std::fmt::Display for ReaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io error: {e}"),
+            Self::Zip(e) => write!(f, "epub zip error: {e}"),
+            Self::Xml(e) => write!(f, "epub xml error: {e}"),
+            Self::Pdf(e) => write!(f, "pdf error: {e}"),
+            Self::UnsupportedFormat(ext) => write!(f, "unsupported format: {ext}"),
+        }
+    }
+}
+
+impl std::error::Error for ReaderError {}
+
+impl From<std::io::Error> for ReaderError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<zip::result::ZipError> for ReaderError {
+    fn from(value: zip::result::ZipError) -> Self {
+        Self::Zip(value)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, ReaderError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BookFormat {
+    Epub,
+    Pdf,
+}
+
+impl BookFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Epub => "epub",
+            Self::Pdf => "pdf",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Typeface {
+    #[default]
+    Serif,
+    Sans,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypographySettings {
+    pub font_size_px: f32,
+    pub line_height: f32,
+    pub margin_px: u32,
+    pub typeface: Typeface,
+    pub full_refresh_interval: u32,
+    pub night_mode: bool,
+}
+
+impl Default for TypographySettings {
+    fn default() -> Self {
+        Self {
+            font_size_px: 32.0,
+            line_height: 1.48,
+            margin_px: 72,
+            typeface: Typeface::Serif,
+            full_refresh_interval: 6,
+            night_mode: false,
+        }
+    }
+}
+
+impl TypographySettings {
+    pub fn increase_font(&mut self) {
+        self.font_size_px = (self.font_size_px + 2.0).min(46.0);
+    }
+
+    pub fn decrease_font(&mut self) {
+        self.font_size_px = (self.font_size_px - 2.0).max(22.0);
+    }
+
+    pub fn cycle_margin(&mut self) {
+        self.margin_px = match self.margin_px {
+            0..=56 => 72,
+            57..=84 => 96,
+            _ => 48,
+        };
+    }
+
+    pub fn cycle_line_height(&mut self) {
+        self.line_height = if self.line_height < 1.38 {
+            1.48
+        } else if self.line_height < 1.60 {
+            1.68
+        } else {
+            1.30
+        };
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chapter {
+    pub index: usize,
+    pub title: String,
+    pub href: String,
+    pub paragraphs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocEntry {
+    pub title: String,
+    pub chapter_index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BookDocument {
+    pub title: String,
+    pub author: String,
+    pub format: BookFormat,
+    pub file_sha256: String,
+    pub file_size: u64,
+    pub chapters: Vec<Chapter>,
+    pub toc: Vec<TocEntry>,
+}
+
+impl BookDocument {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let p = path.as_ref();
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "epub" => Self::open_epub(p),
+            "pdf" => Self::open_pdf(p),
+            other => Err(ReaderError::UnsupportedFormat(other.to_string())),
+        }
+    }
+
+    pub fn from_paragraphs(
+        title: impl Into<String>,
+        author: impl Into<String>,
+        chapter_title: impl Into<String>,
+        paragraphs: Vec<String>,
+    ) -> Self {
+        let chapter_title = chapter_title.into();
+        let toc = vec![TocEntry {
+            title: chapter_title.clone(),
+            chapter_index: 0,
+        }];
+        Self {
+            title: title.into(),
+            author: author.into(),
+            format: BookFormat::Epub,
+            file_sha256: String::new(),
+            file_size: 0,
+            chapters: vec![Chapter {
+                index: 0,
+                title: chapter_title,
+                href: "chapter1.xhtml".into(),
+                paragraphs,
+            }],
+            toc,
+        }
+    }
+
+    pub fn open_epub<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let (file_sha256, file_size) = hash_file(&path)?;
+        let file = File::open(&path)?;
+        let mut archive = zip::ZipArchive::new(file)?;
+
+        let container_xml = read_zip_string(&mut archive, "META-INF/container.xml")?;
+        let opf_path = parse_container_rootfile(&container_xml)
+            .ok_or_else(|| ReaderError::Xml("missing rootfile in container.xml".into()))?;
+        let opf_dir = Path::new(&opf_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+
+        let opf_xml = read_zip_string(&mut archive, &opf_path)?;
+        let opf = parse_opf(&opf_xml)?;
+
+        let mut toc_labels: HashMap<String, String> = HashMap::new();
+        if let Some(ncx_href) = opf.ncx_href.as_ref() {
+            let ncx_full = join_zip_path(&opf_dir, ncx_href);
+            if let Ok(ncx_xml) = read_zip_string(&mut archive, &ncx_full) {
+                for (src, label) in parse_ncx_nav_points(&ncx_xml) {
+                    let clean_src = src.split('#').next().unwrap_or(&src).to_string();
+                    toc_labels.entry(clean_src).or_insert(label);
+                }
+            }
+        }
+
+        let mut chapters = Vec::new();
+        let mut toc = Vec::new();
+        for (spine_idx, idref) in opf.spine.iter().enumerate() {
+            let Some(href) = opf.manifest.get(idref) else {
+                continue;
+            };
+            let full_href = join_zip_path(&opf_dir, href);
+            let Ok(xhtml) = read_zip_string(&mut archive, &full_href) else {
+                continue;
+            };
+            let (heading, paragraphs) = extract_xhtml_paragraphs(&xhtml);
+            if paragraphs.is_empty() {
+                continue;
+            }
+            let chapter_index = chapters.len();
+            let title = toc_labels
+                .get(href)
+                .cloned()
+                .or(heading)
+                .unwrap_or_else(|| format!("Chapter {}", spine_idx + 1));
+            toc.push(TocEntry {
+                title: title.clone(),
+                chapter_index,
+            });
+            chapters.push(Chapter {
+                index: chapter_index,
+                title,
+                href: href.clone(),
+                paragraphs,
+            });
+        }
+
+        if chapters.is_empty() {
+            chapters.push(Chapter {
+                index: 0,
+                title: opf.title.clone(),
+                href: "empty.xhtml".into(),
+                paragraphs: vec!["(No readable text extracted from EPUB.)".into()],
+            });
+        }
+
+        Ok(Self {
+            title: opf.title,
+            author: opf.author,
+            format: BookFormat::Epub,
+            file_sha256,
+            file_size,
+            chapters,
+            toc,
+        })
+    }
+
+    pub fn open_pdf<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let (file_sha256, file_size) = hash_file(&path)?;
+        let doc = lopdf::Document::load(&path).map_err(|e| ReaderError::Pdf(e.to_string()))?;
+
+        let (title, author) = extract_pdf_metadata(&doc, path.as_ref());
+        let pages = doc.get_pages();
+        let mut page_nums: Vec<u32> = pages.keys().copied().collect();
+        page_nums.sort_unstable();
+
+        let mut chapters = Vec::new();
+        let mut toc = Vec::new();
+        for (idx, page_num) in page_nums.into_iter().enumerate() {
+            let text = doc.extract_text(&[page_num]).unwrap_or_default();
+            let paragraphs: Vec<String> = text
+                .split("\n\n")
+                .map(normalize_whitespace)
+                .filter(|p| !p.is_empty())
+                .collect();
+            let paragraphs = if paragraphs.is_empty() {
+                let single = normalize_whitespace(&text);
+                if single.is_empty() {
+                    vec![format!("[PDF Page {page_num}]")]
+                } else {
+                    vec![single]
+                }
+            } else {
+                paragraphs
+            };
+            let label = format!("Page {page_num}");
+            toc.push(TocEntry {
+                title: label.clone(),
+                chapter_index: idx,
+            });
+            chapters.push(Chapter {
+                index: idx,
+                title: label,
+                href: format!("page-{page_num}"),
+                paragraphs,
+            });
+        }
+
+        if chapters.is_empty() {
+            chapters.push(Chapter {
+                index: 0,
+                title: "Page 1".into(),
+                href: "page-1".into(),
+                paragraphs: vec!["(Empty PDF document.)".into()],
+            });
+        }
+
+        Ok(Self {
+            title,
+            author,
+            format: BookFormat::Pdf,
+            file_sha256,
+            file_size,
+            chapters,
+            toc,
+        })
+    }
+
+    /// Compute an EPUB CFI or PDF page anchor for a paragraph span, plus
+    /// ~64-char surrounding context for resilient Nostos re-anchoring.
+    pub fn build_anchor(
+        &self,
+        chapter_index: usize,
+        paragraph_index: usize,
+        start_char: usize,
+        end_char: usize,
+    ) -> AnchorSpec {
+        let text = self
+            .chapters
+            .get(chapter_index)
+            .and_then(|c| c.paragraphs.get(paragraph_index))
+            .map(String::as_str)
+            .unwrap_or("");
+        let chars: Vec<char> = text.chars().collect();
+        let start = start_char.min(chars.len());
+        let end = end_char.clamp(start, chars.len());
+        let selected: String = chars[start..end].iter().collect();
+        let before_start = start.saturating_sub(64);
+        let after_end = (end + 64).min(chars.len());
+        let context_before: String = chars[before_start..start].iter().collect();
+        let context_after: String = chars[end..after_end].iter().collect();
+
+        match self.format {
+            BookFormat::Epub => {
+                let spine_step = (chapter_index + 1) * 2;
+                let para_step = (paragraph_index + 1) * 2;
+                let start_cfi = format!("epubcfi(/6/{spine_step}!/4/{para_step},/1:{start})");
+                let range_cfi =
+                    format!("epubcfi(/6/{spine_step}!/4/{para_step},/1:{start},/1:{end})");
+                AnchorSpec {
+                    selected_text: selected,
+                    cfi_range: Some(range_cfi),
+                    source_anchor_kind: SourceAnchorKind::EpubCfi,
+                    source_anchor_value: Some(start_cfi),
+                    context_before: (!context_before.is_empty()).then_some(context_before),
+                    context_after: (!context_after.is_empty()).then_some(context_after),
+                }
+            }
+            BookFormat::Pdf => {
+                let page_num = (chapter_index + 1).to_string();
+                AnchorSpec {
+                    selected_text: selected,
+                    cfi_range: None,
+                    source_anchor_kind: SourceAnchorKind::PdfPage,
+                    source_anchor_value: Some(page_num),
+                    context_before: (!context_before.is_empty()).then_some(context_before),
+                    context_after: (!context_after.is_empty()).then_some(context_after),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorSpec {
+    pub selected_text: String,
+    pub cfi_range: Option<String>,
+    pub source_anchor_kind: SourceAnchorKind,
+    pub source_anchor_value: Option<String>,
+    pub context_before: Option<String>,
+    pub context_after: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageParagraph {
+    pub paragraph_index: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPage {
+    pub global_page_index: usize,
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub locator: String,
+    pub paragraphs: Vec<PageParagraph>,
+}
+
+/// Deterministic paginator dividing chapters into e-ink pages based on viewport
+/// dimensions and `TypographySettings`.
+pub struct Paginator;
+
+impl Paginator {
+    pub fn paginate(
+        doc: &BookDocument,
+        viewport_w: u32,
+        viewport_h: u32,
+        typo: &TypographySettings,
+    ) -> Vec<RenderedPage> {
+        let usable_w = viewport_w.saturating_sub(typo.margin_px * 2).max(200) as f32;
+        // Reserve top header + bottom footer margins.
+        let usable_h = viewport_h.saturating_sub(240).max(240) as f32;
+        let avg_char_w = (typo.font_size_px * 0.50).max(8.0);
+        let chars_per_line = (usable_w / avg_char_w).floor().max(20.0) as usize;
+        let line_h = typo.font_size_px * typo.line_height;
+        let max_lines = (usable_h / line_h).floor().max(6.0) as usize;
+
+        let mut pages = Vec::new();
+        for chapter in &doc.chapters {
+            if doc.format == BookFormat::Pdf {
+                // Keep 1:1 fidelity with physical PDF pages.
+                let page_idx = pages.len();
+                let paragraphs = chapter
+                    .paragraphs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| PageParagraph {
+                        paragraph_index: i,
+                        text: p.clone(),
+                    })
+                    .collect();
+                pages.push(RenderedPage {
+                    global_page_index: page_idx,
+                    chapter_index: chapter.index,
+                    chapter_title: chapter.title.clone(),
+                    locator: format!("pdf:page:{}", chapter.index + 1),
+                    paragraphs,
+                });
+                continue;
+            }
+
+            let mut cur_lines = 0usize;
+            let mut cur_paras: Vec<PageParagraph> = Vec::new();
+            for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
+                let est_lines = estimate_wrapped_lines(para, chars_per_line) + 1;
+                if !cur_paras.is_empty() && cur_lines + est_lines > max_lines {
+                    let first_para = cur_paras[0].paragraph_index;
+                    let page_idx = pages.len();
+                    pages.push(RenderedPage {
+                        global_page_index: page_idx,
+                        chapter_index: chapter.index,
+                        chapter_title: chapter.title.clone(),
+                        locator: epub_page_locator(chapter.index, first_para),
+                        paragraphs: std::mem::take(&mut cur_paras),
+                    });
+                    cur_lines = 0;
+                }
+                cur_paras.push(PageParagraph {
+                    paragraph_index: p_idx,
+                    text: para.clone(),
+                });
+                cur_lines += est_lines;
+            }
+            if !cur_paras.is_empty() {
+                let first_para = cur_paras[0].paragraph_index;
+                let page_idx = pages.len();
+                pages.push(RenderedPage {
+                    global_page_index: page_idx,
+                    chapter_index: chapter.index,
+                    chapter_title: chapter.title.clone(),
+                    locator: epub_page_locator(chapter.index, first_para),
+                    paragraphs: cur_paras,
+                });
+            }
+        }
+
+        if pages.is_empty() {
+            pages.push(RenderedPage {
+                global_page_index: 0,
+                chapter_index: 0,
+                chapter_title: doc.title.clone(),
+                locator: epub_page_locator(0, 0),
+                paragraphs: vec![],
+            });
+        }
+        pages
+    }
+}
+
+fn epub_page_locator(chapter_index: usize, paragraph_index: usize) -> String {
+    format!(
+        "epubcfi(/6/{}!/4/{})",
+        (chapter_index + 1) * 2,
+        (paragraph_index + 1) * 2
+    )
+}
+
+fn estimate_wrapped_lines(text: &str, chars_per_line: usize) -> usize {
+    let mut lines = 1usize;
+    let mut cur = 0usize;
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if cur > 0 && cur + 1 + len > chars_per_line {
+            lines += 1;
+            cur = len;
+        } else if cur == 0 {
+            cur = len;
+        } else {
+            cur += 1 + len;
+        }
+    }
+    lines
+}
+
+pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<(String, u64)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16384];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    Ok((hex, total))
+}
+
+fn read_zip_string<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Result<String> {
+    let normalized = name.trim_start_matches('/');
+    let mut entry = archive.by_name(normalized)?;
+    let mut out = String::new();
+    entry.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+fn join_zip_path(dir: &Path, href: &str) -> String {
+    let joined: PathBuf = if dir.as_os_str().is_empty() {
+        PathBuf::from(href)
+    } else {
+        dir.join(href)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            _ => {}
+        }
+    }
+    parts.join("/")
+}
+
+fn parse_container_rootfile(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e))
+                if local_name(e.name().as_ref()) == b"rootfile" =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"full-path" {
+                        if let Ok(val) = attr.unescape_value() {
+                            return Some(val.into_owned());
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+struct ParsedOpf {
+    title: String,
+    author: String,
+    manifest: HashMap<String, String>,
+    spine: Vec<String>,
+    ncx_href: Option<String>,
+}
+
+fn parse_opf(xml: &str) -> Result<ParsedOpf> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut title = String::new();
+    let mut author = String::new();
+    let mut manifest = HashMap::new();
+    let mut spine = Vec::new();
+    let mut ncx_href = None;
+    let mut capture: Option<&'static str> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                if name == b"title" {
+                    capture = Some("title");
+                } else if name == b"creator" {
+                    capture = Some("creator");
+                } else if name == b"item" {
+                    record_manifest_item(&e, &mut manifest, &mut ncx_href);
+                } else if name == b"itemref" {
+                    record_spine_item(&e, &mut spine);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                if name == b"item" {
+                    record_manifest_item(&e, &mut manifest, &mut ncx_href);
+                } else if name == b"itemref" {
+                    record_spine_item(&e, &mut spine);
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let Some(field) = capture {
+                    if let Ok(txt) = t.unescape() {
+                        let s = txt.trim();
+                        if field == "title" && title.is_empty() {
+                            title = s.to_string();
+                        } else if field == "creator" && author.is_empty() {
+                            author = s.to_string();
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(_)) => capture = None,
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(ReaderError::Xml(e.to_string())),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if title.is_empty() {
+        title = "Untitled Book".into();
+    }
+    if author.is_empty() {
+        author = "Unknown Author".into();
+    }
+    Ok(ParsedOpf {
+        title,
+        author,
+        manifest,
+        spine,
+        ncx_href,
+    })
+}
+
+fn record_manifest_item(
+    e: &quick_xml::events::BytesStart<'_>,
+    manifest: &mut HashMap<String, String>,
+    ncx_href: &mut Option<String>,
+) {
+    let mut id = None;
+    let mut href = None;
+    let mut media_type = None;
+    for attr in e.attributes().flatten() {
+        let Ok(v) = attr.unescape_value() else {
+            continue;
+        };
+        match attr.key.as_ref() {
+            b"id" => id = Some(v.into_owned()),
+            b"href" => href = Some(v.into_owned()),
+            b"media-type" => media_type = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    if let (Some(id), Some(href)) = (id, href) {
+        if media_type.as_deref() == Some("application/x-dtbncx+xml") {
+            *ncx_href = Some(href.clone());
+        }
+        manifest.insert(id, href);
+    }
+}
+
+fn record_spine_item(e: &quick_xml::events::BytesStart<'_>, spine: &mut Vec<String>) {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"idref" {
+            if let Ok(v) = attr.unescape_value() {
+                spine.push(v.into_owned());
+            }
+        }
+    }
+}
+
+fn parse_ncx_nav_points(xml: &str) -> Vec<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut in_text = false;
+    let mut cur_label = String::new();
+    let mut cur_src = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                if name == b"text" {
+                    in_text = true;
+                } else if name == b"content" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"src" {
+                            if let Ok(v) = attr.unescape_value() {
+                                cur_src = v.into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if local_name(e.name().as_ref()) == b"content" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"src" {
+                            if let Ok(v) = attr.unescape_value() {
+                                cur_src = v.into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(t)) if in_text => {
+                if let Ok(txt) = t.unescape() {
+                    cur_label.push_str(&txt);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                if name == b"text" {
+                    in_text = false;
+                } else if name == b"navPoint" {
+                    let lbl = normalize_whitespace(&cur_label);
+                    if !lbl.is_empty() && !cur_src.is_empty() {
+                        out.push((cur_src.clone(), lbl));
+                    }
+                    cur_label.clear();
+                    cur_src.clear();
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+fn extract_xhtml_paragraphs(xhtml: &str) -> (Option<String>, Vec<String>) {
+    let mut reader = Reader::from_str(xhtml);
+    let mut buf = Vec::new();
+    let mut heading: Option<String> = None;
+    let mut paragraphs = Vec::new();
+    let mut in_body = false;
+    let mut in_skip = false;
+    let mut in_heading = false;
+    let mut current = String::new();
+
+    let flush = |current: &mut String, paragraphs: &mut Vec<String>| {
+        let cleaned = normalize_whitespace(current);
+        if !cleaned.is_empty() {
+            paragraphs.push(cleaned);
+        }
+        current.clear();
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = local_name(e.name().as_ref()).to_ascii_lowercase();
+                match name.as_slice() {
+                    b"body" => in_body = true,
+                    b"script" | b"style" | b"head" => in_skip = true,
+                    b"h1" | b"h2" | b"h3" => {
+                        flush(&mut current, &mut paragraphs);
+                        in_heading = true;
+                    }
+                    b"p" | b"blockquote" | b"li" | b"div" => {
+                        flush(&mut current, &mut paragraphs);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = local_name(e.name().as_ref()).to_ascii_lowercase();
+                match name.as_slice() {
+                    b"body" => {
+                        flush(&mut current, &mut paragraphs);
+                        in_body = false;
+                    }
+                    b"script" | b"style" | b"head" => in_skip = false,
+                    b"h1" | b"h2" | b"h3" => {
+                        let cleaned = normalize_whitespace(&current);
+                        if !cleaned.is_empty() {
+                            if heading.is_none() {
+                                heading = Some(cleaned.clone());
+                            }
+                            paragraphs.push(cleaned);
+                        }
+                        current.clear();
+                        in_heading = false;
+                    }
+                    b"p" | b"blockquote" | b"li" => {
+                        flush(&mut current, &mut paragraphs);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) if (in_body || in_heading) && !in_skip => {
+                if let Ok(txt) = t.unescape() {
+                    current.push_str(&txt);
+                    current.push(' ');
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    flush(&mut current, &mut paragraphs);
+    (heading, paragraphs)
+}
+
+fn extract_pdf_metadata(doc: &lopdf::Document, path: &Path) -> (String, String) {
+    let fallback_title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled PDF")
+        .to_string();
+    let mut title = None;
+    let mut author = None;
+
+    if let Ok(info_ref) = doc.trailer.get(b"Info") {
+        if let Ok(info_dict) = doc.dereference(info_ref).and_then(|(_, obj)| obj.as_dict()) {
+            if let Ok(obj) = info_dict.get(b"Title") {
+                if let Ok(bytes) = obj.as_str() {
+                    let s = String::from_utf8_lossy(bytes).trim().to_string();
+                    if !s.is_empty() {
+                        title = Some(s);
+                    }
+                }
+            }
+            if let Ok(obj) = info_dict.get(b"Author") {
+                if let Ok(bytes) = obj.as_str() {
+                    let s = String::from_utf8_lossy(bytes).trim().to_string();
+                    if !s.is_empty() {
+                        author = Some(s);
+                    }
+                }
+            }
+        }
+    }
+    (
+        title.unwrap_or(fallback_title),
+        author.unwrap_or_else(|| "Unknown Author".into()),
+    )
+}
+
+fn local_name(full: &[u8]) -> &[u8] {
+    full.rsplit(|b| *b == b':').next().unwrap_or(full)
+}
+
+fn normalize_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    #[test]
+    fn opens_real_epub_parses_toc_paginates_and_builds_cfi() {
+        let dir = tempdir().unwrap();
+        let epub_path = dir.path().join("meditations.epub");
+        let file = File::create(&epub_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zip.start_file("META-INF/container.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/content.opf", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Meditations</dc:title>
+    <dc:creator>Marcus Aurelius</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+  </spine>
+</package>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/toc.ncx", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/">
+  <navMap>
+    <navPoint id="p1"><navLabel><text>Book IV</text></navLabel><content src="ch1.xhtml"/></navPoint>
+    <navPoint id="p2"><navLabel><text>Book V</text></navLabel><content src="ch2.xhtml"/></navPoint>
+  </navMap>
+</ncx>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+        zip.write_all(
+            br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1>Book IV</h1>
+<p>Men seek retreats for themselves, houses in the country, sea-shores, and mountains.</p>
+<p>For nowhere either with more quiet or more freedom from trouble does a man retire than into his own soul.</p>
+</body></html>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/ch2.xhtml", opts).unwrap();
+        zip.write_all(
+            br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<h1>Book V</h1>
+<p>In the morning when thou risest unwillingly, let this thought be present: I am rising to the work of a human being.</p>
+</body></html>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let doc = BookDocument::open(&epub_path).unwrap();
+        assert_eq!(doc.title, "Meditations");
+        assert_eq!(doc.author, "Marcus Aurelius");
+        assert_eq!(doc.format, BookFormat::Epub);
+        assert_eq!(doc.file_sha256.len(), 64);
+        assert_eq!(doc.chapters.len(), 2);
+        assert_eq!(doc.toc[0].title, "Book IV");
+        assert_eq!(doc.toc[1].title, "Book V");
+
+        let pages = Paginator::paginate(&doc, 1072, 1448, &TypographySettings::default());
+        assert!(pages.len() >= 2);
+        assert!(pages[0].locator.starts_with("epubcfi(/6/2!/4/"));
+
+        let anchor = doc.build_anchor(0, 2, 4, 48);
+        assert_eq!(anchor.source_anchor_kind, SourceAnchorKind::EpubCfi);
+        assert!(anchor.cfi_range.unwrap().contains("/1:4,/1:48"));
+        assert!(anchor.selected_text.starts_with("nowhere"));
+    }
+
+    #[test]
+    fn opens_real_pdf_and_extracts_pages_and_anchors() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let dir = tempdir().unwrap();
+        let pdf_path = dir.path().join("essay.pdf");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![50.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal("Reserve a back shop all our own.")],
+                ),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+                "Resources" => resources_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Of Solitude"),
+            "Author" => Object::string_literal("Michel de Montaigne"),
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Info", info_id);
+        doc.save(&pdf_path).unwrap();
+
+        let parsed = BookDocument::open(&pdf_path).unwrap();
+        assert_eq!(parsed.title, "Of Solitude");
+        assert_eq!(parsed.author, "Michel de Montaigne");
+        assert_eq!(parsed.format, BookFormat::Pdf);
+        assert_eq!(parsed.chapters.len(), 1);
+        assert!(parsed.chapters[0].paragraphs[0].contains("back shop"));
+
+        let anchor = parsed.build_anchor(0, 0, 0, 19);
+        assert_eq!(anchor.source_anchor_kind, SourceAnchorKind::PdfPage);
+        assert_eq!(anchor.source_anchor_value.as_deref(), Some("1"));
+    }
+}

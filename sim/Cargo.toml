@@ -8,8 +8,6 @@ description = "Simulated Kobo e-ink display backend and headless screenshot harn
 [dependencies]
 ruelle-core = { path = "../core" }
 ruelle-platform = { path = "../platform" }
+ruelle-protocol = { path = "../protocol" }
 ruelle-shell = { path = "../shell" }
 png.workspace = true
-
-[dev-dependencies]
-ruelle-protocol = { path = "../protocol" }

@@ -162,6 +162,10 @@ pub struct AnnotationDto {
     pub context_before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage_end: Option<String>,
     #[serde(default)]
     pub topic_ids: Vec<String>,
     pub created_at: String,
