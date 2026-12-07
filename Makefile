@@ -1,4 +1,4 @@
-.PHONY: fmt clippy test screenshots arm-build arm-smoke dev-agent-pkg kobo-deploy kobo-shot kobo-logs kobo-hil-smoke gate
+.PHONY: fmt clippy test screenshots arm-build arm-smoke dev-agent-pkg kobo-package kobo-deploy kobo-shot kobo-logs kobo-hil-smoke gate
 
 fmt:
 	dev/run.sh cargo fmt --all -- --check
@@ -24,6 +24,9 @@ arm-smoke: arm-build
 dev-agent-pkg: arm-build
 	kobo/dev-agent/build-dev-agent.sh out/dev-agent
 
+kobo-package: arm-build
+	dev/run.sh kobo/os-pkg/build-os-pkg.sh out/ruelle-os
+
 kobo-deploy:
 	kobo/dev-agent/hil.sh deploy
 
@@ -36,4 +39,4 @@ kobo-logs:
 kobo-hil-smoke:
 	kobo/dev-agent/hil.sh smoke
 
-gate: fmt clippy test screenshots arm-smoke dev-agent-pkg
+gate: fmt clippy test screenshots arm-smoke dev-agent-pkg kobo-package

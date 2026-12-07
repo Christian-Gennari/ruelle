@@ -4,16 +4,40 @@
 use ruelle_core::store::RuelleStore;
 use ruelle_protocol::SyncReason;
 use ruelled::ipc::serve_one;
-use ruelled::sync::{DaemonPaths, NoopRadioGate, SyncClient};
+use ruelled::sync::{DaemonPaths, NoopRadioGate, RadioGate, SyncClient};
+use ruelled::wifi::KoboWifiGate;
 use std::fs;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+
+enum ActiveRadio {
+    Kobo(KoboWifiGate),
+    Noop(NoopRadioGate),
+}
+
+impl RadioGate for ActiveRadio {
+    fn power_on(&mut self) -> Result<(), String> {
+        match self {
+            Self::Kobo(g) => g.power_on(),
+            Self::Noop(g) => g.power_on(),
+        }
+    }
+
+    fn power_off(&mut self) -> Result<(), String> {
+        match self {
+            Self::Kobo(g) => g.power_off(),
+            Self::Noop(g) => g.power_off(),
+        }
+    }
+}
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut data_dir = PathBuf::from("/mnt/onboard/.adds/ruelle");
     let mut books_dir = PathBuf::from("/mnt/onboard/Books");
     let mut socket_path = PathBuf::from("/tmp/ruelled.sock");
+    let mut wifi_script = PathBuf::from(KoboWifiGate::DEFAULT_SCRIPT);
+    let mut disable_wifi_gate = false;
     let mut sync_once = false;
 
     let mut i = 1;
@@ -35,6 +59,14 @@ fn main() -> Result<(), String> {
                 socket_path = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
+            "--wifi-script" if i + 1 < args.len() => {
+                wifi_script = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--no-wifi-gate" => {
+                disable_wifi_gate = true;
+                i += 1;
+            }
             "--sync-once" => {
                 sync_once = true;
                 i += 1;
@@ -49,7 +81,17 @@ fn main() -> Result<(), String> {
     };
     let store = RuelleStore::open(paths.db_path()).map_err(|e| e.to_string())?;
     let client = SyncClient::new(paths.clone());
-    let mut radio = NoopRadioGate;
+
+    let mut radio = if !disable_wifi_gate && wifi_script.is_file() {
+        let mut gate = KoboWifiGate::new(&wifi_script);
+        // Enforce strict zero-radio-at-boot invariant
+        if let Err(e) = gate.ensure_off_at_boot() {
+            eprintln!("ruelled: boot wifi-off warning: {e}");
+        }
+        ActiveRadio::Kobo(gate)
+    } else {
+        ActiveRadio::Noop(NoopRadioGate)
+    };
 
     if sync_once {
         let summary = client

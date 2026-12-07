@@ -1,0 +1,163 @@
+//! End-to-end tests exercising the actual POSIX shell kiosk boot shim
+//! (`kobo/os-pkg/scripts/ruelle-boot.sh`) and idempotent rcS hook installer
+//! (`kobo/os-pkg/scripts/install-hook.sh`) in an isolated temp directory.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+use tempfile::tempdir;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+#[test]
+fn boot_shim_auto_reverts_to_nickel_after_three_crashes_and_powers_off_wifi() {
+    let dir = tempdir().unwrap();
+    let ruelle_dir = dir.path().join("ruelle");
+    let bin_dir = ruelle_dir.join("bin");
+    let scripts_dir = ruelle_dir.join("scripts");
+    let books_dir = dir.path().join("Books");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&scripts_dir).unwrap();
+    fs::create_dir_all(&books_dir).unwrap();
+
+    // Enable takeover
+    fs::write(ruelle_dir.join("enabled"), "1\n").unwrap();
+
+    // Stub wifi-ctl.sh recording every call
+    let wifi_log = dir.path().join("wifi-calls.log");
+    let wifi_script = scripts_dir.join("wifi-ctl.sh");
+    fs::write(
+        &wifi_script,
+        format!("#!/bin/sh\necho \"$1\" >> \"{}\"\n", wifi_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&wifi_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Stub ruelle-shell that crashes immediately (exit 42)
+    let shell_bin = bin_dir.join("ruelle-shell");
+    fs::write(&shell_bin, "#!/bin/sh\nexit 42\n").unwrap();
+    fs::set_permissions(&shell_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let boot_script = repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh");
+    let status = Command::new("sh")
+        .arg(&boot_script)
+        .env("RUELLE_DIR", &ruelle_dir)
+        .env("RUELLE_BIN_DIR", &bin_dir)
+        .env("RUELLE_SCRIPTS_DIR", &scripts_dir)
+        .env("RUELLE_BOOKS_DIR", &books_dir)
+        .env("RUELLE_SOCKET_PATH", dir.path().join("ruelled.sock"))
+        .env("RUELLE_CRASH_LIMIT", "3")
+        .env("RUELLE_CRASH_WINDOW", "30")
+        .status()
+        .expect("run ruelle-boot.sh");
+
+    assert!(
+        status.success(),
+        "boot shim must exit 0 so rcS proceeds to Nickel"
+    );
+    assert!(
+        !ruelle_dir.join("enabled").exists(),
+        "enabled must be removed on crash-loop"
+    );
+    assert!(
+        ruelle_dir.join("crash-revert").exists(),
+        "crash-revert marker must exist"
+    );
+
+    let wifi_calls: Vec<String> = fs::read_to_string(&wifi_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert!(
+        wifi_calls.iter().all(|c| c == "off") && wifi_calls.len() >= 2,
+        "expected wifi off at boot and teardown, got {wifi_calls:?}"
+    );
+}
+
+#[test]
+fn boot_shim_exits_immediately_when_disabled_or_reverted() {
+    let dir = tempdir().unwrap();
+    let ruelle_dir = dir.path().join("ruelle");
+    let bin_dir = ruelle_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Marker file if ruelle-shell were mistakenly launched
+    let ran_marker = dir.path().join("shell-ran");
+    let shell_bin = bin_dir.join("ruelle-shell");
+    fs::write(
+        &shell_bin,
+        format!("#!/bin/sh\ntouch \"{}\"\n", ran_marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&shell_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Create both enabled and revert -> revert wins and cleans up both
+    fs::write(ruelle_dir.join("enabled"), "1\n").unwrap();
+    fs::write(ruelle_dir.join("revert"), "requested\n").unwrap();
+
+    let boot_script = repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh");
+    let status = Command::new("sh")
+        .arg(&boot_script)
+        .env("RUELLE_DIR", &ruelle_dir)
+        .env("RUELLE_BIN_DIR", &bin_dir)
+        .status()
+        .expect("run ruelle-boot.sh");
+
+    assert!(status.success());
+    assert!(
+        !ran_marker.exists(),
+        "ruelle-shell must not start when revert marker is present"
+    );
+    assert!(!ruelle_dir.join("enabled").exists());
+    assert!(!ruelle_dir.join("revert").exists());
+}
+
+#[test]
+fn install_hook_inserts_before_nickel_once_and_uninstall_restores_stock_rcs() {
+    let dir = tempdir().unwrap();
+    let rcs = dir.path().join("rcS");
+    let stock_rcs = "#!/bin/sh\nmount -a\n/usr/local/Kobo/nickel -platform kobo &\n";
+    fs::write(&rcs, stock_rcs).unwrap();
+    fs::set_permissions(&rcs, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let install_script = repo_root().join("kobo/os-pkg/scripts/install-hook.sh");
+    let uninstall_script = repo_root().join("kobo/os-pkg/scripts/uninstall.sh");
+
+    // Run twice to verify idempotency
+    for _ in 0..2 {
+        let st = Command::new("sh")
+            .arg(&install_script)
+            .env("RUELLE_RCS_PATH", &rcs)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    let patched = fs::read_to_string(&rcs).unwrap();
+    assert_eq!(patched.matches("ruelle-boot.sh").count(), 2); // -x check && exec on 1 line
+    let hook_pos = patched.find("ruelle-boot.sh").unwrap();
+    let nickel_pos = patched.find("/usr/local/Kobo/nickel").unwrap();
+    assert!(
+        hook_pos < nickel_pos,
+        "Ruelle hook must execute before stock Nickel"
+    );
+    assert!(dir.path().join("rcS.ruelle.bak").exists());
+
+    // Uninstall restores stock rcS byte-for-byte
+    let st = Command::new("sh")
+        .arg(&uninstall_script)
+        .env("RUELLE_DIR", dir.path().join("ruelle"))
+        .env("RUELLE_RCS_PATH", &rcs)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(fs::read_to_string(&rcs).unwrap(), stock_rcs);
+    assert!(!dir.path().join("rcS.ruelle.bak").exists());
+}
