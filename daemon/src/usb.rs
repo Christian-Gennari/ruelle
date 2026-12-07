@@ -53,7 +53,8 @@ impl UsbStorageDriver for ScriptUsbStorageDriver {
                 self.script_path.display()
             ));
         }
-        let output = Command::new(&self.script_path)
+        let output = Command::new("/bin/sh")
+            .arg(&self.script_path)
             .arg("session")
             .output()
             .map_err(|e| format!("spawn {}: {e}", self.script_path.display()))?;

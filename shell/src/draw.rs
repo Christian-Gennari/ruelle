@@ -60,6 +60,55 @@ fn load_first_font(candidates: &[Option<String>], role: &str) -> Result<FontArc,
     Err(format!("no {role} font found in system paths"))
 }
 
+/// Channel-aligned e-ink color palette.
+///
+/// All neutral grays use equal RGB channels (`r == g == b`) so 4-bit Kaleido 3
+/// color panels never split channels across quantization boundaries into
+/// unintended pink or lavender casts.
+pub struct Palette {
+    pub ink: Color,
+    pub muted: Color,
+    pub hairline: Color,
+    pub surface: Color,
+    pub surface_tint: Color,
+    pub accent: Color,
+    pub danger: Color,
+}
+
+impl Palette {
+    pub fn for_display(is_color: bool) -> Self {
+        let ink = Color::from_rgba8(20, 20, 20, 255);
+        let muted = Color::from_rgba8(102, 102, 102, 255);
+        let hairline = Color::from_rgba8(204, 204, 204, 255);
+        let surface = Color::from_rgba8(238, 238, 238, 255);
+        let surface_tint = if is_color {
+            // Cool pale slate-blue that quantizes cleanly without lavender shift.
+            Color::from_rgba8(220, 234, 246, 255)
+        } else {
+            surface
+        };
+        let accent = if is_color {
+            Color::from_rgba8(36, 57, 78, 255)
+        } else {
+            ink
+        };
+        let danger = if is_color {
+            Color::from_rgba8(138, 44, 44, 255)
+        } else {
+            ink
+        };
+        Self {
+            ink,
+            muted,
+            hairline,
+            surface,
+            surface_tint,
+            accent,
+            danger,
+        }
+    }
+}
+
 /// Draw the locked Ruelle `r.` vector mark (1024-unit coordinate space from
 /// `brand/README.md`).
 pub fn draw_ruelle_mark(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, is_color: bool) {
@@ -79,12 +128,12 @@ pub fn draw_ruelle_mark(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, is_color
     let glyph_color = if is_color {
         Color::WHITE
     } else {
-        Color::from_rgba8(38, 37, 35, 255)
+        Color::from_rgba8(34, 34, 34, 255)
     };
     let dot_color = if is_color {
         Color::from_rgba8(229, 169, 59, 255)
     } else {
-        Color::from_rgba8(38, 37, 35, 255)
+        Color::from_rgba8(34, 34, 34, 255)
     };
 
     // Asymmetric `r` arch constructed directly from `brand/README.md` ellipses:
@@ -136,7 +185,40 @@ pub fn pen_swatch_color(pen: HighlightColour, is_color: bool) -> Color {
             HighlightColour::Rose => Color::from_rgba8(242, 210, 216, 255),
         }
     } else {
-        Color::from_rgba8(226, 224, 220, 255)
+        Color::from_rgba8(221, 221, 221, 255)
+    }
+}
+
+pub fn pen_dot_color(pen: HighlightColour, is_color: bool) -> Color {
+    if is_color {
+        match pen {
+            HighlightColour::Amber => Color::from_rgba8(214, 154, 42, 255),
+            HighlightColour::Sage => Color::from_rgba8(74, 134, 86, 255),
+            HighlightColour::Blue => Color::from_rgba8(62, 112, 168, 255),
+            HighlightColour::Rose => Color::from_rgba8(184, 82, 98, 255),
+        }
+    } else {
+        match pen {
+            HighlightColour::Amber => Color::from_rgba8(34, 34, 34, 255),
+            HighlightColour::Sage => Color::from_rgba8(85, 85, 85, 255),
+            HighlightColour::Blue => Color::from_rgba8(119, 119, 119, 255),
+            HighlightColour::Rose => Color::from_rgba8(51, 51, 51, 255),
+        }
+    }
+}
+
+pub fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 }
 
@@ -154,7 +236,7 @@ pub fn draw_highlight_line(
 
     if !is_color {
         let underline_y = y + h - 2.0;
-        let dark = Color::from_rgba8(64, 62, 58, 255);
+        let dark = Color::from_rgba8(51, 51, 51, 255);
         match pen {
             HighlightColour::Amber => draw_hline(pixmap, x, underline_y, x + w, dark, 2.0),
             HighlightColour::Sage => {
@@ -278,6 +360,33 @@ pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
         prev = Some(id);
     }
     width
+}
+
+/// Truncate `text` with a trailing ellipsis (`…`) if its measured pixel width
+/// exceeds `max_width`.
+pub fn truncate_to_width(font: &FontArc, text: &str, size: f32, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    if measure_text(font, text, size) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_w = measure_text(font, ellipsis, size);
+    let budget = (max_width - ellipsis_w).max(0.0);
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if measure_text(font, &out, size) > budget {
+            out.pop();
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
 }
 
 pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<String> {

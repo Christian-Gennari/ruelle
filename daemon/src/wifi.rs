@@ -51,7 +51,8 @@ impl KoboWifiGate {
                 self.script_path.display()
             ));
         }
-        let output = Command::new(&self.script_path)
+        let output = Command::new("/bin/sh")
+            .arg(&self.script_path)
             .arg(action)
             .output()
             .map_err(|e| {
