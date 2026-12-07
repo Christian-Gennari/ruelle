@@ -183,14 +183,16 @@ mod tests {
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.screen, Screen::Reader);
 
-        // Open Annotation Sheet -> tap Sage pen -> open Topic Picker -> open Note Composer
+        // Open Annotation Sheet -> verify Sage default -> tap Amber pen -> open Topic Picker -> open Note Composer
         shell.state.annotation_sheet_open = true;
         shell.render(&mut display, RefreshMode::Partial);
-        let (x, y) = shell
-            .hit_center(&Action::SelectPen(HighlightColour::Sage))
-            .expect("sage pen pill present");
-        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.highlights[0].colour, HighlightColour::Sage);
+        let (x, y) = shell
+            .hit_center(&Action::SelectPen(HighlightColour::Amber))
+            .expect("amber pen pill present");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.highlights[0].colour, HighlightColour::Amber);
+        assert_eq!(shell.state.active_pen, HighlightColour::Amber);
 
         let (x, y) = shell
             .hit_center(&Action::OpenTopicPicker)

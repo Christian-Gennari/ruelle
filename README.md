@@ -21,7 +21,7 @@ palette.
   across NXP i.MX6 (`mxcfb`), Allwinner B300 (`sunxi`), and MediaTek MT8113T
   (`hwtcon` + Kaleido 3 `GCC16` color) — zero bootloader or partition flashing.
 - **Native Nostos highlights & margin notes:** Four Nostos highlight pens
-  (`amber`, `sage`, `blue`, `rose`), EPUB CFI & PDF page anchors, offline SQLite
+  (`sage`, `amber`, `blue`, `rose`), EPUB CFI & PDF page anchors, offline SQLite
   WAL durability (`synchronous = FULL`), lossless conflict merge, and immediate
   availability in Nostos & Carrel's `@` quote palette.
 - **First-class Nostos Topics & TopicKinds:** Offline FTS5 search, inline topic

@@ -686,7 +686,7 @@ impl Shell {
                             para_idx,
                             selected_text,
                             String::new(),
-                            HighlightColour::Amber,
+                            self.state.active_pen,
                             vec![],
                         );
                     }
