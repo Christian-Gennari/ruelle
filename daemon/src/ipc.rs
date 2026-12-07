@@ -1,7 +1,9 @@
 //! Local Unix domain socket IPC between `ruelle-shell` (zero network access)
 //! and `ruelled` (the sole process allowed to open network connections).
 
+use crate::boot;
 use crate::sync::{DaemonPaths, RadioGate, SyncClient};
+use crate::usb::{reindex_books_dir, run_usb_handoff, ScriptUsbStorageDriver};
 use ruelle_core::store::RuelleStore;
 use ruelle_protocol::{DaemonRequest, DaemonResponse};
 use std::fs;
@@ -118,20 +120,48 @@ pub fn handle_request<R: RadioGate>(
                 message: e.to_string(),
             },
         },
-        DaemonRequest::RevertToNickel => {
-            let enabled = paths.data_dir.join("enabled");
-            if enabled.exists() {
-                let _ = fs::remove_file(&enabled);
+        DaemonRequest::UsbConnect => {
+            let script = std::env::var("RUELLE_USB_SCRIPT")
+                .unwrap_or_else(|_| ScriptUsbStorageDriver::DEFAULT_SCRIPT.into());
+            let mut driver = ScriptUsbStorageDriver::new(script);
+            match run_usb_handoff(store, paths, &mut driver) {
+                Ok(report) => DaemonResponse::Ok {
+                    message: format!(
+                        "USB session complete: {} scanned ({} new, {} updated)",
+                        report.scanned_files, report.new_books, report.updated_books
+                    ),
+                    pair: None,
+                    pair_poll: None,
+                    sync: None,
+                },
+                Err(message) => DaemonResponse::Error { message },
             }
-            let _ = fs::write(paths.data_dir.join("revert"), "requested\n");
-            DaemonResponse::Ok {
+        }
+        DaemonRequest::ReindexBooks => match reindex_books_dir(store, &paths.books_dir) {
+            Ok(report) => DaemonResponse::Ok {
+                message: format!(
+                    "Indexed {} books ({} new, {} updated, {} skipped)",
+                    report.scanned_files,
+                    report.new_books,
+                    report.updated_books,
+                    report.skipped_files
+                ),
+                pair: None,
+                pair_poll: None,
+                sync: None,
+            },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::RevertToNickel => match boot::request_revert(&paths.data_dir) {
+            Ok(()) => DaemonResponse::Ok {
                 message: "Ruelle takeover disabled; stock Kobo Nickel will start on next boot."
                     .into(),
                 pair: None,
                 pair_poll: None,
                 sync: None,
-            }
-        }
+            },
+            Err(message) => DaemonResponse::Error { message },
+        },
     }
 }
 

@@ -398,6 +398,8 @@ pub enum DaemonRequest {
         output_path: String,
     },
     Unpair,
+    UsbConnect,
+    ReindexBooks,
     RevertToNickel,
 }
 
