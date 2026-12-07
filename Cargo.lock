@@ -802,6 +802,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruelle-hil-tool"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "png",
+ "ruelle-platform",
+]
+
+[[package]]
 name = "ruelle-platform"
 version = "0.1.0"
 dependencies = [

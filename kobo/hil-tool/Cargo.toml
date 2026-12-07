@@ -1,0 +1,11 @@
+[package]
+name = "ruelle-hil-tool"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "On-device Kobo HIL utility: framebuffer PNG capture and uinput gesture injection"
+
+[dependencies]
+ruelle-platform = { path = "../../platform" }
+libc.workspace = true
+png.workspace = true
