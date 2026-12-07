@@ -1,0 +1,13 @@
+[package]
+name = "ruelle-shell"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Ruelle full-screen e-ink reader shell"
+
+[dependencies]
+ruelle-core = { path = "../core" }
+ruelle-platform = { path = "../platform" }
+ruelle-protocol = { path = "../protocol" }
+tiny-skia.workspace = true
+ab_glyph.workspace = true

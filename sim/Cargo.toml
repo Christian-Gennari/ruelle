@@ -1,0 +1,15 @@
+[package]
+name = "ruelle-sim"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Simulated Kobo e-ink display backend and headless screenshot harness"
+
+[dependencies]
+ruelle-core = { path = "../core" }
+ruelle-platform = { path = "../platform" }
+ruelle-shell = { path = "../shell" }
+png.workspace = true
+
+[dev-dependencies]
+ruelle-protocol = { path = "../protocol" }

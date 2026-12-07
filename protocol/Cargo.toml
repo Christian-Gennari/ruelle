@@ -1,0 +1,13 @@
+[package]
+name = "ruelle-protocol"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Wire types for the Ruelle <-> Nostos sync protocol"
+
+[dependencies]
+serde.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

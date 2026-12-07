@@ -1,0 +1,9 @@
+[package]
+name = "ruelle-platform"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Hardware abstraction trait for Kobo e-ink devices and simulators"
+
+[dependencies]
+serde.workspace = true
