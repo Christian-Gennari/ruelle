@@ -3,7 +3,17 @@ name = "ruelled"
 version.workspace = true
 edition.workspace = true
 license = "GPL-3.0-or-later"
-description = "Ruelle local daemon for Nostos sync, Wi-Fi gating, and device control"
+description = "Ruelle OS local service for Nostos sync, Wi-Fi radio gating, and USB handoff"
 
 [dependencies]
+ruelle-core = { path = "../core" }
 ruelle-protocol = { path = "../protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+ureq = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+uuid = { workspace = true }

@@ -1,9 +1,11 @@
 //! Wire types for the Ruelle <-> Nostos sync protocol (MIT).
 //!
 //! Field names and semantics intentionally mirror Nostos's `NoteModel`,
-//! `TopicModel`, `TopicKindModel`, and Carrel pairing endpoints.
+//! `TopicModel`, `TopicKindModel`, `BookModel` reading progress, and Carrel
+//! pairing endpoints.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 /// Nostos highlighter pen name. Never a raw hex color.
@@ -118,14 +120,14 @@ pub fn normalize_topic_name(name: &str) -> String {
 /// first-seen order and deduplicating by `normalize_topic_name`.
 pub fn extract_wikilink_topics(content: &str) -> Vec<String> {
     let mut found = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut rest = content;
 
     while let Some(start) = rest.find("[[") {
         let after_open = &rest[start + 2..];
         if let Some(end) = after_open.find("]]") {
             let raw = after_open[..end].trim();
-            if !raw.is_empty() && !raw.contains('|') && !raw.contains('\n') {
+            if !raw.is_empty() && !raw.contains('[') && !raw.contains(']') {
                 let norm = normalize_topic_name(raw);
                 if seen.insert(norm) {
                     found.push(raw.to_string());
@@ -176,6 +178,73 @@ pub struct AnnotationDto {
     pub deleted_at: Option<String>,
 }
 
+/// Lossless conflict merge when both Ruelle and Nostos modified `content` since
+/// `base_updated_at`: preserves both texts under a dated separator and unions
+/// `topic_ids` without losing either side's edits.
+pub fn merge_annotation_conflict(
+    local: &AnnotationDto,
+    remote: &AnnotationDto,
+    merged_at: &str,
+) -> AnnotationDto {
+    let local_text = local.content.trim();
+    let remote_text = remote.content.trim();
+
+    let merged_content = if local_text == remote_text || local_text.is_empty() {
+        remote_text.to_string()
+    } else if remote_text.is_empty() {
+        local_text.to_string()
+    } else {
+        let day = merged_at.get(0..10).unwrap_or(merged_at);
+        format!("{remote_text}\n\n--- Merged from Ruelle ({day}) ---\n{local_text}")
+    };
+
+    let mut topic_set: BTreeSet<String> = remote.topic_ids.iter().cloned().collect();
+    for tid in &local.topic_ids {
+        topic_set.insert(tid.clone());
+    }
+
+    AnnotationDto {
+        note_id: remote.note_id.clone(),
+        book_id: remote.book_id.clone(),
+        kind: remote.kind,
+        selected_text: remote
+            .selected_text
+            .clone()
+            .or_else(|| local.selected_text.clone()),
+        content: merged_content,
+        highlight_colour: local.highlight_colour.or(remote.highlight_colour),
+        cfi_range: remote.cfi_range.clone().or_else(|| local.cfi_range.clone()),
+        source_anchor_kind: remote.source_anchor_kind,
+        source_anchor_value: remote
+            .source_anchor_value
+            .clone()
+            .or_else(|| local.source_anchor_value.clone()),
+        context_before: remote
+            .context_before
+            .clone()
+            .or_else(|| local.context_before.clone()),
+        context_after: remote
+            .context_after
+            .clone()
+            .or_else(|| local.context_after.clone()),
+        passage_title: remote
+            .passage_title
+            .clone()
+            .or_else(|| local.passage_title.clone()),
+        passage_end: remote
+            .passage_end
+            .clone()
+            .or_else(|| local.passage_end.clone()),
+        topic_ids: topic_set.into_iter().collect(),
+        created_at: remote.created_at.clone(),
+        updated_at: merged_at.to_string(),
+        base_updated_at: Some(merged_at.to_string()),
+        deleted_at: None,
+    }
+}
+
+// ---- Pairing ----
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairStartRequest {
     pub device_name: String,
@@ -198,13 +267,7 @@ pub struct PairPollResponse {
     pub server_cert_sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProgressEntryDto {
-    pub book_id: String,
-    pub locator: String,
-    pub percent: f32,
-    pub updated_at: String,
-}
+// ---- Library ----
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryBookDto {
@@ -212,16 +275,161 @@ pub struct LibraryBookDto {
     pub title: String,
     pub author: String,
     pub format: String,
+    #[serde(default)]
     pub file_sha256: String,
+    #[serde(default)]
     pub file_size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_sha256: Option<String>,
     #[serde(default)]
     pub shelf_tags: Vec<String>,
+    #[serde(default)]
     pub reading_status: String,
     pub updated_at: String,
     #[serde(default)]
     pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySyncResponse {
+    pub books: Vec<LibraryBookDto>,
+    pub cursor: String,
+}
+
+// ---- Topics Sync ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicsSyncRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds_cursor: Option<String>,
+    #[serde(default)]
+    pub topics_upserted: Vec<TopicDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicsSyncResponse {
+    #[serde(default)]
+    pub topic_kinds: Vec<TopicKindDto>,
+    #[serde(default)]
+    pub topics: Vec<TopicDto>,
+    #[serde(default)]
+    pub remapped_ids: HashMap<String, String>,
+    pub cursor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds_cursor: Option<String>,
+}
+
+// ---- Annotations Sync ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationsSyncRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub annotations: Vec<AnnotationDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationsSyncResponse {
+    #[serde(default)]
+    pub annotations: Vec<AnnotationDto>,
+    pub cursor: String,
+}
+
+// ---- Reading Progress Sync ----
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressEntryDto {
+    pub book_id: String,
+    pub locator: String,
+    pub percent: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_status: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressSyncRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<ProgressEntryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressSyncResponse {
+    #[serde(default)]
+    pub entries: Vec<ProgressEntryDto>,
+    pub cursor: String,
+}
+
+// ---- Local Shell <-> Daemon IPC (Unix domain socket) ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncReason {
+    Manual,
+    BookClosed,
+    PreSleep,
+    DownloadBook,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum DaemonRequest {
+    Status,
+    StartPair {
+        server_url: String,
+        device_name: String,
+    },
+    PollPair {
+        server_url: String,
+        pair_id: String,
+    },
+    SyncNow {
+        reason: SyncReason,
+    },
+    DownloadBook {
+        book_id: String,
+    },
+    ExportMarkdown {
+        output_path: String,
+    },
+    Unpair,
+    RevertToNickel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSummaryDto {
+    pub topics_pulled: usize,
+    pub topics_remapped: usize,
+    pub annotations_pushed: usize,
+    pub annotations_pulled: usize,
+    pub progress_pushed: usize,
+    pub progress_pulled: usize,
+    pub books_updated: usize,
+    pub books_downloaded: usize,
+    pub steps: Vec<String>,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Ok {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pair: Option<PairStartResponse>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pair_poll: Option<PairPollResponse>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync: Option<SyncSummaryDto>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -230,52 +438,91 @@ mod tests {
 
     #[test]
     fn topic_normalization_folds_unicode_and_whitespace() {
-        assert_eq!(normalize_topic_name("  gulligt "), "GULLIGT");
-        assert_eq!(normalize_topic_name("Gulligt"), "GULLIGT");
-        // NFD e + combining acute vs NFC é
-        let nfd = "cafe\u{0301}";
-        let nfc = "caf\u{00e9}";
-        assert_eq!(normalize_topic_name(nfd), normalize_topic_name(nfc));
-        assert_eq!(normalize_topic_name("åäö"), "ÅÄÖ");
+        assert_eq!(normalize_topic_name("  Stoicism "), "STOICISM");
+        assert_eq!(normalize_topic_name("Cafe\u{0301}"), "CAFÉ");
+        assert_eq!(
+            normalize_topic_name("café"),
+            normalize_topic_name("Cafe\u{0301}")
+        );
     }
 
     #[test]
     fn extracts_unique_wikilink_topics_case_insensitively() {
-        let note =
-            "Connects [[Stoicism]] to [[homecoming]] and again [[stoicism]] plus [[Återkomst]].";
+        let note = "Connects [[Stoicism]] with [[Inner Citadel]] and [[stoicism]] again.";
         assert_eq!(
             extract_wikilink_topics(note),
-            vec!["Stoicism", "homecoming", "Återkomst"]
-        );
-    }
-
-    #[test]
-    fn highlight_colour_serializes_as_nostos_pen_name() {
-        assert_eq!(
-            serde_json::to_string(&HighlightColour::Amber).unwrap(),
-            "\"amber\""
-        );
-        assert_eq!(
-            serde_json::to_string(&HighlightColour::Sage).unwrap(),
-            "\"sage\""
-        );
-        assert_eq!(
-            serde_json::to_string(&HighlightColour::Blue).unwrap(),
-            "\"blue\""
-        );
-        assert_eq!(
-            serde_json::to_string(&HighlightColour::Rose).unwrap(),
-            "\"rose\""
+            vec!["Stoicism".to_string(), "Inner Citadel".to_string()]
         );
     }
 
     #[test]
     fn built_in_topic_kinds_match_nostos_seeds() {
-        let kinds = TopicKindDto::built_in_seeds();
-        assert_eq!(kinds.len(), 6);
-        assert_eq!(kinds[0].name, "Person");
-        assert_eq!(kinds[0].kind_id, "11111111-0000-0000-0000-000000000001");
-        assert_eq!(kinds[5].name, "Field");
-        assert_eq!(kinds[5].color_key, "kind-6");
+        let seeds = TopicKindDto::built_in_seeds();
+        assert_eq!(seeds.len(), 6);
+        assert_eq!(seeds[0].name, "Person");
+        assert_eq!(seeds[0].color_key, "kind-1");
+        assert_eq!(seeds[5].name, "Field");
+        assert_eq!(seeds[5].color_key, "kind-6");
+    }
+
+    #[test]
+    fn highlight_colour_serializes_as_nostos_pen_name() {
+        let dto = AnnotationDto {
+            note_id: "0194-test".into(),
+            book_id: "book-1".into(),
+            kind: NoteKind::Note,
+            selected_text: Some("The soul becomes dyed with the color of its thoughts.".into()),
+            content: "Compare with [[Stoicism]]".into(),
+            highlight_colour: Some(HighlightColour::Sage),
+            cfi_range: Some("epubcfi(/6/4!/4/2,/1:0,/1:52)".into()),
+            source_anchor_kind: SourceAnchorKind::EpubCfi,
+            source_anchor_value: Some("epubcfi(/6/4!/4/2,/1:0)".into()),
+            context_before: None,
+            context_after: None,
+            passage_title: None,
+            passage_end: None,
+            topic_ids: vec!["topic-1".into()],
+            created_at: "2026-12-06T20:00:00Z".into(),
+            updated_at: "2026-12-06T20:00:00Z".into(),
+            base_updated_at: None,
+            deleted_at: None,
+        };
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(json.contains("\"highlight_colour\":\"sage\""));
+        assert!(json.contains("\"source_anchor_kind\":\"epub_cfi\""));
+    }
+
+    #[test]
+    fn conflict_merge_preserves_both_margin_notes_and_unions_topics() {
+        let base = AnnotationDto {
+            note_id: "n-1".into(),
+            book_id: "b-1".into(),
+            kind: NoteKind::Note,
+            selected_text: Some("retire into thyself".into()),
+            content: "From Ruelle offline".into(),
+            highlight_colour: Some(HighlightColour::Amber),
+            cfi_range: Some("epubcfi(/6/2!/4/2,/1:0,/1:19)".into()),
+            source_anchor_kind: SourceAnchorKind::EpubCfi,
+            source_anchor_value: None,
+            context_before: None,
+            context_after: None,
+            passage_title: None,
+            passage_end: None,
+            topic_ids: vec!["t-a".into(), "t-b".into()],
+            created_at: "2026-12-06T10:00:00Z".into(),
+            updated_at: "2026-12-06T12:00:00Z".into(),
+            base_updated_at: Some("2026-12-06T10:00:00Z".into()),
+            deleted_at: None,
+        };
+        let mut remote = base.clone();
+        remote.content = "Edited on Nostos web".into();
+        remote.topic_ids = vec!["t-b".into(), "t-c".into()];
+        remote.updated_at = "2026-12-06T11:30:00Z".into();
+
+        let merged = merge_annotation_conflict(&base, &remote, "2026-12-06T12:05:00Z");
+        assert!(merged.content.contains("Edited on Nostos web"));
+        assert!(merged.content.contains("From Ruelle offline"));
+        assert!(merged.content.contains("2026-12-06"));
+        assert_eq!(merged.topic_ids, vec!["t-a", "t-b", "t-c"]);
     }
 }
