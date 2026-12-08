@@ -48,7 +48,9 @@ palette.
    ```text
    /mnt/onboard/.kobo/KoboRoot.tgz
    ```
-3. Safely eject your Kobo. It installs cleanly, reboots into **Ruelle OS**, and
+3. Safely eject your Kobo. It unpacks the package and restarts, still showing
+   the stock Kobo screen while it installs the boot hook. Restart it once more
+   (hold power → Power off, then power on) and it boots into **Ruelle OS** and
    prompts you to pair with your Nostos server using a 6-character code at
    `https://<your-nostos>/pair` (managed in **Settings → Devices**, supported by
    `Christian-Gennari/Nostos#1865`).

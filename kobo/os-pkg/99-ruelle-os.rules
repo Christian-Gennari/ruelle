@@ -1,4 +1,14 @@
 # Ruelle OS reversible boot-hook installer (installed via KoboRoot.tgz).
-# Runs idempotently once /mnt/onboard is mounted to register the guarded
-# boot shim in /etc/init.d/rcS (keeping an untouched /etc/init.d/rcS.ruelle.bak).
-KERNEL=="mmcblk0p3", ACTION=="add", RUN+="/bin/sh /mnt/onboard/.adds/ruelle/scripts/install-hook.sh"
+#
+# Registers the guarded boot shim in /etc/init.d/rcS (keeping a stock copy at
+# /etc/init.d/rcS.ruelle.bak). The installer lives on the root filesystem
+# (/usr/local/ruelle) rather than on /mnt/onboard: these events fire during
+# udev coldplug, before rcS has mounted the user partition, so a script on
+# /mnt/onboard does not exist yet at this point and the rule would silently do
+# nothing. The installer itself never touches /mnt/onboard.
+#
+# It runs on every boot and is idempotent, so it also restores the hook after a
+# Kobo firmware update replaces rcS. loop0 is the event KFMon and NickelMenu
+# rely on; mmcblk0p3 is kept as a second trigger.
+KERNEL=="loop0", ACTION=="add", RUN+="/bin/sh /usr/local/ruelle/install-hook.sh"
+KERNEL=="mmcblk0p3", ACTION=="add", RUN+="/bin/sh /usr/local/ruelle/install-hook.sh"

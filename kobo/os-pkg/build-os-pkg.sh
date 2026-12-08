@@ -20,7 +20,7 @@ for bin in ruelle-shell ruelled ruelle-hil-tool; do
 done
 
 mkdir -p "$OUT_DIR"
-mkdir -p   "$STAGE_DIR/etc/udev/rules.d"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/bin"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/fonts"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/logs"
+mkdir -p   "$STAGE_DIR/etc/udev/rules.d"   "$STAGE_DIR/usr/local/ruelle"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/bin"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/fonts"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/logs"
 
 # 1. ARMv7 universal binaries
 for bin in ruelle-shell ruelled ruelle-hil-tool; do
@@ -30,7 +30,11 @@ done
 
 # 2. Boot takeover, Wi-Fi gating, USB handoff, and uninstall scripts
 cp "$ROOT_DIR/kobo/os-pkg/99-ruelle-os.rules" "$STAGE_DIR/etc/udev/rules.d/99-ruelle-os.rules"
-for s in install-hook.sh ruelle-boot.sh wifi-ctl.sh usb-gadget.sh uninstall.sh; do
+# The rcS hook installer must live on the root filesystem: udev runs it before
+# /mnt/onboard is mounted (see 99-ruelle-os.rules).
+cp "$ROOT_DIR/kobo/os-pkg/scripts/install-hook.sh" "$STAGE_DIR/usr/local/ruelle/install-hook.sh"
+chmod 0755 "$STAGE_DIR/usr/local/ruelle/install-hook.sh"
+for s in ruelle-boot.sh wifi-ctl.sh usb-gadget.sh uninstall.sh; do
   cp "$ROOT_DIR/kobo/os-pkg/scripts/$s" "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts/$s"
   chmod 0755 "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts/$s"
 done
@@ -57,7 +61,12 @@ copy_font_if_found "DejaVuSans.ttf"   /usr/share/fonts/truetype/dejavu/DejaVuSan
 copy_font_if_found "DejaVuSans-Bold.ttf"   /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
 
 TARBALL="$OUT_DIR/KoboRoot.tgz"
-tar -czf "$TARBALL" -C "$STAGE_DIR" .
+# The Kobo unpacks this archive over / as root, and the entries for ./, ./etc,
+# ./usr, ... overwrite the ownership and mode of those real directories. mktemp
+# creates the stage dir as 0700, so normalise every directory to 0755 and store
+# everything as root:root instead of the build user's uid.
+find "$STAGE_DIR" -type d -exec chmod 0755 {} +
+tar --owner=0 --group=0 --numeric-owner -czf "$TARBALL" -C "$STAGE_DIR" .
 
 echo "Built universal reversible Ruelle OS package: $TARBALL"
 tar -tzf "$TARBALL" | sort
