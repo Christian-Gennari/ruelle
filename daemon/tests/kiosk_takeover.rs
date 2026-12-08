@@ -150,14 +150,90 @@ fn install_hook_inserts_before_nickel_once_and_uninstall_restores_stock_rcs() {
     );
     assert!(dir.path().join("rcS.ruelle.bak").exists());
 
-    // Uninstall restores stock rcS byte-for-byte
+    // Uninstall restores stock rcS byte-for-byte and removes the rootfs pieces
+    let udev_rule = dir.path().join("99-ruelle-os.rules");
+    fs::write(&udev_rule, "# rule
+").unwrap();
+    let rootfs_dir = dir.path().join("usr-local-ruelle");
+    fs::create_dir_all(&rootfs_dir).unwrap();
+    fs::write(rootfs_dir.join("install-hook.sh"), "#!/bin/sh
+").unwrap();
     let st = Command::new("sh")
         .arg(&uninstall_script)
         .env("RUELLE_DIR", dir.path().join("ruelle"))
         .env("RUELLE_RCS_PATH", &rcs)
+        .env("RUELLE_UDEV_RULE_PATH", &udev_rule)
+        .env("RUELLE_ROOTFS_DIR", &rootfs_dir)
         .status()
         .unwrap();
     assert!(st.success());
     assert_eq!(fs::read_to_string(&rcs).unwrap(), stock_rcs);
+    assert!(!udev_rule.exists(), "uninstall must remove the udev rule");
+    assert!(!rootfs_dir.exists(), "uninstall must remove /usr/local/ruelle");
     assert!(!dir.path().join("rcS.ruelle.bak").exists());
+}
+
+#[test]
+fn install_hook_leaves_rcs_untouched_without_nickel_launch_line() {
+    let dir = tempdir().unwrap();
+    let rcs = dir.path().join("rcS");
+    let odd_rcs = "#!/bin/sh
+mount -a
+/usr/bin/some-other-launcher &
+";
+    fs::write(&rcs, odd_rcs).unwrap();
+
+    let install_script = repo_root().join("kobo/os-pkg/scripts/install-hook.sh");
+    let st = Command::new("sh")
+        .arg(&install_script)
+        .env("RUELLE_RCS_PATH", &rcs)
+        .status()
+        .unwrap();
+    assert!(st.success(), "udev hook must not fail the boot");
+    assert_eq!(
+        fs::read_to_string(&rcs).unwrap(),
+        odd_rcs,
+        "hook must never be appended after Nickel has already started"
+    );
+    assert!(!dir.path().join("rcS.ruelle.bak").exists());
+    assert!(!dir.path().join("rcS.ruelle.lock").exists());
+}
+
+#[test]
+fn install_hook_reinstalls_after_firmware_update_and_refreshes_backup() {
+    let dir = tempdir().unwrap();
+    let rcs = dir.path().join("rcS");
+    let install_script = repo_root().join("kobo/os-pkg/scripts/install-hook.sh");
+    let run_install = || {
+        let st = Command::new("sh")
+            .arg(&install_script)
+            .env("RUELLE_RCS_PATH", &rcs)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+
+    let old_fw = "#!/bin/sh
+# fw 4.45
+/usr/local/Kobo/nickel -platform kobo &
+";
+    fs::write(&rcs, old_fw).unwrap();
+    run_install();
+
+    // A firmware update replaces rcS with a new stock script (no hook).
+    let new_fw = "#!/bin/sh
+# fw 4.46
+/usr/local/Kobo/nickel -platform kobo -skipFontLoad &
+";
+    fs::write(&rcs, new_fw).unwrap();
+    run_install();
+
+    let patched = fs::read_to_string(&rcs).unwrap();
+    assert!(patched.contains("ruelle-boot.sh"));
+    assert!(patched.contains("# fw 4.46"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("rcS.ruelle.bak")).unwrap(),
+        new_fw,
+        "backup must track the current firmware's stock rcS"
+    );
 }
