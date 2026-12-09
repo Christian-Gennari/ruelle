@@ -1012,9 +1012,16 @@ impl AppState {
         self.nostos_connected = self.store.get_kv("paired")?.as_deref() == Some("1");
         self.auto_sync_progress = self.store.get_kv("auto_sync_progress")?.as_deref() != Some("0");
 
-        self.active_book_index = prev_book_id
-            .and_then(|id| self.books.iter().position(|b| b.id == id))
-            .unwrap_or(0);
+        let still_there = prev_book_id
+            .as_ref()
+            .and_then(|id| self.books.iter().position(|b| &b.id == id));
+        if still_there.is_none() && prev_book_id.is_some() && self.screen == Screen::Reader {
+            // The open book was removed (deleted in Nostos): do not show a
+            // different book in its place.
+            self.screen = Screen::Library;
+            self.set_status("This book was removed from your library.");
+        }
+        self.active_book_index = still_there.unwrap_or(0);
         self.active_highlight_index =
             prev_hl_id.and_then(|id| self.highlights.iter().position(|h| h.id == id));
         if self.screen == Screen::Reader && !self.books.is_empty() {
@@ -1506,6 +1513,47 @@ impl AppState {
 
 /// Chapter and paragraph of a stored highlight: by its text when the book
 /// is loaded, otherwise from its CFI (spine step → chapter, `/4/N` → paragraph).
+/// Fold the differences between Nostos' stored selection and the text Ruelle
+/// extracts: curly quotes, dashes, soft hyphens and runs of whitespace.
+fn normalize_for_match(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        let c = match c {
+            '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{2032}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201F}' | '\u{2033}' => '"',
+            '\u{2010}'..='\u{2015}' => '-',
+            '\u{00AD}' | '\u{200B}' => continue,
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if c == ' ' {
+            if !space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = true;
+        } else {
+            out.push(c);
+            space = false;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// The part of a selection used to find it: its first line, without the
+/// quote marks Nostos sometimes wraps around it, cut to a length that still
+/// identifies the passage but stays inside one paragraph.
+fn selection_key(selected_text: &str) -> String {
+    let first = selected_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let norm = normalize_for_match(first);
+    let norm = norm.trim_matches(|c: char| c == '"' || c == '\'' || c == ' ');
+    norm.chars().take(48).collect()
+}
+
 fn resolve_highlight_position(
     books: &[Book],
     book_id: &str,
@@ -1513,37 +1561,84 @@ fn resolve_highlight_position(
     selected_text: &str,
 ) -> (usize, usize) {
     let book = books.iter().find(|b| b.id == book_id);
-    if let Some(book) = book {
-        let needle = selected_text.trim();
-        if !needle.is_empty() {
-            for ch in book.document.chapters.iter() {
-                if let Some(pos) = ch.paragraphs.iter().position(|p| p.contains(needle)) {
-                    return (ch.index, pos);
+    let fallback = locator_position(book, cfi_range);
+    let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
+        return fallback;
+    };
+    let key = selection_key(selected_text);
+    if key.chars().count() < 4 {
+        return fallback;
+    }
+    // Several matches (a repeated phrase): prefer the one nearest the locator.
+    let mut best: Option<(usize, usize)> = None;
+    for ch in book.document.chapters.iter() {
+        for (pi, p) in ch.paragraphs.iter().enumerate() {
+            if normalize_for_match(p).contains(&key) {
+                let cand = (ch.index, pi);
+                let dist = |c: (usize, usize)| {
+                    c.0.abs_diff(fallback.0) * 100_000 + c.1.abs_diff(fallback.1)
+                };
+                if best.is_none_or(|b| dist(cand) < dist(b)) {
+                    best = Some(cand);
                 }
             }
         }
     }
+    best.unwrap_or(fallback)
+}
+
+/// Best guess from a stored locator alone: an EPUB CFI names the spine item
+/// and the top-level element; a Nostos PDF locator names the page.
+fn locator_position(book: Option<&Book>, locator: Option<&str>) -> (usize, usize) {
+    let Some(loc) = locator else {
+        return (0, 0);
+    };
+    if let Some(page) = pdf_locator_page(loc) {
+        let chapter = book
+            .and_then(|b| {
+                b.document
+                    .chapters
+                    .iter()
+                    .find(|c| c.spine_index + 1 == page)
+            })
+            .map(|c| c.index)
+            .unwrap_or(0);
+        return (chapter, 0);
+    }
     let mut chapter = 0;
-    let mut para = 0;
-    if let Some(cfi) = cfi_range {
-        if let (Some(spine), Some(book)) = (reader::cfi_spine_index(cfi), book) {
-            if let Some(ch) = book
-                .document
-                .chapters
-                .iter()
-                .find(|c| c.spine_index == spine)
-            {
-                chapter = ch.index;
-            }
+    if let (Some(spine), Some(book)) = (reader::cfi_spine_index(loc), book) {
+        if let Some(ch) = book
+            .document
+            .chapters
+            .iter()
+            .find(|c| c.spine_index == spine)
+        {
+            chapter = ch.index;
         }
-        if let Some(after) = cfi.split("!/4/").nth(1) {
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(step) = digits.parse::<usize>() {
-                para = (step / 2).saturating_sub(1);
-            }
+    }
+    // "epubcfi(/6/38!/4/12/...)" or the range form "epubcfi(/6/38!/4,/300/1:0,...)".
+    let mut para = 0;
+    if let Some(after) = loc.split('!').nth(1) {
+        let rest = after.strip_prefix("/4").unwrap_or(after);
+        let rest = rest.strip_prefix(',').unwrap_or(rest);
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(step) = digits.parse::<usize>() {
+            para = (step / 2).saturating_sub(1);
         }
     }
     (chapter, para)
+}
+
+/// Nostos stores PDF positions as JSON: `{"pageNumber":274,"rects":[...]}`.
+fn pdf_locator_page(loc: &str) -> Option<usize> {
+    let after = loc.split("\"pageNumber\"").nth(1)?;
+    let digits: String = after
+        .trim_start_matches([':', ' '])
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 #[cfg(test)]
@@ -1821,5 +1916,99 @@ mod tests {
         };
         book.place_at_saved_progress(Some(&prog));
         assert_eq!(book.pages[book.current_page].chapter_index, 1);
+    }
+
+    #[test]
+    fn nostos_selections_match_despite_quotes_and_paragraph_breaks() {
+        let mut book = two_chapter_book_with_skipped_cover();
+        let mut doc = (*book.document).clone();
+        doc.chapters[1].paragraphs = vec![
+            "Zarathustra said this to his heart, and went on.".into(),
+            "Then he came to the town \u{2018}by the forest\u{2019}.".into(),
+        ];
+        book.document = Arc::new(doc);
+        let books = vec![book];
+        let id = books[0].id.clone();
+        // Spans two paragraphs.
+        assert_eq!(
+            resolve_highlight_position(
+                &books,
+                &id,
+                None,
+                "Zarathustra said this to his heart, and went on.\nThen he came"
+            ),
+            (1, 0)
+        );
+        // Straight quotes and wrapping quote marks from Nostos.
+        assert_eq!(
+            resolve_highlight_position(
+                &books,
+                &id,
+                None,
+                "\"Then he came to the town 'by the forest'.\""
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn locators_alone_place_pdf_pages_and_cfi_ranges() {
+        let book = two_chapter_book_with_skipped_cover();
+        assert_eq!(
+            pdf_locator_page("{\"pageNumber\":274,\"rects\":[]}"),
+            Some(274)
+        );
+        assert_eq!(
+            locator_position(Some(&book), Some("epubcfi(/6/6!/4,/4/1:0,/4/1:5)")),
+            (1, 1)
+        );
+        assert_eq!(
+            locator_position(Some(&book), Some("epubcfi(/6/4!/4/2/1:0)")),
+            (0, 0)
+        );
+        assert_eq!(locator_position(Some(&book), None), (0, 0));
+    }
+
+    #[test]
+    fn reader_returns_to_library_when_the_open_book_is_removed() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        for id in ["a", "b"] {
+            store
+                .upsert_book(&store::StoredBook {
+                    id: id.into(),
+                    title: id.to_uppercase(),
+                    author: "X".into(),
+                    format: "epub".into(),
+                    file_path: Some(format!("/nonexistent/{id}.epub")),
+                    file_sha256: id.into(),
+                    file_size: 1,
+                    cover_sha256: None,
+                    shelf_tags: vec![],
+                    reading_status: "reading".into(),
+                    updated_at: "2026-12-09T00:00:00Z".into(),
+                    deleted: false,
+                })
+                .unwrap();
+        }
+        let mut state = AppState::from_store(store, 1072, 1448).unwrap();
+        let b = state.books.iter().position(|x| x.id == "b").unwrap();
+        state.open_book(b);
+        assert_eq!(state.screen, Screen::Reader);
+        let mut gone = state
+            .store
+            .list_books()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == "b")
+            .unwrap();
+        gone.deleted = true;
+        state.store.upsert_book(&gone).unwrap();
+        state.reload_from_store().unwrap();
+        assert!(
+            state.books.iter().all(|x| x.id != "b"),
+            "deleted books are hidden"
+        );
+        assert_eq!(state.screen, Screen::Library);
+        assert!(state.status_banner.is_some());
     }
 }

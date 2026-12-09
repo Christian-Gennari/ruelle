@@ -192,12 +192,11 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                 ShellSignal::FrontlightChanged { brightness, warmth } => {
                                     controls.set_frontlight(brightness, warmth);
                                 }
-                                ShellSignal::RequestSync => {
+                                ShellSignal::RequestSync { reason } => {
+                                    let quiet = reason == SyncReason::BookClosed;
                                     match send_daemon_ipc(
                                         &socket_path,
-                                        &DaemonRequest::SyncNow {
-                                            reason: SyncReason::Manual,
-                                        },
+                                        &DaemonRequest::SyncNow { reason },
                                     ) {
                                         Ok(DaemonResponse::Ok {
                                             sync: Some(summary),
@@ -207,12 +206,18 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                             shell.state.sync_steps = summary.steps;
                                             let _ = shell.state.reload_from_store();
                                             shell.state.last_sync_label = "Just now".into();
-                                            shell.state.set_status(message);
+                                            if !quiet {
+                                                shell.state.set_status(message);
+                                            }
                                         }
                                         Ok(DaemonResponse::Ok { message, .. }) => {
                                             let _ = shell.state.reload_from_store();
-                                            shell.state.set_status(message);
+                                            if !quiet {
+                                                shell.state.set_status(message);
+                                            }
                                         }
+                                        Ok(DaemonResponse::Error { .. }) if quiet => {}
+                                        Err(_) if quiet => {}
                                         Ok(DaemonResponse::Error { message }) => {
                                             shell
                                                 .state
