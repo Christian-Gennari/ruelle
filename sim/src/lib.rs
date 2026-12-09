@@ -394,6 +394,62 @@ mod tests {
         }
     }
 
+    /// Screenshot every non-reader screen against a real database copy:
+    /// `RUELLE_TOUR_DB=/work/target/device.db RUELLE_SHOT_DIR=/work/target/tour
+    /// cargo test -p ruelle-sim tour_real -- --ignored`
+    #[test]
+    #[ignore]
+    fn tour_real_database_screens() {
+        let db = std::env::var("RUELLE_TOUR_DB").expect("RUELLE_TOUR_DB");
+        let dir =
+            std::path::PathBuf::from(std::env::var("RUELLE_SHOT_DIR").expect("RUELLE_SHOT_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = std::path::Path::new(&db).with_extension("tour.db");
+        std::fs::copy(&db, &copy).unwrap();
+        let state = AppState::open(&copy, 1072, 1448).expect("open db");
+        let mut shell = Shell::new(state, FontPack::load_default().unwrap());
+        let mut d = SimDisplay::new(DeviceProfile::ClaraBw);
+        let mut n = 0;
+        let mut shot = |d: &SimDisplay, name: &str| {
+            n += 1;
+            d.save_png(&dir.join(format!("{n:02}-{name}.png"))).unwrap();
+        };
+        shell.apply_action(Action::OpenLibrary, &mut d);
+        shot(&d, "library");
+        for p in 0..3 {
+            if shell.hit_center(&Action::LibraryNextPage).is_none() {
+                break;
+            }
+            shell.apply_action(Action::LibraryNextPage, &mut d);
+            shot(&d, &format!("library-p{}", p + 2));
+        }
+        shell.apply_action(Action::OpenNotes, &mut d);
+        shot(&d, "notes");
+        shell.apply_action(Action::NotesNextPage, &mut d);
+        shot(&d, "notes-p2");
+        shell.apply_action(Action::OpenTopics, &mut d);
+        shot(&d, "topics");
+        // Topic with the most highlights.
+        let best = shell
+            .state
+            .topics
+            .iter()
+            .max_by_key(|t| shell.state.highlights_for_topic(&t.id))
+            .map(|t| t.id.clone());
+        if let Some(t) = best {
+            shell.apply_action(Action::OpenTopicDetail(t), &mut d);
+            shot(&d, "topic-detail");
+        }
+        shell.apply_action(Action::OpenSync, &mut d);
+        shot(&d, "sync");
+        shell.apply_action(Action::OpenSettings, &mut d);
+        shot(&d, "settings");
+        shell.apply_action(Action::OpenWifi, &mut d);
+        shot(&d, "wifi");
+        shell.apply_action(Action::OpenPair, &mut d);
+        shot(&d, "pair");
+    }
+
     /// Battle test against a real library: `RUELLE_BATTLE_DB=/work/target/battle.db
     /// cargo test --release -p ruelle-sim battle -- --ignored --nocapture`
     #[test]
