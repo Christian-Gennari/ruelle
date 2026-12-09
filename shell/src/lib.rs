@@ -173,6 +173,45 @@ impl Metrics {
     }
 }
 
+/// Bounding box of the pixels that differ between two RGBA frames, padded a
+/// little so anti-aliased glyph edges are always inside the refreshed area.
+/// `None` when the frames are identical.
+fn changed_rect(old: &[u8], new: &[u8], width: u32, height: u32) -> Option<Rect> {
+    let row = width as usize * 4;
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+    for (y, (a, b)) in old.chunks_exact(row).zip(new.chunks_exact(row)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let first = a.iter().zip(b).position(|(p, q)| p != q)? / 4;
+        let last = row / 4
+            - 1
+            - a.iter()
+                .rev()
+                .zip(b.iter().rev())
+                .position(|(p, q)| p != q)?
+                / 4;
+        x0 = x0.min(first);
+        x1 = x1.max(last);
+        y0 = y0.min(y);
+        y1 = y1.max(y);
+    }
+    if x0 == usize::MAX {
+        return None;
+    }
+    const PAD: usize = 8;
+    let x0 = x0.saturating_sub(PAD);
+    let y0 = y0.saturating_sub(PAD);
+    let x1 = (x1 + PAD).min(width as usize - 1);
+    let y1 = (y1 + PAD).min(height as usize - 1);
+    Some(Rect {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0 + 1) as u32,
+        height: (y1 - y0 + 1) as u32,
+    })
+}
+
 pub struct Shell {
     pub state: AppState,
     fonts: FontPack,
@@ -183,6 +222,9 @@ pub struct Shell {
     touch_start: Option<(i32, i32, Instant)>,
     /// Base letter whose accent row is open on the keyboard.
     accent_key: Option<char>,
+    /// RGBA of the last frame sent to the display, so each refresh only
+    /// updates the pixels that changed.
+    last_frame: Vec<u8>,
 }
 
 impl Shell {
@@ -200,6 +242,7 @@ impl Shell {
             partial_count: 0,
             touch_start: None,
             accent_key: None,
+            last_frame: Vec::new(),
         }
     }
 
@@ -208,12 +251,30 @@ impl Shell {
     }
 
     pub fn render<D: Display>(&mut self, display: &mut D, requested_mode: RefreshMode) {
+        self.render_with(display, requested_mode, true);
+    }
+
+    /// Refresh after a keystroke in a text field. Uses the clean grayscale
+    /// partial waveform on just the changed pixels (A2/DU turn anti-aliased
+    /// glyphs ragged and leave ghosts on delete) and does not count towards
+    /// the periodic full-flash refresh, so typing never flashes the screen.
+    fn render_typing<D: Display>(&mut self, display: &mut D) {
+        self.render_with(display, RefreshMode::Partial, false);
+    }
+
+    fn render_with<D: Display>(
+        &mut self,
+        display: &mut D,
+        requested_mode: RefreshMode,
+        count_partial: bool,
+    ) {
         let spec = display.spec();
         self.state
             .set_viewport_with_dpi(spec.width, spec.height, spec.dpi);
         let m = Metrics::for_dpi(spec.dpi);
 
         let mode = match requested_mode {
+            RefreshMode::Partial if !count_partial => RefreshMode::Partial,
             RefreshMode::Partial => {
                 self.partial_count += 1;
                 if self.partial_count >= self.state.typography.full_refresh_interval.max(1) {
@@ -262,8 +323,19 @@ impl Shell {
             self.draw_status_banner(&mut pixmap, m, with_nav);
         }
 
-        display.pixels_mut().copy_from_slice(pixmap.data());
-        display.flush(Rect::full(spec.width, spec.height), mode);
+        let frame = pixmap.data();
+        let rect = if mode == RefreshMode::Full || self.last_frame.len() != frame.len() {
+            Some(Rect::full(spec.width, spec.height))
+        } else {
+            changed_rect(&self.last_frame, frame, spec.width, spec.height)
+        };
+        self.last_frame.clear();
+        self.last_frame.extend_from_slice(frame);
+        let Some(rect) = rect else {
+            return; // Nothing changed on screen.
+        };
+        display.pixels_mut().copy_from_slice(frame);
+        display.flush(rect, mode);
     }
 
     /// Render a calm full-refresh sleep screen right before suspending Kobo
@@ -273,6 +345,7 @@ impl Shell {
         let m = Metrics::for_dpi(spec.dpi);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
         self.paint_sleep(&mut pixmap, m);
+        self.last_frame.clear();
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
     }
@@ -284,6 +357,7 @@ impl Shell {
         let m = Metrics::for_dpi(spec.dpi);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
         self.paint_usb(&mut pixmap, m);
+        self.last_frame.clear();
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
     }
@@ -476,10 +550,10 @@ impl Shell {
         match action {
             Action::ShowAccents(base) => {
                 self.accent_key = Some(base);
-                self.render(display, RefreshMode::FastMono);
+                self.render_typing(display);
             }
             Action::DismissAccents => {
-                self.render(display, RefreshMode::FastMono);
+                self.render_typing(display);
             }
             Action::OpenLibrary => {
                 let was_reader = self.state.screen == Screen::Reader;
@@ -819,12 +893,12 @@ impl Shell {
             }
             Action::ToggleShift => {
                 self.state.kbd_shift = !self.state.kbd_shift;
-                self.render(display, RefreshMode::FastMono);
+                self.render_typing(display);
             }
             Action::ToggleSymbols => {
                 self.state.kbd_symbols = !self.state.kbd_symbols;
                 self.state.kbd_shift = false;
-                self.render(display, RefreshMode::FastMono);
+                self.render_typing(display);
             }
             Action::KeyChar(ch) => {
                 let typed = if self.state.kbd_shift && ch.is_alphabetic() {
@@ -836,24 +910,24 @@ impl Shell {
                 match self.state.screen {
                     Screen::TopicPicker => {
                         self.state.topic_search_query.push(typed);
-                        self.render(display, RefreshMode::FastMono);
+                        self.render_typing(display);
                     }
                     Screen::NoteComposer => {
                         self.state.note_draft.push(typed);
-                        self.render(display, RefreshMode::FastMono);
+                        self.render_typing(display);
                     }
                     Screen::Pair if self.state.pair_editing_url => {
                         self.state.nostos_server_url.push(typed);
-                        self.render(display, RefreshMode::FastMono);
+                        self.render_typing(display);
                     }
                     Screen::Wifi => match self.state.wifi_editing {
                         WifiEditField::Ssid => {
                             self.state.wifi_ssid_draft.push(typed);
-                            self.render(display, RefreshMode::FastMono);
+                            self.render_typing(display);
                         }
                         WifiEditField::Password => {
                             self.state.wifi_password_draft.push(typed);
-                            self.render(display, RefreshMode::FastMono);
+                            self.render_typing(display);
                         }
                         WifiEditField::None => {}
                     },
@@ -863,24 +937,24 @@ impl Shell {
             Action::KeyBackspace => match self.state.screen {
                 Screen::TopicPicker => {
                     self.state.topic_search_query.pop();
-                    self.render(display, RefreshMode::FastMono);
+                    self.render_typing(display);
                 }
                 Screen::NoteComposer => {
                     self.state.note_draft.pop();
-                    self.render(display, RefreshMode::FastMono);
+                    self.render_typing(display);
                 }
                 Screen::Pair if self.state.pair_editing_url => {
                     self.state.nostos_server_url.pop();
-                    self.render(display, RefreshMode::FastMono);
+                    self.render_typing(display);
                 }
                 Screen::Wifi => match self.state.wifi_editing {
                     WifiEditField::Ssid => {
                         self.state.wifi_ssid_draft.pop();
-                        self.render(display, RefreshMode::FastMono);
+                        self.render_typing(display);
                     }
                     WifiEditField::Password => {
                         self.state.wifi_password_draft.pop();
-                        self.render(display, RefreshMode::FastMono);
+                        self.render_typing(display);
                     }
                     WifiEditField::None => {}
                 },
@@ -889,7 +963,7 @@ impl Shell {
             Action::KeyWikilinkPrefix => {
                 if self.state.screen == Screen::NoteComposer {
                     self.state.note_draft.push_str("[[");
-                    self.render(display, RefreshMode::FastMono);
+                    self.render_typing(display);
                 }
             }
             Action::InsertWikilink(name) => {
@@ -1038,6 +1112,7 @@ mod tests {
         spec: DisplaySpec,
         pixels: Vec<u8>,
         flushes: usize,
+        log: Vec<(Rect, RefreshMode)>,
     }
 
     impl TestDisplay {
@@ -1047,6 +1122,7 @@ mod tests {
                 spec,
                 pixels: vec![255; (spec.width * spec.height * 4) as usize],
                 flushes: 0,
+                log: Vec::new(),
             }
         }
     }
@@ -1060,8 +1136,9 @@ mod tests {
             &mut self.pixels
         }
 
-        fn flush(&mut self, _rect: Rect, _mode: RefreshMode) {
+        fn flush(&mut self, rect: Rect, mode: RefreshMode) {
             self.flushes += 1;
+            self.log.push((rect, mode));
         }
     }
 
@@ -1243,6 +1320,55 @@ mod tests {
             shell.apply_action(Action::OpenWifi, &mut display);
             assert_eq!(shell.state.viewport_dpi, display.spec().dpi);
         }
+    }
+
+    #[test]
+    fn typing_refreshes_every_key_on_a_small_clean_region_without_flashing() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::OpenWifi, &mut display);
+        shell.apply_action(Action::EditWifiField(WifiEditField::Password), &mut display);
+        let spec = display.spec();
+        let screen_area = spec.width as u64 * spec.height as u64;
+
+        // Far more keystrokes than the full-refresh interval.
+        let keys = "correct-horse-battery-staple-1234567890";
+        for ch in keys.chars() {
+            let before = display.log.len();
+            shell.apply_action(Action::KeyChar(ch), &mut display);
+            assert_eq!(display.log.len(), before + 1, "key {ch:?} must refresh");
+            let (rect, mode) = display.log[before];
+            assert_eq!(
+                mode,
+                RefreshMode::Partial,
+                "typing must not flash or use A2/DU"
+            );
+            assert!(
+                (rect.width as u64 * rect.height as u64) * 4 < screen_area,
+                "typing must refresh only the changed area, got {rect:?}"
+            );
+        }
+        for _ in 0..5 {
+            let before = display.log.len();
+            shell.apply_action(Action::KeyBackspace, &mut display);
+            assert_eq!(display.log.len(), before + 1, "backspace must refresh");
+            assert_eq!(display.log[before].1, RefreshMode::Partial);
+        }
+    }
+
+    #[test]
+    fn changed_rect_bounds_only_differing_pixels() {
+        let (w, h) = (64u32, 32u32);
+        let old = vec![255u8; (w * h * 4) as usize];
+        assert_eq!(changed_rect(&old, &old, w, h), None);
+        let mut new = old.clone();
+        let i = ((10 * w + 20) * 4) as usize;
+        new[i] = 0;
+        let r = changed_rect(&old, &new, w, h).unwrap();
+        assert!(r.contains(20, 10));
+        assert_eq!((r.x, r.y, r.width, r.height), (12, 2, 17, 17));
     }
 
     #[test]

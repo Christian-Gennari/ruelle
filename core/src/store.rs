@@ -560,6 +560,28 @@ impl RuelleStore {
         remote_updated_at: &str,
     ) -> Result<bool> {
         if let Some(existing) = self.get_progress(book_id)? {
+            // Never read on this device (still on the first page): take the
+            // Nostos position directly instead of offering it in a banner.
+            if existing.percent == 0
+                && existing.page_index == 0
+                && !existing.dirty
+                && remote_locator != existing.locator
+            {
+                self.conn.execute(
+                    "UPDATE progress
+                     SET locator = ?2, percent = ?3, page_index = 0, total_pages = 1,
+                         updated_at = ?4, remote_locator = NULL, remote_percent = NULL,
+                         remote_updated_at = NULL
+                     WHERE book_id = ?1",
+                    params![
+                        book_id,
+                        remote_locator,
+                        remote_percent as i64,
+                        remote_updated_at
+                    ],
+                )?;
+                return Ok(true);
+            }
             if remote_updated_at > existing.updated_at.as_str()
                 && remote_locator != existing.locator
             {
@@ -1526,6 +1548,30 @@ mod tests {
             updated_at: "2026-12-06T12:00:00Z".into(),
             deleted: false,
         }
+    }
+
+    #[test]
+    fn remote_progress_is_adopted_for_a_book_not_yet_read_on_device() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        store.upsert_book(&sample_book("book-1")).unwrap();
+        // First pull creates the row with Nostos's position.
+        assert!(store
+            .record_remote_progress("book-1", "loc-a", 20, "2026-12-08T10:00:00Z")
+            .unwrap());
+        // A newer pull while still unread on the device (row not dirty, page 0)
+        // must move the position too, not just offer a banner.
+        let p = store.get_progress("book-1").unwrap().unwrap();
+        assert_eq!(p.percent, 20);
+        store
+            .conn
+            .execute("UPDATE progress SET percent = 0", [])
+            .unwrap();
+        assert!(store
+            .record_remote_progress("book-1", "loc-b", 44, "2026-12-09T10:00:00Z")
+            .unwrap());
+        let p = store.get_progress("book-1").unwrap().unwrap();
+        assert_eq!((p.locator.as_str(), p.percent), ("loc-b", 44));
+        assert_eq!(p.remote_percent, None);
     }
 
     #[test]

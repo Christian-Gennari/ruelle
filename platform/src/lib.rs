@@ -86,7 +86,7 @@ impl DeviceProfile {
 /// Logical e-ink refresh intent mapped to each Kobo EPDC generation's waveform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshMode {
-    /// Fast monochrome update (A2 / DU): active drag handles, keyboard typing.
+    /// Fast monochrome update (A2 / DU): active drag handles and sliders.
     FastMono,
     /// Grayscale / color partial update (GC16 partial): page turns, sheets.
     Partial,

@@ -243,6 +243,8 @@ pub struct KoboDisplay {
     is_kaleido3: bool,
     flipped_180: bool,
     marker: u32,
+    /// MediaTek: marker of the last update that may still be on the panel.
+    pending_marker: Option<u32>,
     staging: Vec<u8>,
 }
 
@@ -378,12 +380,36 @@ impl KoboDisplay {
             is_kaleido3: info.is_kaleido3,
             flipped_180: false,
             marker: 1,
+            pending_marker: None,
             staging: vec![255u8; (width * height * 4) as usize],
         })
     }
 
     pub fn set_flipped_180(&mut self, flipped: bool) {
         self.flipped_180 = flipped;
+    }
+
+    /// MediaTek HWTCON drops or merges an update that collides with one still
+    /// in flight, and rewriting the framebuffer under a running waveform
+    /// leaves half-drawn glyphs. Before touching the framebuffer, wait until
+    /// the previous update has finished so every keystroke lands, in order.
+    fn wait_for_previous_update(&mut self) {
+        if self.epdc != EpdcFamily::MediatekHwtcon {
+            return;
+        }
+        if let Some(marker) = self.pending_marker.take() {
+            let mut wait = HwtconUpdateMarkerData {
+                update_marker: marker,
+                collision_test: 0,
+            };
+            unsafe {
+                let _ = libc::ioctl(
+                    self.fb_file.as_raw_fd(),
+                    HWTCON_WAIT_FOR_UPDATE_COMPLETE as _,
+                    &mut wait,
+                );
+            }
+        }
     }
 
     fn dispatch_epdc_update(&mut self, rect: Rect, mode: RefreshMode) {
@@ -485,6 +511,7 @@ impl KoboDisplay {
                             HWTCON_WAIT_FOR_UPDATE_SUBMISSION as _,
                             &mut sub_marker,
                         );
+                        self.pending_marker = Some(self.marker);
                     }
                 }
             }
@@ -512,6 +539,7 @@ impl Display for KoboDisplay {
     }
 
     fn flush(&mut self, rect: Rect, mode: RefreshMode) {
+        self.wait_for_previous_update();
         // SAFETY: `mmap_ptr` is valid for `mmap_len` bytes until Drop and `fb_offset < mmap_len`.
         let fb_slice = unsafe {
             std::slice::from_raw_parts_mut(
