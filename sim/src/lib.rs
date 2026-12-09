@@ -230,4 +230,176 @@ mod tests {
         assert_eq!(shell.state.screen, Screen::Reader);
         assert!(shell.state.highlights[0].note.contains("[[Homecoming]]"));
     }
+
+    #[test]
+    fn opening_an_unloaded_book_shows_a_notice_first() {
+        let fonts = FontPack::load_default().expect("fonts installed in dev container");
+        let mut state = AppState::sample();
+        state.books[0].loaded = false;
+        state.books[0].file_path = Some("/nonexistent/slow.epub".into());
+        state.screen = Screen::Library;
+        let mut shell = Shell::new(state, fonts);
+        let mut display = SimDisplay::new(DeviceProfile::ClaraBw);
+        shell.render(&mut display, RefreshMode::Full);
+        let partial = display.metrics.partial_count;
+        let full = display.metrics.full_count;
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(shell.state.screen, Screen::Reader);
+        assert_eq!(display.metrics.partial_count, partial + 1, "notice drawn");
+        assert_eq!(display.metrics.full_count, full + 1, "reader drawn");
+        assert!(shell.state.status_banner.is_none(), "notice cleared");
+        // An already-open book opens without the notice.
+        shell.apply_action(Action::OpenLibrary, &mut display);
+        let partial = display.metrics.partial_count;
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(display.metrics.partial_count, partial);
+    }
+
+    #[test]
+    fn leaving_a_book_syncs_progress_without_downloading_books() {
+        use ruelle_protocol::SyncReason;
+        use ruelle_shell::ShellSignal;
+        let fonts = FontPack::load_default().expect("fonts installed in dev container");
+        let mut state = AppState::sample();
+        state.nostos_connected = true;
+        state.auto_sync_progress = true;
+        let mut shell = Shell::new(state, fonts);
+        let mut display = SimDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.take_signals();
+        shell.apply_action(Action::OpenLibrary, &mut display);
+        assert_eq!(
+            shell.take_signals(),
+            vec![ShellSignal::RequestSync {
+                reason: SyncReason::BookClosed
+            }]
+        );
+        shell.apply_action(Action::RunSyncNow, &mut display);
+        assert_eq!(
+            shell.take_signals(),
+            vec![ShellSignal::RequestSync {
+                reason: SyncReason::Manual
+            }]
+        );
+    }
+
+    /// Battle test against a real library: `RUELLE_BATTLE_DB=/work/target/battle.db
+    /// cargo test --release -p ruelle-sim battle -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn battle_real_library() {
+        use std::time::{Duration, Instant};
+        let db = std::env::var("RUELLE_BATTLE_DB").expect("RUELLE_BATTLE_DB");
+        let fonts = FontPack::load_default().expect("fonts");
+        // Work on a copy: the run saves progress and highlights.
+        let copy = std::env::temp_dir().join("ruelle-battle.db");
+        std::fs::copy(&db, &copy).expect("copy db");
+        let state = AppState::open(&copy, 1072, 1448).expect("open db");
+        let mut shell = Shell::new(state, fonts);
+        let mut display = SimDisplay::new(DeviceProfile::ClaraBw);
+        shell.render(&mut display, RefreshMode::Full);
+        let mut problems = Vec::new();
+        let n = shell.state.books.len();
+        for i in 0..n {
+            if shell.state.books[i].file_path.is_none() {
+                continue;
+            }
+            let title = shell.state.books[i].title.clone();
+            shell.apply_action(Action::OpenLibrary, &mut display);
+            let t = Instant::now();
+            shell.apply_action(Action::OpenBook(i), &mut display);
+            let open = t.elapsed();
+            if shell.state.screen != Screen::Reader {
+                problems.push(format!("{title}: open went to {:?}", shell.state.screen));
+                continue;
+            }
+            let b = &shell.state.books[i];
+            let (mut hl_total, mut hl_ok) = (0, 0);
+            for h in shell.state.highlights.iter().filter(|h| h.book_id == b.id) {
+                hl_total += 1;
+                let head: String = h.selected_text.trim().chars().take(30).collect();
+                let hit = b
+                    .document
+                    .chapters
+                    .get(h.chapter_index)
+                    .and_then(|c| c.paragraphs.get(h.paragraph_index))
+                    .is_some_and(|p| !head.is_empty() && p.contains(head.as_str()));
+                if hit {
+                    hl_ok += 1;
+                } else {
+                    println!(
+                        "    unplaced highlight {:?} -> ({}, {}) cfi {:?}",
+                        head, h.chapter_index, h.paragraph_index, h.cfi_range
+                    );
+                }
+            }
+            if hl_total > 0 {
+                println!("    highlights placed {hl_ok}/{hl_total}");
+            }
+            let pages = b.total_pages;
+            let start = b.current_page;
+            let chapters = b.document.chapters.len();
+            let saved = b.saved_progress.as_ref().map(|p| p.percent);
+            let mut worst = Duration::ZERO;
+            let mut turns = 0;
+            for _ in 0..pages.min(400) {
+                let t = Instant::now();
+                shell.apply_action(Action::NextPage, &mut display);
+                worst = worst.max(t.elapsed());
+                turns += 1;
+            }
+            for _ in 0..5 {
+                shell.apply_action(Action::PrevPage, &mut display);
+            }
+            for c in (0..chapters).step_by((chapters / 20).max(1)) {
+                shell.apply_action(Action::JumpToChapter(c), &mut display);
+                let b = &shell.state.books[i];
+                if let Some(p) = b.pages.get(b.current_page) {
+                    if p.chapter_index != c
+                        && b.document.chapters[c]
+                            .paragraphs
+                            .iter()
+                            .any(|p| !p.trim().is_empty())
+                    {
+                        problems.push(format!(
+                            "{title}: jump to ch {c} landed in ch {}",
+                            p.chapter_index
+                        ));
+                    }
+                }
+            }
+            let t = Instant::now();
+            shell.apply_action(Action::FontLarger, &mut display);
+            let font = t.elapsed();
+            shell.apply_action(Action::FontSmaller, &mut display);
+            let h_before = shell.state.highlights.len();
+            shell.apply_action(Action::HighlightParagraph(0), &mut display);
+            shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+            let made = shell.state.highlights.len() > h_before;
+            shell.apply_action(Action::ToggleHighlightsPanel, &mut display);
+            shell.apply_action(Action::ToggleHighlightsPanel, &mut display);
+            println!(
+                "{:>3} {:<50} open {:>7.0?} pages {:>5} start {:>4} saved {:?} ch {:>3} worst-turn {:>6.0?} ({turns}) font {:>7.0?} hl {}",
+                i, title.chars().take(50).collect::<String>(), open, pages, start, saved, chapters, worst, font, made
+            );
+            if pages <= 1 {
+                problems.push(format!("{title}: only {pages} page(s)"));
+            }
+            if let Some(pct) = saved {
+                if pct > 2 && start == 0 {
+                    problems.push(format!("{title}: saved {pct}% but opened at page 0"));
+                }
+            }
+            if open > Duration::from_secs(3) {
+                problems.push(format!("{title}: open took {open:?}"));
+            }
+            if worst > Duration::from_millis(400) {
+                problems.push(format!("{title}: slow page turn {worst:?}"));
+            }
+        }
+        println!("PROBLEMS ({}):", problems.len());
+        for p in &problems {
+            println!("  {p}");
+        }
+    }
 }

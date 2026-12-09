@@ -12,7 +12,7 @@ pub use draw::{draw_ruelle_mark, FontPack};
 
 use ruelle_core::{AppState, LibraryFilter, NotesFilter, Screen, WifiEditField};
 use ruelle_platform::{Display, HardwareButton, InputEvent, Rect, RefreshMode};
-use ruelle_protocol::HighlightColour;
+use ruelle_protocol::{HighlightColour, SyncReason};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
@@ -104,7 +104,10 @@ struct HitZone {
 /// Markdown, or revert safely to stock Kobo Nickel).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellSignal {
-    RequestSync,
+    /// `BookClosed` only sends progress and notes; `Manual` also downloads.
+    RequestSync {
+        reason: SyncReason,
+    },
     RequestStartPair {
         server_url: String,
         device_name: String,
@@ -598,7 +601,9 @@ impl Shell {
                 self.state.annotation_sheet_open = false;
                 self.state.pair_editing_url = false;
                 if was_reader && self.state.auto_sync_progress && self.state.nostos_connected {
-                    self.pending_signals.push(ShellSignal::RequestSync);
+                    self.pending_signals.push(ShellSignal::RequestSync {
+                        reason: SyncReason::BookClosed,
+                    });
                 }
                 self.render(display, RefreshMode::Partial);
             }
@@ -699,7 +704,23 @@ impl Shell {
                 }
             }
             Action::OpenBook(idx) => {
+                // Parsing a large book takes seconds on the Kobo CPU: show
+                // that something is happening instead of a frozen library.
+                let needs_load = self
+                    .state
+                    .books
+                    .get(idx)
+                    .is_some_and(|b| !b.loaded && b.file_path.is_some());
+                let previous = self.state.status_banner.clone();
+                if needs_load {
+                    let title = self.state.books[idx].title.clone();
+                    self.state.set_status(format!("Opening {title}…"));
+                    self.render(display, RefreshMode::Partial);
+                }
                 self.state.open_book(idx);
+                if needs_load {
+                    self.state.status_banner = previous;
+                }
                 self.render(display, RefreshMode::Full);
             }
             Action::SetLibraryFilter(f) => {
@@ -1114,7 +1135,9 @@ impl Shell {
             }
             Action::RunSyncNow => {
                 self.state.set_status("Syncing with Nostos…");
-                self.pending_signals.push(ShellSignal::RequestSync);
+                self.pending_signals.push(ShellSignal::RequestSync {
+                    reason: SyncReason::Manual,
+                });
                 self.render(display, RefreshMode::Partial);
             }
         }
