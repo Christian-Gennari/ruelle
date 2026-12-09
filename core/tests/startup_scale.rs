@@ -108,3 +108,16 @@ fn rss_peak() -> String {
         .unwrap_or("")
         .to_string()
 }
+
+#[test]
+fn a_book_that_fails_to_open_never_saves_progress() {
+    let paths = vec!["/nonexistent/broken.epub".to_string()];
+    let mut state = AppState::from_store(store_with_books(&paths), 1072, 1448).unwrap();
+    state.open_book(0);
+    assert!(state.books[0].open_failed);
+    state.next_page();
+    state.prev_page();
+    state.jump_to_chapter(0);
+    let id = state.books[0].id.clone();
+    assert!(state.store.get_progress(&id).unwrap().is_none());
+}

@@ -89,6 +89,9 @@ pub struct Book {
     /// resolved to. Repeated changes reuse it instead of rounding down to a
     /// page start each time; a page turn makes it stale.
     pub reflow_anchor: Option<((usize, usize, usize), usize)>,
+    /// The file could not be opened and an error page is shown instead: never
+    /// save progress or highlights against it.
+    pub open_failed: bool,
 }
 
 /// Lightweight document shown for a book that is not loaded (yet).
@@ -136,6 +139,7 @@ fn lazy_book(
         loaded: !downloaded,
         saved_progress: prog,
         reflow_anchor: None,
+        open_failed: false,
     };
     book.repaginate(viewport_w, viewport_h, typography);
     book
@@ -282,6 +286,10 @@ pub struct AppState {
     // Reader sheets & overlays
     pub reader_overlay_open: bool,
     pub toc_open: bool,
+    /// Page of the Contents panel; `None` opens on the current chapter.
+    pub toc_page: Option<usize>,
+    /// Page of the reader's Highlights panel.
+    pub highlights_page: usize,
     pub typography_sheet_open: bool,
     pub highlights_panel_open: bool,
     pub annotation_sheet_open: bool,
@@ -430,6 +438,8 @@ impl AppState {
             active_pen,
             reader_overlay_open: false,
             toc_open: false,
+            toc_page: None,
+            highlights_page: 0,
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: false,
@@ -641,6 +651,7 @@ impl AppState {
                 loaded: true,
                 saved_progress: None,
                 reflow_anchor: None,
+                open_failed: false,
             };
             b.repaginate(1072, 1448, &typo);
             books.push(b);
@@ -756,6 +767,8 @@ impl AppState {
             active_pen: HighlightColour::default(),
             reader_overlay_open: false,
             toc_open: false,
+            toc_page: None,
+            highlights_page: 0,
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: true,
@@ -852,6 +865,7 @@ impl AppState {
             loaded: true,
             saved_progress: None,
             reflow_anchor: None,
+            open_failed: false,
         };
         self.books.insert(0, book);
         self.repaginate_book(0);
@@ -1104,14 +1118,22 @@ impl AppState {
             return;
         }
         let path = book.file_path.clone().unwrap_or_default();
+        book.open_failed = false;
         book.document = Arc::new(match BookDocument::open(&path) {
             Ok(doc) => doc,
-            Err(e) => BookDocument::from_paragraphs(
-                book.title.clone(),
-                book.author.clone(),
-                book.title.clone(),
-                vec![format!("Ruelle could not open this book: {e}")],
-            ),
+            Err(e) => {
+                book.open_failed = true;
+                BookDocument::from_paragraphs(
+                    book.title.clone(),
+                    book.author.clone(),
+                    book.title.clone(),
+                    vec![
+                        "Ruelle could not open this book. The file may be damaged or incomplete.".into(),
+                        "Copy it to the Kobo again, or for a Nostos book, remove the file over USB and sync to download it again.".into(),
+                        format!("Details: {e}"),
+                    ],
+                )
+            }
         });
         book.loaded = true;
         book.current_page = 0;
@@ -1207,9 +1229,13 @@ impl AppState {
         let Some(book) = self.books.get_mut(self.active_book_index) else {
             return;
         };
+        // The running head follows the page even when nothing is saved.
+        if let Some(p) = book.pages.get(book.current_page) {
+            book.chapter_title = p.chapter_title.clone();
+        }
         // A book that is not on the Kobo shows a one-page placeholder; saving
         // "page 1 of 1" would push 0 % to Nostos over the real position.
-        if book.file_path.is_none() || !book.loaded {
+        if book.file_path.is_none() || !book.loaded || book.open_failed {
             return;
         }
         let page = book.pages.get(book.current_page).cloned();

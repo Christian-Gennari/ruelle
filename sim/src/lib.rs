@@ -283,17 +283,164 @@ mod tests {
         );
     }
 
+    #[test]
+    fn contents_pages_through_every_chapter_and_opens_on_the_current_one() {
+        use ruelle_core::reader::{BookDocument, Chapter, TocEntry};
+        let fonts = FontPack::load_default().expect("fonts installed in dev container");
+        let mut doc =
+            BookDocument::from_paragraphs("Long", "A", "Chapter 1", vec!["text 1".into()]);
+        for i in 1..40 {
+            doc.chapters.push(Chapter {
+                index: i,
+                spine_index: i,
+                title: format!("Chapter {}", i + 1),
+                href: format!("c{i}.xhtml"),
+                paragraphs: vec![format!("text {}", i + 1)],
+            });
+            doc.toc.push(TocEntry {
+                title: format!("Chapter {}", i + 1),
+                chapter_index: i,
+            });
+        }
+        let mut state = AppState::sample();
+        state.books[0].document = std::sync::Arc::new(doc);
+        state.repaginate_all();
+        let mut shell = Shell::new(state, fonts);
+        let mut display = SimDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::JumpToChapter(25), &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleToc, &mut display);
+        assert_eq!(shell.state.books[0].chapter_title, "Chapter 26");
+        // Opens on the page that lists chapter 26 and can page both ways.
+        assert!(shell.hit_center(&Action::JumpToChapter(25)).is_some());
+        assert!(shell.hit_center(&Action::JumpToChapter(0)).is_none());
+        assert!(shell.hit_center(&Action::TocPrevPage).is_some());
+        if let Ok(dir) = std::env::var("RUELLE_SHOT_DIR") {
+            display
+                .save_png(&std::path::Path::new(&dir).join("toc-current.png"))
+                .unwrap();
+        }
+        // Every chapter is reachable from the first page on.
+        while shell.hit_center(&Action::TocPrevPage).is_some() {
+            shell.apply_action(Action::TocPrevPage, &mut display);
+        }
+        assert!(shell.hit_center(&Action::JumpToChapter(0)).is_some());
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..40 {
+            for c in 0..40 {
+                if shell.hit_center(&Action::JumpToChapter(c)).is_some() {
+                    seen.insert(c);
+                }
+            }
+            if shell.hit_center(&Action::TocNextPage).is_none() {
+                break;
+            }
+            shell.apply_action(Action::TocNextPage, &mut display);
+        }
+        assert_eq!(seen.len(), 40);
+        if let Ok(dir) = std::env::var("RUELLE_SHOT_DIR") {
+            display
+                .save_png(&std::path::Path::new(&dir).join("toc-last-page.png"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn highlights_panel_pages_through_every_highlight() {
+        let fonts = FontPack::load_default().expect("fonts installed in dev container");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = SimDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let book_id = shell.state.books[0].id.clone();
+        let paragraphs = shell.state.books[0].document.chapters[0].paragraphs.len();
+        for i in 0..12 {
+            shell.state.add_highlight(
+                book_id.clone(),
+                (0, i % paragraphs),
+                format!("quote {i}"),
+                String::new(),
+                HighlightColour::Sage,
+                vec![],
+            );
+        }
+        let ours: Vec<usize> = shell
+            .state
+            .highlights
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.book_id == book_id)
+            .map(|(i, _)| i)
+            .collect();
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleHighlightsPanel, &mut display);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..20 {
+            for &i in &ours {
+                if shell.hit_center(&Action::OpenHighlight(i)).is_some() {
+                    seen.insert(i);
+                }
+            }
+            if shell.hit_center(&Action::HighlightsNextPage).is_none() {
+                break;
+            }
+            shell.apply_action(Action::HighlightsNextPage, &mut display);
+        }
+        assert_eq!(seen.len(), ours.len());
+        if let Ok(dir) = std::env::var("RUELLE_SHOT_DIR") {
+            display
+                .save_png(&std::path::Path::new(&dir).join("highlights-last-page.png"))
+                .unwrap();
+        }
+    }
+
     /// Battle test against a real library: `RUELLE_BATTLE_DB=/work/target/battle.db
     /// cargo test --release -p ruelle-sim battle -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn battle_real_library() {
         use std::time::{Duration, Instant};
-        let db = std::env::var("RUELLE_BATTLE_DB").expect("RUELLE_BATTLE_DB");
         let fonts = FontPack::load_default().expect("fonts");
-        // Work on a copy: the run saves progress and highlights.
-        let copy = std::path::Path::new(&db).with_extension("run.db");
-        std::fs::copy(&db, &copy).expect("copy db");
+        // Either a copy of a device database (RUELLE_BATTLE_DB) or a folder of
+        // books (RUELLE_BATTLE_DIR) indexed into a fresh database.
+        let copy = if let Ok(dir) = std::env::var("RUELLE_BATTLE_DIR") {
+            let db = std::path::Path::new(&dir).with_extension("battle.db");
+            let _ = std::fs::remove_file(&db);
+            let store = ruelle_core::store::RuelleStore::open(&db).expect("db");
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("epub" | "pdf")))
+                .collect();
+            files.sort();
+            for (i, f) in files.iter().enumerate() {
+                let name = f.file_name().unwrap().to_string_lossy().into_owned();
+                store
+                    .upsert_book(&ruelle_core::store::StoredBook {
+                        id: format!("b{i:03}"),
+                        title: name.clone(),
+                        author: "Battle".into(),
+                        format: f.extension().unwrap().to_string_lossy().into_owned(),
+                        file_path: Some(f.to_string_lossy().into_owned()),
+                        file_sha256: name,
+                        file_size: std::fs::metadata(f).map(|m| m.len()).unwrap_or(0),
+                        cover_sha256: None,
+                        shelf_tags: vec![],
+                        reading_status: "reading".into(),
+                        updated_at: format!("2026-12-09T00:{:02}:00Z", i % 60),
+                        deleted: false,
+                    })
+                    .unwrap();
+            }
+            db
+        } else {
+            let db =
+                std::env::var("RUELLE_BATTLE_DB").expect("RUELLE_BATTLE_DB or RUELLE_BATTLE_DIR");
+            // Work on a copy: the run saves progress and highlights.
+            let copy = std::path::Path::new(&db).with_extension("run.db");
+            std::fs::copy(&db, &copy).expect("copy db");
+            copy
+        };
         let state = AppState::open(&copy, 1072, 1448).expect("open db");
         let mut shell = Shell::new(state, fonts);
         let mut display = SimDisplay::new(DeviceProfile::ClaraBw);
@@ -309,6 +456,14 @@ mod tests {
             let t = Instant::now();
             shell.apply_action(Action::OpenBook(i), &mut display);
             let open = t.elapsed();
+            if let Ok(dir) = std::env::var("RUELLE_BATTLE_PNG") {
+                let name: String = title
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect();
+                let _ = display
+                    .save_png(&std::path::Path::new(&dir).join(format!("{i:02}-{name}.png")));
+            }
             if shell.state.screen != Screen::Reader {
                 problems.push(format!("{title}: open went to {:?}", shell.state.screen));
                 continue;

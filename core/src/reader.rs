@@ -238,7 +238,7 @@ impl BookDocument {
             }
         }
 
-        let mut chapters = Vec::new();
+        let mut chapters: Vec<Chapter> = Vec::new();
         let mut toc = Vec::new();
         for (spine_idx, idref) in opf.spine.iter().enumerate() {
             let Some(href) = opf.manifest.get(idref) else {
@@ -253,15 +253,21 @@ impl BookDocument {
                 continue;
             }
             let chapter_index = chapters.len();
-            let title = toc_labels
-                .get(href)
-                .cloned()
-                .or(heading)
-                .unwrap_or_else(|| format!("Chapter {}", spine_idx + 1));
-            toc.push(TocEntry {
-                title: title.clone(),
-                chapter_index,
-            });
+            // A file without its own TOC label or heading continues the
+            // previous section (split chapters, poems after a title page):
+            // keep that title and do not list it in Contents.
+            let own_title = toc_labels.get(href).cloned().or(heading);
+            let title = match (&own_title, chapters.last()) {
+                (Some(t), _) => t.clone(),
+                (None, Some(prev)) => prev.title.clone(),
+                (None, None) => opf.title.clone(),
+            };
+            if own_title.is_some() || toc.is_empty() {
+                toc.push(TocEntry {
+                    title: title.clone(),
+                    chapter_index,
+                });
+            }
             chapters.push(Chapter {
                 index: chapter_index,
                 spine_index: spine_idx,
@@ -760,7 +766,7 @@ fn parse_opf(xml: &str) -> Result<ParsedOpf> {
             }
             Ok(Event::Text(t)) => {
                 if let Some(field) = capture {
-                    if let Ok(txt) = t.unescape() {
+                    if let Some(txt) = text_of(&t) {
                         let s = txt.trim();
                         if field == "title" && title.is_empty() {
                             title = s.to_string();
@@ -833,68 +839,234 @@ fn record_spine_item(e: &quick_xml::events::BytesStart<'_>, spine: &mut Vec<Stri
 fn parse_ncx_nav_points(xml: &str) -> Vec<(String, String)> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let mut out = Vec::new();
+    // (src, label) per navPoint in document order; nested navPoints (Part >
+    // Chapter) each keep their own label. Only text inside a navPoint's own
+    // navLabel counts, never the book's docTitle.
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut in_label = false;
     let mut in_text = false;
-    let mut cur_label = String::new();
-    let mut cur_src = String::new();
+
+    let src_of = |e: &quick_xml::events::BytesStart<'_>| {
+        e.attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == b"src")
+            .and_then(|a| a.unescape_value().ok())
+            .map(|v| v.into_owned())
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let qname = e.name();
-                let name = local_name(qname.as_ref());
-                if name == b"text" {
-                    in_text = true;
-                } else if name == b"content" {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"src" {
-                            if let Ok(v) = attr.unescape_value() {
-                                cur_src = v.into_owned();
-                            }
-                        }
+            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                b"navPoint" => {
+                    entries.push((String::new(), String::new()));
+                    open.push(entries.len() - 1);
+                }
+                b"navLabel" => in_label = !open.is_empty(),
+                b"text" => in_text = in_label,
+                b"content" => {
+                    if let (Some(&i), Some(src)) = (open.last(), src_of(&e)) {
+                        entries[i].0 = src;
                     }
                 }
-            }
+                _ => {}
+            },
             Ok(Event::Empty(e)) => {
                 if local_name(e.name().as_ref()) == b"content" {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"src" {
-                            if let Ok(v) = attr.unescape_value() {
-                                cur_src = v.into_owned();
-                            }
-                        }
+                    if let (Some(&i), Some(src)) = (open.last(), src_of(&e)) {
+                        entries[i].0 = src;
                     }
                 }
             }
             Ok(Event::Text(t)) if in_text => {
-                if let Ok(txt) = t.unescape() {
-                    cur_label.push_str(&txt);
+                if let (Some(&i), Some(txt)) = (open.last(), text_of(&t)) {
+                    entries[i].1.push_str(&txt);
                 }
             }
-            Ok(Event::End(e)) => {
-                let qname = e.name();
-                let name = local_name(qname.as_ref());
-                if name == b"text" {
-                    in_text = false;
-                } else if name == b"navPoint" {
-                    let lbl = normalize_whitespace(&cur_label);
-                    if !lbl.is_empty() && !cur_src.is_empty() {
-                        out.push((cur_src.clone(), lbl));
-                    }
-                    cur_label.clear();
-                    cur_src.clear();
+            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
+                b"navPoint" => {
+                    open.pop();
                 }
-            }
+                b"navLabel" => in_label = false,
+                b"text" => in_text = false,
+                _ => {}
+            },
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
     }
-    out
+    entries
+        .into_iter()
+        .map(|(src, label)| (src, normalize_whitespace(&label)))
+        .filter(|(src, label)| !src.is_empty() && !label.is_empty())
+        .collect()
+}
+
+/// Text of an XML text node. XHTML in real EPUBs often uses HTML named
+/// entities (`&nbsp;`, `&mdash;`) without declaring them; strict unescaping
+/// failed on those and the whole text node was silently dropped.
+fn text_of(t: &quick_xml::events::BytesText<'_>) -> Option<String> {
+    let raw = String::from_utf8_lossy(t.as_ref());
+    if !raw.contains('&') {
+        return Some(raw.into_owned());
+    }
+    // Resolve entity by entity so one unknown name keeps the rest.
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.as_ref();
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let end = after.find(';').filter(|&e| e > 0 && e <= 32);
+        let resolved = end.and_then(|e| {
+            let name = &after[..e];
+            let decoded = if let Some(num) = name.strip_prefix('#') {
+                let code = match num.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => num.parse().ok(),
+                };
+                code.and_then(char::from_u32).map(String::from)
+            } else {
+                match name {
+                    "amp" => Some("&".to_string()),
+                    "lt" => Some("<".to_string()),
+                    "gt" => Some(">".to_string()),
+                    "quot" => Some("\"".to_string()),
+                    "apos" => Some("'".to_string()),
+                    _ => html_entity(name).map(str::to_string),
+                }
+            };
+            decoded.map(|d| (d, e))
+        });
+        match resolved {
+            Some((d, e)) => {
+                out.push_str(&d);
+                rest = &after[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn html_entity(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "nbsp" => "\u{a0}",
+        "ensp" | "emsp" | "thinsp" => " ",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "hellip" => "\u{2026}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "sbquo" => "\u{201a}",
+        "ldquo" => "\u{201c}",
+        "rdquo" => "\u{201d}",
+        "bdquo" => "\u{201e}",
+        "laquo" => "\u{ab}",
+        "raquo" => "\u{bb}",
+        "lsaquo" => "\u{2039}",
+        "rsaquo" => "\u{203a}",
+        "bull" => "\u{2022}",
+        "middot" => "\u{b7}",
+        "copy" => "\u{a9}",
+        "reg" => "\u{ae}",
+        "trade" => "\u{2122}",
+        "sect" => "\u{a7}",
+        "para" => "\u{b6}",
+        "dagger" => "\u{2020}",
+        "Dagger" => "\u{2021}",
+        "deg" => "\u{b0}",
+        "times" => "\u{d7}",
+        "divide" => "\u{f7}",
+        "frac12" => "\u{bd}",
+        "frac14" => "\u{bc}",
+        "frac34" => "\u{be}",
+        "shy" | "zwnj" | "zwj" => "",
+        "aacute" => "á",
+        "Aacute" => "Á",
+        "agrave" => "à",
+        "Agrave" => "À",
+        "acirc" => "â",
+        "auml" => "ä",
+        "Auml" => "Ä",
+        "aring" => "å",
+        "Aring" => "Å",
+        "aelig" => "æ",
+        "AElig" => "Æ",
+        "ccedil" => "ç",
+        "Ccedil" => "Ç",
+        "eacute" => "é",
+        "Eacute" => "É",
+        "egrave" => "è",
+        "Egrave" => "È",
+        "ecirc" => "ê",
+        "euml" => "ë",
+        "iacute" => "í",
+        "igrave" => "ì",
+        "icirc" => "î",
+        "iuml" => "ï",
+        "ntilde" => "ñ",
+        "Ntilde" => "Ñ",
+        "oacute" => "ó",
+        "Oacute" => "Ó",
+        "ograve" => "ò",
+        "ocirc" => "ô",
+        "ouml" => "ö",
+        "Ouml" => "Ö",
+        "oslash" => "ø",
+        "Oslash" => "Ø",
+        "oelig" => "œ",
+        "OElig" => "Œ",
+        "szlig" => "ß",
+        "uacute" => "ú",
+        "ugrave" => "ù",
+        "ucirc" => "û",
+        "uuml" => "ü",
+        "Uuml" => "Ü",
+        "yacute" => "ý",
+        "yuml" => "ÿ",
+        "eth" => "ð",
+        "thorn" => "þ",
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "pi" => "π",
+        "sigma" => "σ",
+        "omega" => "ω",
+        "Omega" => "Ω",
+        "larr" => "←",
+        "rarr" => "→",
+        "uarr" => "↑",
+        "darr" => "↓",
+        "le" => "≤",
+        "ge" => "≥",
+        "ne" => "≠",
+        "plusmn" => "±",
+        "prime" => "′",
+        "Prime" => "″",
+        "euro" => "€",
+        "pound" => "£",
+        "yen" => "¥",
+        "cent" => "¢",
+        "iexcl" => "¡",
+        "iquest" => "¿",
+        _ => return None,
+    })
 }
 
 fn extract_xhtml_paragraphs(xhtml: &str) -> (Option<String>, Vec<String>) {
     let mut reader = Reader::from_str(xhtml);
+    // Real-world XHTML is often not well formed (stray or mismatched end
+    // tags). Stopping at the first error dropped the rest of the chapter.
+    reader.config_mut().check_end_names = false;
+    reader.config_mut().allow_unmatched_ends = true;
+    let mut errors = 0;
+    let mut last_pos = 0;
     let mut buf = Vec::new();
     let mut heading: Option<String> = None;
     let mut paragraphs = Vec::new();
@@ -922,7 +1094,8 @@ fn extract_xhtml_paragraphs(xhtml: &str) -> (Option<String>, Vec<String>) {
                         flush(&mut current, &mut paragraphs);
                         in_heading = true;
                     }
-                    b"p" | b"blockquote" | b"li" | b"div" => {
+                    b"p" | b"blockquote" | b"li" | b"div" | b"pre" | b"tr" | b"dt" | b"dd"
+                    | b"h4" | b"h5" | b"h6" | b"figcaption" | b"section" => {
                         flush(&mut current, &mut paragraphs);
                     }
                     _ => {}
@@ -947,19 +1120,38 @@ fn extract_xhtml_paragraphs(xhtml: &str) -> (Option<String>, Vec<String>) {
                         current.clear();
                         in_heading = false;
                     }
-                    b"p" | b"blockquote" | b"li" => {
+                    b"p" | b"blockquote" | b"li" | b"pre" | b"tr" | b"dt" | b"dd" | b"h4"
+                    | b"h5" | b"h6" | b"figcaption" => {
                         flush(&mut current, &mut paragraphs);
                     }
                     _ => {}
                 }
             }
+            // A line break inside verse or an address starts a new line.
+            Ok(Event::Empty(e))
+                if in_body
+                    && !in_skip
+                    && local_name(e.name().as_ref()).eq_ignore_ascii_case(b"br") =>
+            {
+                flush(&mut current, &mut paragraphs);
+            }
             Ok(Event::Text(t)) if (in_body || in_heading) && !in_skip => {
-                if let Ok(txt) = t.unescape() {
+                if let Some(txt) = text_of(&t) {
                     current.push_str(&txt);
                     current.push(' ');
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                // Skip the broken markup and keep reading, unless the reader
+                // stopped advancing.
+                errors += 1;
+                let pos = reader.buffer_position();
+                if errors > 10_000 || pos == last_pos {
+                    break;
+                }
+                last_pos = pos;
+            }
             _ => {}
         }
         buf.clear();
@@ -1220,6 +1412,67 @@ mod tests {
         let pts_212 = at_212.font_size_px * 72.0 / 212.0;
         assert!((pts_300 - pts_212).abs() < 0.05);
         assert_eq!(at_212.margin_px, 45);
+    }
+}
+
+#[cfg(test)]
+mod xhtml_extraction_tests {
+    use super::extract_xhtml_paragraphs;
+
+    fn paras(body: &str) -> Vec<String> {
+        extract_xhtml_paragraphs(&format!(
+            "<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body>{body}</body></html>"
+        ))
+        .1
+    }
+
+    #[test]
+    fn broken_markup_does_not_drop_the_rest_of_the_chapter() {
+        let p =
+            paras("<p>one</p></tr></td><p>two <b>bold <i>it</p><ul><li>three</li></ul><p>four</p>");
+        assert!(p.iter().any(|x| x.contains("four")), "{p:?}");
+        assert!(p.iter().any(|x| x == "three"), "{p:?}");
+    }
+
+    #[test]
+    fn html_named_entities_keep_their_text() {
+        let p = paras("<p>Wait&nbsp;&mdash; it&rsquo;s here&hellip; caf&eacute; &bogus; end</p>");
+        assert_eq!(
+            p,
+            vec!["Wait \u{2014} it\u{2019}s here\u{2026} café &bogus; end"]
+        );
+    }
+
+    #[test]
+    fn verse_lines_lists_and_preformatted_text_are_kept_apart() {
+        let p = paras("<p>Line one<br/>Line two</p><pre>code a</pre><dl><dt>term</dt><dd>meaning</dd></dl><h4>Small heading</h4><p>after</p>");
+        assert_eq!(
+            p,
+            vec![
+                "Line one",
+                "Line two",
+                "code a",
+                "term",
+                "meaning",
+                "Small heading",
+                "after"
+            ]
+        );
+    }
+
+    #[test]
+    fn ncx_labels_ignore_doc_title_and_keep_nested_points_apart() {
+        let ncx = r#"<ncx><docTitle><text>Book</text></docTitle><navMap>
+            <navPoint><navLabel><text>Part One</text></navLabel><content src="p1.xhtml"/>
+              <navPoint><navLabel><text>Chapter 1</text></navLabel><content src="c1.xhtml#a"/></navPoint>
+              <navPoint><navLabel><text>Chapter 2</text></navLabel><content src="c2.xhtml"/></navPoint>
+            </navPoint>
+            <navPoint><navLabel><text>Part Two</text></navLabel><content src="p2.xhtml"/></navPoint>
+          </navMap></ncx>"#;
+        let got = super::parse_ncx_nav_points(ncx);
+        let labels: Vec<&str> = got.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, ["Part One", "Chapter 1", "Chapter 2", "Part Two"]);
+        assert_eq!(got[1].0, "c1.xhtml#a");
     }
 }
 

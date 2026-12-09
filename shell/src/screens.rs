@@ -1582,12 +1582,27 @@ impl Shell {
                 .iter()
                 .filter(|hl| hl.book_id == book.id)
                 .count();
+            let row_h = m.px(140.0);
+            let max_ph = (h * 0.66).round();
+            let fits = ((max_ph - m.px(156.0)) / row_h).floor().max(1.0) as usize;
+            let per_page = if count > fits {
+                ((max_ph - m.px(156.0) - m.px(TAP_H)) / row_h)
+                    .floor()
+                    .max(1.0) as usize
+            } else {
+                fits
+            };
+            let total_pages = count.div_ceil(per_page).max(1);
+            let page = self.state.highlights_page.min(total_pages - 1);
+            self.state.highlights_page = page;
+            let shown = count.saturating_sub(page * per_page).min(per_page);
+            let pager_h = if total_pages > 1 { m.px(TAP_H) } else { 0.0 };
             let rows_h = if count == 0 {
                 m.px(260.0)
             } else {
-                count as f32 * m.px(140.0)
+                shown as f32 * row_h
             };
-            let ph = (m.px(156.0) + rows_h).min((h * 0.66).round());
+            let ph = (m.px(156.0) + rows_h + pager_h).min(max_ph);
             fill_rect(pixmap, margin, panel_top, pw, ph, ink::paper());
             stroke_rect(pixmap, margin, panel_top, pw, ph, ink::ink(), m.px(4.0));
             let inner = margin + m.px(36.0);
@@ -1614,13 +1629,30 @@ impl Shell {
             );
             y += m.px(10.0);
 
-            let items: Vec<(usize, HighlightColour, String, String)> = self
+            // In reading order, one page at a time.
+            let mut items: Vec<(usize, usize, usize, HighlightColour, String, String)> = self
                 .state
                 .highlights
                 .iter()
                 .enumerate()
                 .filter(|(_, hl)| hl.book_id == book.id)
-                .map(|(i, hl)| (i, hl.colour, hl.selected_text.clone(), hl.note.clone()))
+                .map(|(i, hl)| {
+                    (
+                        hl.chapter_index,
+                        hl.paragraph_index,
+                        i,
+                        hl.colour,
+                        hl.selected_text.clone(),
+                        hl.note.clone(),
+                    )
+                })
+                .collect();
+            items.sort_by_key(|it| (it.0, it.1, it.2));
+            let items: Vec<(usize, HighlightColour, String, String)> = items
+                .into_iter()
+                .skip(page * per_page)
+                .take(per_page)
+                .map(|(_, _, i, pen, q, n)| (i, pen, q, n))
                 .collect();
             if items.is_empty() {
                 let cy = panel_top + ph * 0.5;
@@ -1634,11 +1666,7 @@ impl Shell {
                     ink::muted(),
                 );
             } else {
-                let row_h = m.px(140.0);
                 for (idx, pen, quote, note) in items {
-                    if y + row_h > panel_top + ph - m.px(16.0) {
-                        break;
-                    }
                     let qs = m.sp(32.0);
                     let q = truncate_to_width(&self.fonts.serif, &quote, qs, iw);
                     let qb = y + m.px(58.0);
@@ -1667,12 +1695,53 @@ impl Shell {
                     self.register_hit(margin, y, pw, row_h, Action::OpenHighlight(idx));
                     y += row_h;
                 }
+                self.pager(
+                    pixmap,
+                    m,
+                    panel_top + ph - pager_h,
+                    page,
+                    total_pages,
+                    Action::HighlightsPrevPage,
+                    Action::HighlightsNextPage,
+                );
             }
         }
 
         if self.state.toc_open {
-            let rows_h = book.document.toc.len().max(1) as f32 * m.px(96.0);
-            let ph = (m.px(156.0) + rows_h).min((h * 0.62).round());
+            let row_h = m.px(96.0);
+            let toc = &book.document.toc;
+            // Entry of the chapter on screen: the last one starting at or
+            // before it (untitled continuation files have no entry).
+            let here = book
+                .pages
+                .get(book.current_page)
+                .map(|p| p.chapter_index)
+                .unwrap_or(0);
+            let current_entry = toc.iter().rposition(|e| e.chapter_index <= here);
+            let max_ph = (h * 0.62).round();
+            let fits = ((max_ph - m.px(156.0)) / row_h).floor().max(1.0) as usize;
+            let per_page = if toc.len() > fits {
+                // Room for the pager row.
+                ((max_ph - m.px(156.0) - m.px(TAP_H)) / row_h)
+                    .floor()
+                    .max(1.0) as usize
+            } else {
+                fits
+            };
+            let total_pages = toc.len().div_ceil(per_page).max(1);
+            let page = self
+                .state
+                .toc_page
+                .unwrap_or_else(|| current_entry.unwrap_or(0) / per_page)
+                .min(total_pages - 1);
+            self.state.toc_page = Some(page);
+            let shown = toc
+                .len()
+                .saturating_sub(page * per_page)
+                .min(per_page)
+                .max(1);
+            let pager_h = if total_pages > 1 { m.px(TAP_H) } else { 0.0 };
+            let ph = (m.px(156.0) + shown as f32 * row_h + pager_h).min(max_ph);
             fill_rect(pixmap, margin, panel_top, pw, ph, ink::paper());
             stroke_rect(pixmap, margin, panel_top, pw, ph, ink::ink(), m.px(4.0));
             let inner = margin + m.px(36.0);
@@ -1697,13 +1766,15 @@ impl Shell {
                 m.px(2.0),
             );
             y += m.px(10.0);
-            let row_h = m.px(96.0);
-            for (n, entry) in book.document.toc.iter().enumerate() {
-                if y + row_h > panel_top + ph - m.px(16.0) {
-                    break;
-                }
+            // Numeral column as wide as the widest numeral on this page.
+            let num_col = (page * per_page..(page * per_page + per_page).min(toc.len()))
+                .map(|n| measure_text(&self.fonts.serif_italic, &roman(n + 1), m.sp(28.0)))
+                .fold(0.0f32, f32::max)
+                .max(m.px(56.0))
+                + m.px(16.0);
+            for (n, entry) in toc.iter().enumerate().skip(page * per_page).take(per_page) {
                 let base = y + row_h / 2.0 + m.sp(34.0) * 0.32;
-                let current = entry.title == book.chapter_title;
+                let current = current_entry == Some(n);
                 draw_text(
                     pixmap,
                     &self.fonts.serif_italic,
@@ -1723,15 +1794,15 @@ impl Shell {
                     &font,
                     &entry.title,
                     m.sp(34.0),
-                    inner + m.px(72.0),
+                    inner + num_col,
                     base,
-                    iw - m.px(110.0),
+                    iw - num_col - m.px(38.0),
                     ink::ink(),
                 );
                 if current {
                     fill_circle(
                         pixmap,
-                        inner + m.px(72.0) + tw + m.px(14.0),
+                        inner + num_col + tw + m.px(14.0),
                         base - m.px(6.0),
                         m.px(6.0),
                         ink::ink(),
@@ -1754,6 +1825,15 @@ impl Shell {
                 );
                 y += row_h;
             }
+            self.pager(
+                pixmap,
+                m,
+                panel_top + ph - pager_h,
+                page,
+                total_pages,
+                Action::TocPrevPage,
+                Action::TocNextPage,
+            );
         }
 
         if self.state.typography_sheet_open {
