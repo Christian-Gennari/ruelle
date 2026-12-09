@@ -85,6 +85,10 @@ pub struct Book {
     pub loaded: bool,
     /// Position to restore when the book is loaded.
     pub saved_progress: Option<StoredProgress>,
+    /// Exact reading position kept across font changes, with the page it was
+    /// resolved to. Repeated changes reuse it instead of rounding down to a
+    /// page start each time; a page turn makes it stale.
+    pub reflow_anchor: Option<((usize, usize, usize), usize)>,
 }
 
 /// Lightweight document shown for a book that is not loaded (yet).
@@ -131,6 +135,7 @@ fn lazy_book(
         pages: Arc::new(Vec::new()),
         loaded: !downloaded,
         saved_progress: prog,
+        reflow_anchor: None,
     };
     book.repaginate(viewport_w, viewport_h, typography);
     book
@@ -150,15 +155,13 @@ impl Book {
         typo: &TypographySettings,
         layout: Option<Layout<'_>>,
     ) {
-        let anchor = self.pages.get(self.current_page).map(|p| {
-            (
-                p.chapter_index,
-                p.paragraphs
-                    .first()
-                    .map(|pp| pp.paragraph_index)
-                    .unwrap_or(0),
-            )
-        });
+        // Anchor on the first word shown, not the start of its paragraph: a
+        // page that begins mid-paragraph would otherwise drift backwards on
+        // every font change.
+        let anchor = match self.reflow_anchor {
+            Some((key, page)) if page == self.current_page => Some(key),
+            _ => page_start_keys(&self.pages).get(self.current_page).copied(),
+        };
         self.pages = Arc::new(Paginator::paginate_with(
             &self.document,
             width,
@@ -168,18 +171,14 @@ impl Book {
         ));
         self.total_pages = self.pages.len().max(1);
         if let Some(anchor) = anchor {
-            if let Some(i) = self.pages.iter().rposition(|p| {
-                (
-                    p.chapter_index,
-                    p.paragraphs
-                        .first()
-                        .map(|pp| pp.paragraph_index)
-                        .unwrap_or(0),
-                ) <= anchor
-            }) {
+            if let Some(i) = page_start_keys(&self.pages)
+                .iter()
+                .rposition(|k| *k <= anchor)
+            {
                 self.current_page = i;
             }
         }
+        self.reflow_anchor = anchor.map(|a| (a, self.current_page.min(self.total_pages - 1)));
         if self.current_page >= self.total_pages {
             self.current_page = self.total_pages - 1;
         }
@@ -641,6 +640,7 @@ impl AppState {
                 pages: Arc::new(Vec::new()),
                 loaded: true,
                 saved_progress: None,
+                reflow_anchor: None,
             };
             b.repaginate(1072, 1448, &typo);
             books.push(b);
@@ -851,6 +851,7 @@ impl AppState {
             pages: Arc::new(Vec::new()),
             loaded: true,
             saved_progress: None,
+            reflow_anchor: None,
         };
         self.books.insert(0, book);
         self.repaginate_book(0);
@@ -1513,6 +1514,34 @@ impl AppState {
 
 /// Chapter and paragraph of a stored highlight: by its text when the book
 /// is loaded, otherwise from its CFI (spine step → chapter, `/4/N` → paragraph).
+/// (chapter, paragraph, words of that paragraph on earlier pages) for the
+/// first text on each page: a position that survives repagination.
+fn page_start_keys(pages: &[RenderedPage]) -> Vec<(usize, usize, usize)> {
+    let mut keys = Vec::with_capacity(pages.len());
+    // Paragraph that ended the previous page, and how many of its words had
+    // been shown by then.
+    let mut carry: Option<((usize, usize), usize)> = None;
+    for p in pages {
+        let Some(first) = p.paragraphs.first() else {
+            keys.push((p.chapter_index, 0, 0));
+            carry = None;
+            continue;
+        };
+        let id = (p.chapter_index, first.paragraph_index);
+        let before = match carry {
+            Some((cid, n)) if cid == id => n,
+            _ => 0,
+        };
+        keys.push((id.0, id.1, before));
+        let last = p.paragraphs.last().unwrap_or(first);
+        let last_id = (p.chapter_index, last.paragraph_index);
+        let shown = last.text.split_whitespace().count();
+        let last_before = if p.paragraphs.len() == 1 { before } else { 0 };
+        carry = Some((last_id, last_before + shown));
+    }
+    keys
+}
+
 /// Fold the differences between Nostos' stored selection and the text Ruelle
 /// extracts: curly quotes, dashes, soft hyphens and runs of whitespace.
 fn normalize_for_match(s: &str) -> String {
@@ -2010,5 +2039,45 @@ mod tests {
         );
         assert_eq!(state.screen, Screen::Library);
         assert!(state.status_banner.is_some());
+    }
+
+    #[test]
+    fn font_round_trip_keeps_a_mid_paragraph_page() {
+        let long: String = (0..4000).map(|i| format!("w{i} ")).collect();
+        let doc = BookDocument::from_paragraphs(
+            "T",
+            "A",
+            "One",
+            vec!["intro".into(), long.trim().into(), "outro".into()],
+        );
+        let mut book = AppState::sample().books[0].clone();
+        book.document = Arc::new(doc);
+        let typo = TypographySettings::default();
+        book.repaginate(1072, 1448, &typo);
+        // A page in the middle of the long paragraph.
+        let mid = book.total_pages / 2;
+        assert_eq!(book.pages[mid].paragraphs[0].paragraph_index, 1);
+        book.current_page = mid;
+        let first_word = book.pages[mid].paragraphs[0]
+            .text
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let mut bigger = typo.clone();
+        bigger.increase_font();
+        book.repaginate(1072, 1448, &bigger);
+        book.repaginate(1072, 1448, &typo);
+        assert!(
+            book.current_page.abs_diff(mid) <= 1,
+            "{} vs {mid}",
+            book.current_page
+        );
+        let shown: Vec<&str> = book.pages[book.current_page]
+            .paragraphs
+            .iter()
+            .flat_map(|p| p.text.split_whitespace())
+            .collect();
+        assert!(shown.contains(&first_word.as_str()) || book.current_page == mid);
     }
 }

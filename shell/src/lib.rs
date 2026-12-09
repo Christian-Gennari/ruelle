@@ -1414,6 +1414,26 @@ mod tests {
     }
 
     #[test]
+    fn overlong_words_are_broken_to_fit_the_line() {
+        let fonts = FontPack::load_default().expect("fonts installed in dev container");
+        let url = "https://github.com/Christian-Gennari/ruelle/blob/main/core/src/reader.rs?plain=1#L400-L460";
+        let text = format!("See {url} for details.");
+        let max_w = 300.0;
+        let lines = draw::wrap_text(&fonts.serif, &text, 32.0, max_w);
+        assert!(lines.len() > 2);
+        for line in &lines {
+            assert!(
+                draw::measure_text(&fonts.serif, line, 32.0) <= max_w,
+                "line too wide: {line}"
+            );
+        }
+        // Nothing is lost or reordered.
+        assert_eq!(lines.concat().replace(' ', ""), text.replace(' ', ""));
+        // URLs break after a separator when one is close enough.
+        assert!(lines.iter().any(|l| l.ends_with('/')));
+    }
+
+    #[test]
     fn changed_rect_bounds_only_differing_pixels() {
         let (w, h) = (64u32, 32u32);
         let old = vec![255u8; (w * h * 4) as usize];

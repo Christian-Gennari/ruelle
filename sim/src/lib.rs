@@ -292,7 +292,7 @@ mod tests {
         let db = std::env::var("RUELLE_BATTLE_DB").expect("RUELLE_BATTLE_DB");
         let fonts = FontPack::load_default().expect("fonts");
         // Work on a copy: the run saves progress and highlights.
-        let copy = std::env::temp_dir().join("ruelle-battle.db");
+        let copy = std::path::Path::new(&db).with_extension("run.db");
         std::fs::copy(&db, &copy).expect("copy db");
         let state = AppState::open(&copy, 1072, 1448).expect("open db");
         let mut shell = Shell::new(state, fonts);
@@ -368,10 +368,22 @@ mod tests {
                     }
                 }
             }
+            // Font larger then smaller must come back to the same page.
+            let mid = shell.state.books[i].total_pages / 2;
+            shell.state.books[i].current_page = mid;
+            let before = shell.state.books[i].pages[mid].locator.clone();
             let t = Instant::now();
             shell.apply_action(Action::FontLarger, &mut display);
             let font = t.elapsed();
             shell.apply_action(Action::FontSmaller, &mut display);
+            let b = &shell.state.books[i];
+            let after = b.pages[b.current_page].locator.clone();
+            if b.current_page.abs_diff(mid) > 1 {
+                problems.push(format!(
+                    "{title}: font round trip moved page {mid} -> {} ({before} -> {after})",
+                    b.current_page
+                ));
+            }
             let h_before = shell.state.highlights.len();
             shell.apply_action(Action::HighlightParagraph(0), &mut display);
             shell.apply_action(Action::CloseAnnotationSheet, &mut display);
