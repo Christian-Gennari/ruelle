@@ -33,7 +33,7 @@ palette.
 - **Strict Wi-Fi radio gating & reversible revert:** Wi-Fi powers off at boot
   and immediately after every sync. Return to stock Kobo Nickel with one tap in
   **Settings → Return to Kobo Nickel**, by deleting `.adds/ruelle/enabled`, or
-  automatically via the 3-crashes-in-30s boot crash-loop guard.
+  automatically via the boot watchdog and crash-loop guard (3 crashes or hangs within 10 minutes).
 
 ## Quick start: install on any Kobo (3 steps)
 

@@ -120,6 +120,26 @@ unmount_and_bind() {
   fi
 }
 
+# ConfigFS gadgets report enumeration in /sys/class/udc/<udc>/state. If the
+# computer never configures the Kobo (bad cable, charger-only port, gadget not
+# accepted), give up instead of keeping /mnt/onboard unmounted forever.
+ENUM_TIMEOUT="${RUELLE_USB_ENUM_TIMEOUT:-30}"
+wait_for_enumeration() {
+  udc="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+  state_file="/sys/class/udc/$udc/state"
+  [ -n "$udc" ] && [ -f "$state_file" ] || return 0
+  waited=0
+  while [ "$waited" -lt "$ENUM_TIMEOUT" ]; do
+    if [ "$(cat "$state_file" 2>/dev/null || true)" = "configured" ]; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  echo "computer did not connect to the Kobo within ${ENUM_TIMEOUT}s" >&2
+  return 1
+}
+
 wait_for_disconnect() {
   # Give host a moment to enumerate before checking eject status
   sleep 2
@@ -167,9 +187,14 @@ unbind_and_remount() {
 
 case "$ACTION" in
   session)
+    # Always remount /mnt/onboard, whatever fails in between.
+    trap 'unbind_and_remount' EXIT
     unmount_and_bind
-    wait_for_disconnect
-    unbind_and_remount
+    if wait_for_enumeration; then
+      wait_for_disconnect
+    else
+      exit 1
+    fi
     ;;
   unmount) unmount_and_bind ;;
   remount) unbind_and_remount ;;

@@ -1,12 +1,12 @@
 #!/bin/sh
-# Ruelle OS boot-time kiosk takeover shim with 3-crashes-in-30s crash-loop guard.
+# Ruelle OS boot-time kiosk takeover shim with hang watchdog and crash-loop guard.
 #
 # Safety guarantees:
 #   1. If /mnt/onboard/.adds/ruelle/enabled does not exist (or revert marker exists),
 #      returns immediately so stock Kobo Nickel boots untouched.
 #   2. Enforces Wi-Fi power-down immediately at boot before launching UI.
-#   3. Supervises ruelled + ruelle-shell. If ruelle-shell exits non-zero 3 times
-#      within 30 seconds, deletes `enabled`, writes `crash-revert`, stops ruelled,
+#   3. Supervises ruelled + ruelle-shell. A watchdog kills a hung shell. If
+#      ruelle-shell exits non-zero (or is killed) 3 times within 10 minutes, deletes `enabled`, writes `crash-revert`, stops ruelled,
 #      and returns immediately so stock Kobo Nickel boots normally.
 #   4. If the user selects Settings -> Return to Kobo Nickel, ruelle-shell exits 0
 #      after removing `enabled`; this shim stops ruelled and hands off to Nickel.
@@ -36,7 +36,10 @@ BOOKS_DIR="${RUELLE_BOOKS_DIR:-/mnt/onboard/Books}"
 SOCKET_PATH="${RUELLE_SOCKET_PATH:-/tmp/ruelled.sock}"
 LOG_DIR="${RUELLE_LOG_DIR:-$RUELLE_DIR/logs}"
 CRASH_LIMIT="${RUELLE_CRASH_LIMIT:-3}"
-CRASH_WINDOW="${RUELLE_CRASH_WINDOW:-30}"
+# Long enough that a slow crash loop (e.g. killed while loading) still trips it.
+CRASH_WINDOW="${RUELLE_CRASH_WINDOW:-600}"
+HEARTBEAT_FILE="${RUELLE_HEARTBEAT_FILE:-/tmp/ruelle-heartbeat}"
+WATCHDOG_INTERVAL="${RUELLE_WATCHDOG_INTERVAL:-10}"
 REBOOT_CMD="${RUELLE_REBOOT_CMD:-reboot -f}"
 
 ENABLED_FILE="$RUELLE_DIR/enabled"
@@ -153,6 +156,31 @@ record_crash_and_check() {
   return 0
 }
 
+# Kill a shell that stopped responding. ruelle-shell keeps HEARTBEAT_FILE set
+# to the Unix time until which it promises to be alive (raised before long
+# syncs, USB sessions and sleep). A wall-clock jump larger than three check
+# intervals means the Kobo was suspended, so that round is skipped.
+watch_shell() {
+  pid="$1"
+  last="$(date +%s)"
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$WATCHDOG_INTERVAL"
+    now="$(date +%s)"
+    if [ $((now - last)) -gt $((WATCHDOG_INTERVAL * 3)) ]; then
+      last="$now"
+      continue
+    fi
+    last="$now"
+    deadline="$(cat "$HEARTBEAT_FILE" 2>/dev/null || echo 0)"
+    case "$deadline" in ''|*[!0-9]*) deadline=0 ;; esac
+    if [ "$deadline" -gt 0 ] && [ "$now" -gt "$deadline" ]; then
+      echo "$(date) watchdog: ruelle-shell unresponsive (deadline $deadline, now $now); killing" >> "$RUN_LOG_DIR/shell.log"
+      kill -9 "$pid" 2>/dev/null || true
+      return
+    fi
+  done
+}
+
 # 4. Supervise ruelle-shell in kiosk loop
 while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   if [ ! -x "$RUN_BIN_DIR/ruelle-shell" ]; then
@@ -161,8 +189,17 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
     break
   fi
 
-  "$RUN_BIN_DIR/ruelle-shell" --kobo >> "$RUN_LOG_DIR/shell.log" 2>&1
+  # Startup deadline until the shell writes its own heartbeat.
+  echo $(( $(date +%s) + ${RUELLE_STARTUP_GRACE:-180} )) > "$HEARTBEAT_FILE" 2>/dev/null || true
+  "$RUN_BIN_DIR/ruelle-shell" --kobo >> "$RUN_LOG_DIR/shell.log" 2>&1 &
+  SHELL_PID="$!"
+  watch_shell "$SHELL_PID" &
+  WATCH_PID="$!"
+  wait "$SHELL_PID"
   status="$?"
+  kill "$WATCH_PID" 2>/dev/null || true
+  wait "$WATCH_PID" 2>/dev/null || true
+  echo "$(date) ruelle-shell exited with status $status" >> "$RUN_LOG_DIR/shell.log"
   flush_logs_to_onboard
 
   # Clean exit (e.g. user tapped Return to Kobo Nickel)

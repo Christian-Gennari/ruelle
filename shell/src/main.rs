@@ -49,7 +49,32 @@ impl Display for HeadlessBuffer {
     }
 }
 
+/// Liveness file read by the boot watchdog in `ruelle-boot.sh`. It holds the
+/// Unix time until which the shell promises to be alive; the watchdog kills a
+/// shell whose promise has expired (a hang), which the crash guard counts.
+const HEARTBEAT_PATH: &str = "/tmp/ruelle-heartbeat";
+
+fn heartbeat(alive_for_secs: u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(HEARTBEAT_PATH, (now + alive_for_secs).to_string());
+}
+
 fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+    // Long blocking daemon calls are not hangs.
+    heartbeat(match req {
+        DaemonRequest::SyncNow { .. } | DaemonRequest::DownloadBook { .. } => 3 * 3600,
+        DaemonRequest::UsbConnect => 7 * 24 * 3600,
+        DaemonRequest::WifiScan
+        | DaemonRequest::WifiConnect { .. }
+        | DaemonRequest::StartPair { .. }
+        | DaemonRequest::PollPair { .. }
+        | DaemonRequest::ExportMarkdown { .. }
+        | DaemonRequest::ReindexBooks => 30 * 60,
+        _ => 5 * 60,
+    });
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("ruelled unreachable: {e}"))?;
     let encoded = serde_json::to_string(req).map_err(|e| format!("encode error: {e}"))?;
@@ -106,6 +131,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
     .map_err(|e| format!("failed opening /dev/input/event*: {e}"))?;
     let mut controls = KoboControls::from_info(&info);
 
+    heartbeat(180); // startup deadline
     let fonts = FontPack::load_default()?;
     let mut state = AppState::open(&db_path, display.spec().width, display.spec().height)
         .map_err(|e| format!("failed opening store {}: {e}", db_path.display()))?;
@@ -115,6 +141,9 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
 
     let mut shell = Shell::new(state, fonts);
     shell.render(&mut display, RefreshMode::Full);
+    eprintln!("ruelle-shell: first frame shown");
+    heartbeat(120);
+    let mut last_beat = std::time::Instant::now();
 
     // On first launch with an empty library, ask ruelled to index any existing
     // sideloaded EPUB/PDF books in /mnt/onboard/Books/ after the initial frame
@@ -149,7 +178,9 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                     }
                     let _ = shell.state.store.checkpoint_and_integrity_check();
                     shell.render_sleep_screen(&mut display);
+                    heartbeat(30 * 24 * 3600); // asleep is not hung
                     controls.suspend();
+                    heartbeat(120);
                     // Woke up from suspend-to-RAM: refresh battery & redraw active screen
                     shell.state.battery_percent = controls.battery_percent();
                     shell.render(&mut display, RefreshMode::Full);
@@ -469,6 +500,10 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                     }
                 }
             }
+        }
+        if last_beat.elapsed() >= Duration::from_secs(5) {
+            heartbeat(120);
+            last_beat = std::time::Instant::now();
         }
         thread::sleep(Duration::from_millis(16));
     }

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -229,4 +229,78 @@ fn boot_shim_restarts_device_when_shell_requests_restart() {
         wifi_calls.lines().all(|c| c == "off"),
         "Wi-Fi must be off before restart, got {wifi_calls:?}"
     );
+}
+
+fn shim_fixture(shell_script: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let dir = tempdir().unwrap();
+    let ruelle_dir = dir.path().join("ruelle");
+    let bin_dir = ruelle_dir.join("bin");
+    let scripts_dir = ruelle_dir.join("scripts");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&scripts_dir).unwrap();
+    fs::create_dir_all(dir.path().join("Books")).unwrap();
+    fs::write(ruelle_dir.join("enabled"), "1\n").unwrap();
+    let shell_bin = bin_dir.join("ruelle-shell");
+    fs::write(&shell_bin, shell_script).unwrap();
+    fs::set_permissions(&shell_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let heartbeat = dir.path().join("heartbeat");
+    (dir, ruelle_dir, bin_dir, heartbeat)
+}
+
+fn run_shim(
+    dir: &Path,
+    ruelle_dir: &Path,
+    bin_dir: &Path,
+    heartbeat: &Path,
+) -> std::process::ExitStatus {
+    Command::new("sh")
+        .arg(repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh"))
+        .env("RUELLE_DIR", ruelle_dir)
+        .env("RUELLE_BIN_DIR", bin_dir)
+        .env("RUELLE_SCRIPTS_DIR", ruelle_dir.join("scripts"))
+        .env("RUELLE_BOOKS_DIR", dir.join("Books"))
+        .env("RUELLE_SOCKET_PATH", dir.join("ruelled.sock"))
+        .env("RUELLE_HEARTBEAT_FILE", heartbeat)
+        .env("RUELLE_STARTUP_GRACE", "1")
+        .env("RUELLE_WATCHDOG_INTERVAL", "1")
+        .status()
+        .expect("run ruelle-boot.sh")
+}
+
+/// A shell that hangs before its first frame (the "stuck on the loading
+/// dots" state) must be killed and, after three hangs, Nickel must boot.
+#[test]
+fn boot_watchdog_kills_hung_shell_and_reverts_to_nickel() {
+    let (dir, ruelle_dir, bin_dir, heartbeat) = shim_fixture("#!/bin/sh\nexec sleep 1000\n");
+    let started = std::time::Instant::now();
+    let status = run_shim(dir.path(), &ruelle_dir, &bin_dir, &heartbeat);
+    assert!(status.success());
+    assert!(
+        !ruelle_dir.join("enabled").exists(),
+        "hung shell must revert to Nickel"
+    );
+    assert!(ruelle_dir.join("crash-revert").exists());
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    let log = fs::read_to_string(ruelle_dir.join("logs/shell.log")).unwrap();
+    assert_eq!(
+        log.matches("watchdog: ruelle-shell unresponsive").count(),
+        3,
+        "{log}"
+    );
+}
+
+/// A shell that keeps its heartbeat promise is left alone.
+#[test]
+fn boot_watchdog_leaves_a_responsive_shell_running() {
+    let script = "#!/bin/sh\nfor i in 1 2 3 4 5 6; do echo $(( $(date +%s) + 3 )) > \"$RUELLE_HEARTBEAT_FILE\"; sleep 1; done\nrm -f \"$RUELLE_DIR/enabled\"\nexit 0\n";
+    let (dir, ruelle_dir, bin_dir, heartbeat) = shim_fixture(script);
+    let status = run_shim(dir.path(), &ruelle_dir, &bin_dir, &heartbeat);
+    assert!(status.success());
+    assert!(
+        !ruelle_dir.join("crash-revert").exists(),
+        "responsive shell must not be killed"
+    );
+    let log = fs::read_to_string(ruelle_dir.join("logs/shell.log")).unwrap();
+    assert!(!log.contains("watchdog"), "{log}");
+    assert!(log.contains("exited with status 0"), "{log}");
 }
