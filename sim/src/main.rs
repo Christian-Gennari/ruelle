@@ -103,6 +103,9 @@ fn run() -> Result<(), String> {
     shell.state.note_draft = "Echoes Montaigne's back shop — tie to [[So".into();
     shell.render(&mut display, RefreshMode::Partial);
     display.save_png(&out_dir.join("09-note-composer.png"))?;
+    shell.apply_action(Action::ShowAccents('a'), &mut display);
+    display.save_png(&out_dir.join("19-keyboard-accents.png"))?;
+    shell.apply_action(Action::DismissAccents, &mut display);
 
     // 9. Settings screen (Nostos pairing, Auto-progress sync, Frontlight, USB, Export, Revert)
     shell.apply_action(Action::OpenSettings, &mut display);
@@ -143,7 +146,7 @@ fn run() -> Result<(), String> {
     display.save_png(&out_dir.join("18-usb.png"))?;
 
     println!(
-        "ruelle-sim [{}] rendered 18 screens to {} (full={}, partial={}, fast={})",
+        "ruelle-sim [{}] rendered 19 screens to {} (full={}, partial={}, fast={})",
         profile.slug(),
         out_dir.display(),
         display.metrics.full_count,

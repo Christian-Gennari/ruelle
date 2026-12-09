@@ -3077,6 +3077,7 @@ impl Shell {
             ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
         };
 
+        let mut accent_anchor: Option<(f32, f32, f32)> = None;
         let pad = m.px(14.0);
         let gap = m.px(8.0);
         let key_h = m.px(86.0);
@@ -3107,6 +3108,13 @@ impl Shell {
             let y = top_y + top_pad + (r_idx as f32) * (key_h + row_gap);
             for (c_idx, ch) in row.chars().enumerate() {
                 let x = row_inset + (c_idx as f32) * (key_w + gap);
+                if self
+                    .accent_key
+                    .is_some_and(|b| b == ch.to_ascii_lowercase())
+                    && !self.state.kbd_symbols
+                {
+                    accent_anchor = Some((x, y, key_w));
+                }
                 key(pixmap, x, y, key_w, false);
                 draw_text_centered(
                     pixmap,
@@ -3190,6 +3198,53 @@ impl Shell {
         key(pixmap, bk_x, y, bk_w, false);
         label_in(self, pixmap, bk_x, bk_w, "Delete", ink::ink());
         self.register_hit(bk_x, y, bk_w, key_h, Action::KeyBackspace);
+
+        // Accent row above a long-pressed letter. Taps outside it close it.
+        if let (Some(base), Some((ax, ay, aw))) = (self.accent_key, accent_anchor) {
+            let variants = crate::ui::accent_variants(base, self.state.kbd_shift);
+            if !variants.is_empty() {
+                self.register_hit(0.0, 0.0, w, pixmap.height() as f32, Action::DismissAccents);
+                let cell = aw.max(m.px(88.0));
+                let total = cell * variants.len() as f32;
+                let px = (ax + aw / 2.0 - total / 2.0).clamp(pad, (w - pad - total).max(pad));
+                let py = ay - key_h - m.px(16.0);
+                fill_rect(pixmap, px, py, total, key_h, ink::paper());
+                for (i, v) in variants.iter().enumerate() {
+                    let cx = px + i as f32 * cell;
+                    if i > 0 {
+                        fill_rect(
+                            pixmap,
+                            cx,
+                            py + m.px(12.0),
+                            m.px(2.0),
+                            key_h - m.px(24.0),
+                            ink::wash(),
+                        );
+                    }
+                    draw_text_centered(
+                        pixmap,
+                        &self.fonts.sans,
+                        &v.to_string(),
+                        key_font,
+                        cx + cell / 2.0,
+                        py + key_h / 2.0 + key_font * 0.34,
+                        ink::ink(),
+                    );
+                    self.register_hit(cx, py, cell, key_h, Action::KeyChar(*v));
+                }
+                stroke_rect(pixmap, px, py, total, key_h, ink::ink(), m.px(4.0));
+                // Tie the row to its key.
+                fill_rect(
+                    pixmap,
+                    ax + aw / 2.0 - m.px(2.0),
+                    py + key_h,
+                    m.px(4.0),
+                    m.px(16.0),
+                    ink::ink(),
+                );
+                stroke_rect(pixmap, ax, ay, aw, key_h, ink::ink(), m.px(4.0));
+            }
+        }
     }
 
     /// Dark bookcloth sleep screen with the mark and the book in hand.

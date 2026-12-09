@@ -1085,3 +1085,56 @@ impl Shell {
         }
     }
 }
+
+/// Accented letters offered on a long press, for the Latin languages the
+/// bundled fonts cover (Nordic, Western, Central and Southern European,
+/// Turkish). With `upper`, letters without a single-letter capital drop out.
+pub(crate) fn accent_variants(base: char, upper: bool) -> Vec<char> {
+    let set = match base {
+        'a' => "àáâäæãåąā",
+        'c' => "çćč",
+        'd' => "ď",
+        'e' => "èéêëęěē",
+        'g' => "ğ",
+        'i' => "ìíîïı",
+        'l' => "ł",
+        'n' => "ñńň",
+        'o' => "òóôöõøœő",
+        'r' => "ř",
+        's' => "śšşß",
+        't' => "ť",
+        'u' => "ùúûüůűū",
+        'y' => "ýÿ",
+        'z' => "źżž",
+        _ => "",
+    };
+    set.chars()
+        .filter_map(|c| {
+            if !upper {
+                return Some(c);
+            }
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) if u != c && c != 'ı' => Some(u),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accent_variants;
+
+    #[test]
+    fn accent_rows_cover_nordic_and_central_european_letters() {
+        assert!(accent_variants('a', false).contains(&'å'));
+        assert!(accent_variants('o', false).contains(&'ö'));
+        assert!(accent_variants('l', false).contains(&'ł'));
+        assert!(accent_variants('z', false).contains(&'ż'));
+        assert!(accent_variants('q', false).is_empty());
+        let upper = accent_variants('s', true);
+        assert_eq!(upper, vec!['Ś', 'Š', 'Ş'], "ß has no one-letter capital");
+        assert!(!accent_variants('i', true).contains(&'I'));
+    }
+}

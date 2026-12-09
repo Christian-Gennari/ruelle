@@ -69,6 +69,9 @@ pub enum Action {
     ToggleShift,
     ToggleSymbols,
     KeyWikilinkPrefix,
+    /// Long press on a letter key: show its accented letters.
+    ShowAccents(char),
+    DismissAccents,
     InsertWikilink(String),
     CommitNote,
     CancelNote,
@@ -178,6 +181,8 @@ pub struct Shell {
     pending_signals: Vec<ShellSignal>,
     partial_count: u32,
     touch_start: Option<(i32, i32, Instant)>,
+    /// Base letter whose accent row is open on the keyboard.
+    accent_key: Option<char>,
 }
 
 impl Shell {
@@ -194,6 +199,7 @@ impl Shell {
             pending_signals: Vec::new(),
             partial_count: 0,
             touch_start: None,
+            accent_key: None,
         }
     }
 
@@ -303,6 +309,25 @@ impl Shell {
                         if let Some(act) = self.swipe_action(swipe_left) {
                             self.apply_action(act, display);
                             return true;
+                        }
+                    }
+                    // Long-press on a letter key opens its accented letters
+                    if dx.abs() < long_press_jitter
+                        && dy.abs() < long_press_jitter
+                        && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                    {
+                        let key = self
+                            .hit_zones
+                            .iter()
+                            .rev()
+                            .find(|z| z.rect.contains(x, y))
+                            .map(|z| z.action.clone());
+                        if let Some(Action::KeyChar(c)) = key {
+                            let base = c.to_ascii_lowercase();
+                            if !ui::accent_variants(base, false).is_empty() {
+                                self.apply_action(Action::ShowAccents(base), display);
+                                return true;
+                            }
                         }
                     }
                     // Long-press on a reader paragraph creates/opens a highlight
@@ -445,7 +470,17 @@ impl Shell {
     }
 
     pub fn apply_action<D: Display>(&mut self, action: Action, display: &mut D) {
+        if !matches!(action, Action::ShowAccents(_)) {
+            self.accent_key = None;
+        }
         match action {
+            Action::ShowAccents(base) => {
+                self.accent_key = Some(base);
+                self.render(display, RefreshMode::FastMono);
+            }
+            Action::DismissAccents => {
+                self.render(display, RefreshMode::FastMono);
+            }
             Action::OpenLibrary => {
                 let was_reader = self.state.screen == Screen::Reader;
                 self.state.screen = Screen::Library;
@@ -792,9 +827,9 @@ impl Shell {
                 self.render(display, RefreshMode::FastMono);
             }
             Action::KeyChar(ch) => {
-                let typed = if self.state.kbd_shift && ch.is_ascii_alphabetic() {
+                let typed = if self.state.kbd_shift && ch.is_alphabetic() {
                     self.state.kbd_shift = false;
-                    ch.to_ascii_uppercase()
+                    ch.to_uppercase().next().unwrap_or(ch)
                 } else {
                     ch
                 };
@@ -1082,6 +1117,48 @@ mod tests {
         // Page buttons step through Notes pages.
         shell.apply_action(Action::NotesNextPage, &mut display);
         assert_eq!(shell.state.notes_page, 0, "one page clamps back to 0");
+    }
+
+    #[test]
+    fn long_press_on_a_letter_types_accented_letters() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::HighlightParagraph(0), &mut display);
+        shell.apply_action(Action::OpenNoteComposer, &mut display);
+        shell.state.note_draft.clear();
+        shell.render(&mut display, RefreshMode::Partial);
+
+        // Hold "a", then pick "å" from the row above the key.
+        let (x, y) = shell.hit_center(&Action::KeyChar('a')).expect("a key");
+        shell.handle_input(InputEvent::TouchDown { x, y }, &mut display);
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.accent_key, Some('a'));
+        let (x, y) = shell
+            .hit_center(&Action::KeyChar('å'))
+            .expect("å in accent row");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.note_draft, "å");
+        assert_eq!(shell.accent_key, None);
+
+        // With Shift, the row offers capitals and Shift turns off after one.
+        shell.apply_action(Action::ToggleShift, &mut display);
+        shell.apply_action(Action::ShowAccents('l'), &mut display);
+        let (x, y) = shell
+            .hit_center(&Action::KeyChar('Ł'))
+            .expect("Ł in accent row");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.note_draft, "åŁ");
+        assert!(!shell.state.kbd_shift);
+
+        // A tap outside the row closes it without typing.
+        shell.apply_action(Action::ShowAccents('o'), &mut display);
+        assert!(shell.hit_center(&Action::DismissAccents).is_some());
+        shell.apply_action(Action::DismissAccents, &mut display);
+        assert_eq!(shell.accent_key, None);
+        assert_eq!(shell.state.note_draft, "åŁ");
     }
 
     #[test]
