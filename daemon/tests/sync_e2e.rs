@@ -555,3 +555,97 @@ fn end_to_end_nostos_sync_pairing_resume_topics_conflict_delete_progress_and_ipc
     assert_eq!(radio.on_calls, radio.off_calls);
     assert!(!radio.is_on);
 }
+
+/// Regression: the very first sync on a fresh device must not fail with
+/// "FOREIGN KEY constraint failed" when Nostos already holds highlights.
+/// Annotations reference `books(id)` and `topics(topic_id)`, so the catalog
+/// has to land first and unknown books/topics/kinds must be tolerated.
+#[test]
+fn first_sync_with_existing_remote_highlights_does_not_violate_foreign_keys() {
+    let book_payload = vec![b'E'; 1024];
+    let mut state = MockNostosState::new(book_payload.clone());
+    state.truncate_first_download = false;
+    let ann = |note_id: &str, book_id: &str, topic_ids: Vec<String>| AnnotationDto {
+        note_id: note_id.into(),
+        book_id: book_id.into(),
+        kind: NoteKind::Note,
+        selected_text: Some("the universe is change".into()),
+        content: String::new(),
+        highlight_colour: Some(HighlightColour::Sage),
+        cfi_range: None,
+        source_anchor_kind: SourceAnchorKind::EpubCfi,
+        source_anchor_value: None,
+        context_before: None,
+        context_after: None,
+        passage_title: None,
+        passage_end: None,
+        topic_ids,
+        created_at: "2026-12-05T10:00:00Z".into(),
+        updated_at: "2026-12-05T10:00:00Z".into(),
+        base_updated_at: None,
+        deleted_at: None,
+    };
+    state.annotations.insert(
+        "n-known".into(),
+        ann(
+            "n-known",
+            "book-meditations",
+            vec!["nostos-topic-stoicism".into(), "topic-not-on-device".into()],
+        ),
+    );
+    state.annotations.insert(
+        "n-orphan".into(),
+        ann("n-orphan", "book-not-in-library", vec![]),
+    );
+    // A topic whose kind this device has never seen.
+    state.topics.insert(
+        "nostos-topic-odd-kind".into(),
+        TopicDto {
+            topic_id: "nostos-topic-odd-kind".into(),
+            name: "Odd Kind".into(),
+            normalized_name: normalize_topic_name("Odd Kind"),
+            description: None,
+            kind_id: Some("kind-unknown-to-device".into()),
+            kind_source: Some(TopicKindSource::Reader),
+            updated_at: "2026-12-06T10:00:00Z".into(),
+            deleted: false,
+        },
+    );
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(
+            &mut radio,
+            &store,
+            &server_url,
+            "Kobo Clara",
+            &start.pair_id,
+        )
+        .unwrap();
+
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect("first sync must succeed");
+    assert_eq!(summary.annotations_pulled, 1);
+    assert_eq!(summary.books_downloaded, 1);
+    assert!(!radio.is_on);
+
+    let known = store.get_annotation("n-known").unwrap().unwrap();
+    assert_eq!(known.topic_ids, vec!["nostos-topic-stoicism".to_string()]);
+    assert!(store.get_annotation("n-orphan").unwrap().is_none());
+    let odd = store.get_topic("nostos-topic-odd-kind").unwrap().unwrap();
+    assert_eq!(odd.kind_id, None);
+}

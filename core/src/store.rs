@@ -1022,8 +1022,11 @@ impl RuelleStore {
             params![ann.note_id],
         )?;
         for tid in &ann.topic_ids {
+            // Ignore links to topics this device does not know (yet); a FK
+            // violation here would abort the whole sync.
             tx.execute(
-                "INSERT OR IGNORE INTO annotation_topics(note_id, topic_id) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO annotation_topics(note_id, topic_id)
+                 SELECT ?1, ?2 WHERE EXISTS(SELECT 1 FROM topics WHERE topic_id = ?2)",
                 params![ann.note_id, tid],
             )?;
         }
@@ -1303,6 +1306,18 @@ fn ensure_topic_tx(
 
 fn upsert_topic_tx(tx: &rusqlite::Transaction<'_>, topic: &StoredTopic) -> Result<()> {
     let kind_source = topic.kind_source.map(kind_source_to_str);
+    // A kind this device has not seen would violate the topic_kinds FK; keep
+    // the topic and drop the kind instead.
+    let kind_id = match topic.kind_id.as_deref() {
+        Some(k) => tx
+            .query_row(
+                "SELECT kind_id FROM topic_kinds WHERE kind_id = ?1",
+                params![k],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?,
+        None => None,
+    };
     tx.execute(
         "INSERT INTO topics(
             topic_id, name, normalized_name, description, kind_id, kind_source,
@@ -1322,7 +1337,7 @@ fn upsert_topic_tx(tx: &rusqlite::Transaction<'_>, topic: &StoredTopic) -> Resul
             topic.name,
             topic.normalized_name,
             topic.description,
-            topic.kind_id,
+            kind_id,
             kind_source,
             topic.updated_at,
             if topic.deleted { 1 } else { 0 },
