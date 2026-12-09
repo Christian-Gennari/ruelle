@@ -155,6 +155,12 @@ pub struct SyncClient {
 }
 
 impl SyncClient {
+    /// A file in the books folder that Ruelle downloaded for `book_id`.
+    fn is_own_download(&self, path: &Path, book_id: &str) -> bool {
+        path.parent() == Some(self.paths.books_dir.as_path())
+            && path.file_stem().and_then(|s| s.to_str()) == Some(book_id)
+    }
+
     pub fn new(paths: DaemonPaths) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
@@ -304,7 +310,26 @@ impl SyncClient {
             .map_err(|e| SyncError::Http(e.to_string()))?;
         let books_updated = lib_resp.books.len();
         for b in &lib_resp.books {
-            let existing_path = store.get_book(&b.book_id)?.and_then(|e| e.file_path);
+            let mut existing_path = store.get_book(&b.book_id)?.and_then(|e| e.file_path);
+            if b.deleted {
+                // Remove the copy Ruelle downloaded (named after the book id);
+                // left behind, a later reindex would bring it back as a
+                // sideloaded book. Files the reader copied in are left alone.
+                if let Some(p) = existing_path.as_deref().map(Path::new) {
+                    if self.is_own_download(p, &b.book_id) {
+                        let _ = fs::remove_file(p);
+                        existing_path = None;
+                    }
+                }
+                for ext in ["epub", "pdf"] {
+                    let _ = fs::remove_file(
+                        self.paths
+                            .books_dir
+                            .join(format!("{}.{ext}.part", b.book_id)),
+                    );
+                }
+            }
+            let forget_file = b.deleted && existing_path.is_none();
             store.upsert_book(&StoredBook {
                 id: b.book_id.clone(),
                 title: b.title.clone(),
@@ -319,6 +344,9 @@ impl SyncClient {
                 updated_at: b.updated_at.clone(),
                 deleted: b.deleted,
             })?;
+            if forget_file {
+                store.clear_book_file(&b.book_id)?;
+            }
         }
         store.set_kv("library_cursor", &lib_resp.cursor)?;
         steps.push(format!("Synced library ({books_updated} books)"));

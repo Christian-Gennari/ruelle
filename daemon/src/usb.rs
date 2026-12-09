@@ -109,9 +109,27 @@ pub fn reindex_books_dir(store: &RuelleStore, books_dir: &Path) -> Result<Reinde
     collect_book_files(books_dir, &mut files)?;
     files.sort();
 
+    // Parsing every book takes minutes on the Kobo CPU. A file already in the
+    // store at the same path and size is unchanged: skip it without opening.
+    let known: std::collections::HashMap<String, StoredBook> = store
+        .list_book_files()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter_map(|b| b.file_path.clone().map(|p| (p, b)))
+        .collect();
+
     let now = now_iso_utc();
     for path in files {
         report.scanned_files += 1;
+        let path_key = path.to_string_lossy().to_string();
+        if let Some(k) = known.get(&path_key) {
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            // A Nostos book deleted there keeps its row: never re-import its
+            // file as a sideloaded book.
+            if k.deleted || size == k.file_size {
+                continue;
+            }
+        }
         let doc = match BookDocument::open(&path) {
             Ok(doc) => doc,
             Err(_) => {
@@ -305,5 +323,33 @@ mod tests {
         assert_eq!(report2.new_books, 0);
         assert_eq!(report2.updated_books, 0);
         assert_eq!(store.list_books().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reindex_skips_unchanged_files_and_never_revives_deleted_books() {
+        let dir = tempdir().unwrap();
+        let books_dir = dir.path().join("Books");
+        fs::create_dir_all(&books_dir).unwrap();
+        let store = RuelleStore::open_in_memory().unwrap();
+        let epub = books_dir.join("stoic.epub");
+        write_minimal_epub(&epub, "Letters", "Seneca", "Hello");
+        assert_eq!(reindex_books_dir(&store, &books_dir).unwrap().new_books, 1);
+
+        // Same path and size: not opened again (garbage of the same length
+        // would otherwise be skipped as unreadable or re-hashed).
+        let len = fs::metadata(&epub).unwrap().len() as usize;
+        fs::write(&epub, vec![b'x'; len]).unwrap();
+        let r = reindex_books_dir(&store, &books_dir).unwrap();
+        assert_eq!((r.new_books, r.updated_books, r.skipped_files), (0, 0, 0));
+
+        // Deleted in Nostos while its file stayed: stays deleted.
+        write_minimal_epub(&epub, "Letters", "Seneca", "Hello");
+        let mut b = store.list_books().unwrap().remove(0);
+        b.deleted = true;
+        b.file_size = 1;
+        store.upsert_book(&b).unwrap();
+        let r = reindex_books_dir(&store, &books_dir).unwrap();
+        assert_eq!((r.new_books, r.updated_books), (0, 0));
+        assert!(store.list_books().unwrap().is_empty());
     }
 }
