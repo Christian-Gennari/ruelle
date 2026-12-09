@@ -265,6 +265,45 @@ impl SyncClient {
         let _guard = RadioGuard::acquire(radio)?;
         let mut steps = vec!["Wi-Fi connected".to_string()];
 
+        // 0. Library catalog (metadata only). This runs first on every sync so
+        // that annotations and progress pulled below always find their book row;
+        // `annotations.book_id` is a foreign key to `books(id)`.
+        let lib_cursor = store.get_kv("library_cursor")?;
+        let lib_url = match lib_cursor {
+            Some(ref c) if !c.is_empty() => {
+                Self::api_url(&server_url, &format!("/library?since={c}"))
+            }
+            _ => Self::api_url(&server_url, "/library"),
+        };
+        let lib_resp: LibrarySyncResponse = self
+            .agent
+            .get(&lib_url)
+            .set("Authorization", &auth)
+            .call()
+            .map_err(|e| SyncError::Http(e.to_string()))?
+            .into_json()
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+        let books_updated = lib_resp.books.len();
+        for b in &lib_resp.books {
+            let existing_path = store.get_book(&b.book_id)?.and_then(|e| e.file_path);
+            store.upsert_book(&StoredBook {
+                id: b.book_id.clone(),
+                title: b.title.clone(),
+                author: b.author.clone(),
+                format: b.format.clone(),
+                file_path: existing_path,
+                file_sha256: b.file_sha256.clone(),
+                file_size: b.file_size,
+                cover_sha256: b.cover_sha256.clone(),
+                shelf_tags: b.shelf_tags.clone(),
+                reading_status: b.reading_status.clone(),
+                updated_at: b.updated_at.clone(),
+                deleted: b.deleted,
+            })?;
+        }
+        store.set_kv("library_cursor", &lib_resp.cursor)?;
+        steps.push(format!("Synced library ({books_updated} books)"));
+
         // 1. Topics & TopicKinds
         let dirty_topics = store.dirty_topics()?;
         let topics_req = TopicsSyncRequest {
@@ -339,7 +378,14 @@ impl SyncClient {
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
 
+        let mut anns_pulled = 0usize;
         for dto in &anns_resp.annotations {
+            // Skip annotations for books Nostos no longer lists (hard-deleted or
+            // not shared with this device) instead of failing the whole sync.
+            if store.get_book(&dto.book_id)?.is_none() {
+                continue;
+            }
+            anns_pulled += 1;
             store.upsert_annotation(&StoredAnnotation {
                 note_id: dto.note_id.clone(),
                 book_id: dto.book_id.clone(),
@@ -366,8 +412,7 @@ impl SyncClient {
         store.mark_annotations_synced(&pushed_note_ids)?;
         store.set_kv("annotations_cursor", &anns_resp.cursor)?;
         steps.push(format!(
-            "Synced highlights & margin notes ({anns_pushed} pushed, {} pulled)",
-            anns_resp.annotations.len()
+            "Synced highlights & margin notes ({anns_pushed} pushed, {anns_pulled} pulled)"
         ));
 
         // 3. Automatic Two-Way Reading Progress
@@ -427,73 +472,41 @@ impl SyncClient {
             "Synced reading progress ({progress_pushed} pushed, {progress_pulled} updated)"
         ));
 
-        // 4. Library catalog & book downloads (full sync only; skip heavy file
-        // transfers on quick BookClosed / PreSleep auto-progress bursts)
-        let mut books_updated = 0usize;
+        // 4. Book downloads (full sync only; skip heavy file transfers on quick
+        // BookClosed / PreSleep auto-progress bursts). The catalog itself was
+        // already pulled in step 0, so pick candidates from the local store.
         let mut books_downloaded = 0usize;
         if matches!(reason, SyncReason::Manual | SyncReason::DownloadBook) {
-            let lib_cursor = store.get_kv("library_cursor")?;
-            let lib_url = match lib_cursor {
-                Some(ref c) if !c.is_empty() => {
-                    Self::api_url(&server_url, &format!("/library?since={c}"))
+            for book in store.list_books()? {
+                let wanted = book.file_path.is_none()
+                    && (book.reading_status == "reading"
+                        || book
+                            .shelf_tags
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case("kobo")));
+                if !wanted {
+                    continue;
                 }
-                _ => Self::api_url(&server_url, "/library"),
-            };
-            let lib_resp: LibrarySyncResponse = self
-                .agent
-                .get(&lib_url)
-                .set("Authorization", &auth)
-                .call()
-                .map_err(|e| SyncError::Http(e.to_string()))?
-                .into_json()
-                .map_err(|e| SyncError::Http(e.to_string()))?;
-
-            for b in &lib_resp.books {
-                let existing = store.get_book(&b.book_id)?;
-                let existing_path = existing.and_then(|e| e.file_path);
-                store.upsert_book(&StoredBook {
-                    id: b.book_id.clone(),
-                    title: b.title.clone(),
-                    author: b.author.clone(),
-                    format: b.format.clone(),
-                    file_path: existing_path.clone(),
-                    file_sha256: b.file_sha256.clone(),
-                    file_size: b.file_size,
-                    cover_sha256: b.cover_sha256.clone(),
-                    shelf_tags: b.shelf_tags.clone(),
-                    reading_status: b.reading_status.clone(),
-                    updated_at: b.updated_at.clone(),
-                    deleted: b.deleted,
-                })?;
-                books_updated += 1;
-
-                let should_download = !b.deleted
-                    && existing_path.is_none()
-                    && (b.reading_status == "reading"
-                        || b.shelf_tags.iter().any(|t| t.eq_ignore_ascii_case("kobo")));
-                if should_download {
-                    let saved = self.download_book_inner(&server_url, &auth, b)?;
-                    store.upsert_book(&StoredBook {
-                        id: b.book_id.clone(),
-                        title: b.title.clone(),
-                        author: b.author.clone(),
-                        format: b.format.clone(),
-                        file_path: Some(saved.to_string_lossy().into_owned()),
-                        file_sha256: b.file_sha256.clone(),
-                        file_size: b.file_size,
-                        cover_sha256: b.cover_sha256.clone(),
-                        shelf_tags: b.shelf_tags.clone(),
-                        reading_status: b.reading_status.clone(),
-                        updated_at: b.updated_at.clone(),
-                        deleted: false,
-                    })?;
-                    books_downloaded += 1;
-                }
+                let dto = LibraryBookDto {
+                    book_id: book.id.clone(),
+                    title: book.title.clone(),
+                    author: book.author.clone(),
+                    format: book.format.clone(),
+                    file_sha256: book.file_sha256.clone(),
+                    file_size: book.file_size,
+                    cover_sha256: book.cover_sha256.clone(),
+                    shelf_tags: book.shelf_tags.clone(),
+                    reading_status: book.reading_status.clone(),
+                    updated_at: book.updated_at.clone(),
+                    deleted: false,
+                };
+                let saved = self.download_book_inner(&server_url, &auth, &dto)?;
+                let mut updated = book;
+                updated.file_path = Some(saved.to_string_lossy().into_owned());
+                store.upsert_book(&updated)?;
+                books_downloaded += 1;
             }
-            store.set_kv("library_cursor", &lib_resp.cursor)?;
-            steps.push(format!(
-                "Synced library ({books_updated} books, {books_downloaded} downloaded)"
-            ));
+            steps.push(format!("Downloaded {books_downloaded} books"));
         }
 
         store.set_kv("last_sync_at", &Utc::now().to_rfc3339())?;
@@ -503,7 +516,7 @@ impl SyncClient {
             topics_pulled: topics_resp.topics.len(),
             topics_remapped: topics_resp.remapped_ids.len(),
             annotations_pushed: anns_pushed,
-            annotations_pulled: anns_resp.annotations.len(),
+            annotations_pulled: anns_pulled,
             progress_pushed,
             progress_pulled,
             books_updated,
