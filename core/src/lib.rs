@@ -197,12 +197,29 @@ impl Book {
             return;
         };
         let last = self.total_pages.saturating_sub(1);
+        let by_percent = (prog.percent as usize * last) / 100;
         let page = if let Some(i) = self.pages.iter().position(|p| p.locator == prog.locator) {
             i
         } else if prog.total_pages == self.total_pages && prog.total_pages > 1 {
             prog.page_index
+        } else if let Some(chapter) = reader::cfi_spine_index(&prog.locator).and_then(|spine| {
+            self.document
+                .chapters
+                .iter()
+                .find(|c| c.spine_index == spine)
+                .map(|c| c.index)
+        }) {
+            // A Nostos position names the chapter exactly; the percent only
+            // picks the page inside it when it agrees.
+            let first = self.pages.iter().position(|p| p.chapter_index == chapter);
+            let last_in = self.pages.iter().rposition(|p| p.chapter_index == chapter);
+            match (first, last_in) {
+                (Some(a), Some(b)) if (a..=b).contains(&by_percent) => by_percent,
+                (Some(a), _) => a,
+                _ => by_percent,
+            }
         } else if prog.percent > 0 {
-            (prog.percent as usize * last) / 100
+            by_percent
         } else {
             prog.page_index
         };
@@ -236,6 +253,9 @@ pub struct Topic {
 pub struct Highlight {
     pub id: String,
     pub book_id: String,
+    /// Chapter (`Chapter::index`) and paragraph within it. Both are needed:
+    /// paragraph numbers repeat in every chapter.
+    pub chapter_index: usize,
     pub paragraph_index: usize,
     pub selected_text: String,
     pub note: String,
@@ -351,11 +371,16 @@ impl AppState {
             .into_iter()
             .map(|a| {
                 let selected = a.selected_text.unwrap_or_default();
-                let para_idx =
-                    resolve_paragraph_index(&books, &a.book_id, a.cfi_range.as_deref(), &selected);
+                let (chapter_idx, para_idx) = resolve_highlight_position(
+                    &books,
+                    &a.book_id,
+                    a.cfi_range.as_deref(),
+                    &selected,
+                );
                 Highlight {
                     id: a.note_id,
                     book_id: a.book_id,
+                    chapter_index: chapter_idx,
                     paragraph_index: para_idx,
                     selected_text: selected,
                     note: a.content,
@@ -687,6 +712,7 @@ impl AppState {
             highlights.push(Highlight {
                 id: id.into(),
                 book_id: book_id.into(),
+                chapter_index: 0,
                 paragraph_index: para,
                 selected_text: quote.into(),
                 note: note.into(),
@@ -954,7 +980,7 @@ impl AppState {
             .into_iter()
             .map(|a| {
                 let selected = a.selected_text.unwrap_or_default();
-                let para_idx = resolve_paragraph_index(
+                let (chapter_idx, para_idx) = resolve_highlight_position(
                     &self.books,
                     &a.book_id,
                     a.cfi_range.as_deref(),
@@ -963,6 +989,7 @@ impl AppState {
                 Highlight {
                     id: a.note_id,
                     book_id: a.book_id,
+                    chapter_index: chapter_idx,
                     paragraph_index: para_idx,
                     selected_text: selected,
                     note: a.content,
@@ -1011,9 +1038,10 @@ impl AppState {
         self.active_book_index = book_idx;
         if let Some(book) = self.books.get_mut(book_idx) {
             if let Some(page_idx) = book.pages.iter().position(|p| {
-                p.paragraphs
-                    .iter()
-                    .any(|pp| pp.paragraph_index == hl.paragraph_index)
+                p.chapter_index == hl.chapter_index
+                    && p.paragraphs
+                        .iter()
+                        .any(|pp| pp.paragraph_index == hl.paragraph_index)
             }) {
                 book.current_page = page_idx;
                 book.chapter_title = book.pages[page_idx].chapter_title.clone();
@@ -1086,7 +1114,7 @@ impl AppState {
         let book_id = book.id.clone();
         // Highlights could only be placed on paragraphs once the text exists.
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
-            hl.paragraph_index = resolve_paragraph_index(
+            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position(
                 &self.books,
                 &hl.book_id,
                 hl.cfi_range.as_deref(),
@@ -1346,7 +1374,7 @@ impl AppState {
     pub fn add_highlight(
         &mut self,
         book_id: String,
-        paragraph_index: usize,
+        (chapter_index, paragraph_index): (usize, usize),
         selected_text: String,
         note: String,
         colour: HighlightColour,
@@ -1360,8 +1388,12 @@ impl AppState {
         }
 
         let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
-            b.document
-                .build_anchor(0, paragraph_index, 0, selected_text.chars().count())
+            b.document.build_anchor(
+                chapter_index,
+                paragraph_index,
+                0,
+                selected_text.chars().count(),
+            )
         });
 
         let stored = self
@@ -1389,6 +1421,7 @@ impl AppState {
         self.highlights.push(Highlight {
             id: stored.note_id,
             book_id,
+            chapter_index,
             paragraph_index,
             selected_text,
             note,
@@ -1471,34 +1504,46 @@ impl AppState {
     }
 }
 
-fn resolve_paragraph_index(
+/// Chapter and paragraph of a stored highlight: by its text when the book
+/// is loaded, otherwise from its CFI (spine step → chapter, `/4/N` → paragraph).
+fn resolve_highlight_position(
     books: &[Book],
     book_id: &str,
     cfi_range: Option<&str>,
     selected_text: &str,
-) -> usize {
-    if let Some(book) = books.iter().find(|b| b.id == book_id) {
-        if !selected_text.trim().is_empty() {
-            for ch in &book.document.chapters {
-                if let Some(pos) = ch
-                    .paragraphs
-                    .iter()
-                    .position(|p| p.contains(selected_text.trim()))
-                {
-                    return pos;
+) -> (usize, usize) {
+    let book = books.iter().find(|b| b.id == book_id);
+    if let Some(book) = book {
+        let needle = selected_text.trim();
+        if !needle.is_empty() {
+            for ch in book.document.chapters.iter() {
+                if let Some(pos) = ch.paragraphs.iter().position(|p| p.contains(needle)) {
+                    return (ch.index, pos);
                 }
             }
         }
     }
+    let mut chapter = 0;
+    let mut para = 0;
     if let Some(cfi) = cfi_range {
+        if let (Some(spine), Some(book)) = (reader::cfi_spine_index(cfi), book) {
+            if let Some(ch) = book
+                .document
+                .chapters
+                .iter()
+                .find(|c| c.spine_index == spine)
+            {
+                chapter = ch.index;
+            }
+        }
         if let Some(after) = cfi.split("!/4/").nth(1) {
             let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(step) = digits.parse::<usize>() {
-                return (step / 2).saturating_sub(1);
+                para = (step / 2).saturating_sub(1);
             }
         }
     }
-    0
+    (chapter, para)
 }
 
 #[cfg(test)]
@@ -1550,7 +1595,7 @@ mod tests {
 
         let idx = state.add_highlight(
             "b-meditations".into(),
-            2,
+            (0, 2),
             "renew thyself".into(),
             "Ties [[stoicism]] to [[Inner Citadel]]".into(),
             HighlightColour::Rose,
@@ -1707,5 +1752,74 @@ mod tests {
         };
         book.place_at_saved_progress(Some(&local));
         assert_eq!(book.current_page, 3);
+    }
+
+    fn two_chapter_book_with_skipped_cover() -> Book {
+        let mut doc =
+            BookDocument::from_paragraphs("T", "A", "One", vec!["alpha".into(), "beta".into()]);
+        // Spine: 0 = cover (skipped, no text), 1 = chapter one, 2 = chapter two.
+        doc.chapters[0].spine_index = 1;
+        doc.chapters.push(reader::Chapter {
+            index: 1,
+            spine_index: 2,
+            title: "Two".into(),
+            href: "two.xhtml".into(),
+            paragraphs: vec!["gamma".into(), "delta".into()],
+        });
+        let mut book = AppState::sample().books[0].clone();
+        book.document = Arc::new(doc);
+        book.current_page = 0;
+        book.repaginate(1072, 1448, &TypographySettings::default());
+        book
+    }
+
+    #[test]
+    fn highlight_anchor_and_locators_use_the_spine_position() {
+        let book = two_chapter_book_with_skipped_cover();
+        let anchor = book.document.build_anchor(1, 1, 0, 5);
+        assert_eq!(anchor.selected_text, "delta");
+        assert!(anchor.cfi_range.unwrap().starts_with("epubcfi(/6/6!/4/4"));
+        assert!(book.pages.iter().any(|p| p.locator == "epubcfi(/6/4!/4/2)"));
+        assert!(book.pages.iter().any(|p| p.locator == "epubcfi(/6/6!/4/2)"));
+    }
+
+    #[test]
+    fn stored_highlight_resolves_to_its_own_chapter() {
+        let book = two_chapter_book_with_skipped_cover();
+        let books = vec![book];
+        let id = books[0].id.clone();
+        assert_eq!(
+            resolve_highlight_position(&books, &id, None, "delta"),
+            (1, 1)
+        );
+        assert_eq!(
+            resolve_highlight_position(&books, &id, None, "alpha"),
+            (0, 0)
+        );
+        // Unknown text: fall back to the CFI.
+        assert_eq!(
+            resolve_highlight_position(&books, &id, Some("epubcfi(/6/6!/4/4,/1:0,/1:5)"), "zzz"),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn nostos_cfi_opens_the_named_chapter() {
+        let mut book = two_chapter_book_with_skipped_cover();
+        let prog = StoredProgress {
+            book_id: book.id.clone(),
+            locator: "epubcfi(/6/6!/4/2[ch05]/2[page_112]/2/1:0)".into(),
+            chapter_index: 0,
+            page_index: 0,
+            total_pages: 1,
+            percent: 3, // would point into chapter one by percent alone
+            updated_at: "2026-12-09T10:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+        };
+        book.place_at_saved_progress(Some(&prog));
+        assert_eq!(book.pages[book.current_page].chapter_index, 1);
     }
 }

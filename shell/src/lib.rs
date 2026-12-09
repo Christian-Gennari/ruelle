@@ -837,28 +837,27 @@ impl Shell {
                 let Some(book) = self.state.active_book().cloned() else {
                     return;
                 };
-                if let Some(existing_idx) = self
-                    .state
-                    .highlights
-                    .iter()
-                    .position(|h| h.book_id == book.id && h.paragraph_index == para_idx)
-                {
+                let chapter_idx = book.active_page().map(|p| p.chapter_index).unwrap_or(0);
+                if let Some(existing_idx) = self.state.highlights.iter().position(|h| {
+                    h.book_id == book.id
+                        && h.chapter_index == chapter_idx
+                        && h.paragraph_index == para_idx
+                }) {
                     self.state.active_highlight_index = Some(existing_idx);
                     self.state.annotation_sheet_open = true;
                 } else {
+                    // The whole paragraph, also when the page shows only part of it.
                     let selected_text = book
-                        .active_page()
-                        .and_then(|p| {
-                            p.paragraphs
-                                .iter()
-                                .find(|pp| pp.paragraph_index == para_idx)
-                        })
-                        .map(|pp| pp.text.clone())
+                        .document
+                        .chapters
+                        .get(chapter_idx)
+                        .and_then(|c| c.paragraphs.get(para_idx))
+                        .cloned()
                         .unwrap_or_default();
                     if !selected_text.is_empty() {
                         self.state.add_highlight(
                             book.id,
-                            para_idx,
+                            (chapter_idx, para_idx),
                             selected_text,
                             String::new(),
                             self.state.active_pen,
