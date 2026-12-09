@@ -34,16 +34,16 @@ case "$CMD" in
         kobo_ssh "/mnt/onboard/.ruelle-dev/bin/ruelle-hil-tool info"
         ;;
     deploy)
-        "$REPO_ROOT/dev/run.sh" cargo build --release --target arm-unknown-linux-gnueabihf \
+        "$REPO_ROOT/dev/run.sh" cargo build --release --target armv7-unknown-linux-musleabihf \
             -p ruelle-shell -p ruelled -p ruelle-hil-tool
-        kobo_ssh "mkdir -p /mnt/onboard/.adds/ruelle/bin /mnt/onboard/.adds/ruelle/fonts /mnt/onboard/.ruelle-dev/bin"
+        kobo_ssh "mkdir -p /mnt/onboard/.adds/ruelle/bin /mnt/onboard/.ruelle-dev/bin"
         kobo_ssh "killall ruelle-shell ruelled 2>/dev/null || true"
         kobo_scp \
-            "$REPO_ROOT/target/arm-unknown-linux-gnueabihf/release/ruelle-shell" \
-            "$REPO_ROOT/target/arm-unknown-linux-gnueabihf/release/ruelled" \
+            "$REPO_ROOT/target/armv7-unknown-linux-musleabihf/release/ruelle-shell" \
+            "$REPO_ROOT/target/armv7-unknown-linux-musleabihf/release/ruelled" \
             "${KOBO_USER}@${KOBO_HOST}:/mnt/onboard/.adds/ruelle/bin/"
         kobo_scp \
-            "$REPO_ROOT/target/arm-unknown-linux-gnueabihf/release/ruelle-hil-tool" \
+            "$REPO_ROOT/target/armv7-unknown-linux-musleabihf/release/ruelle-hil-tool" \
             "${KOBO_USER}@${KOBO_HOST}:/mnt/onboard/.ruelle-dev/bin/"
         kobo_ssh "chmod 755 /mnt/onboard/.adds/ruelle/bin/* /mnt/onboard/.ruelle-dev/bin/ruelle-hil-tool"
         kobo_ssh "nohup /mnt/onboard/.adds/ruelle/bin/ruelled >/tmp/ruelled.log 2>&1 </dev/null &"

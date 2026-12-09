@@ -6,7 +6,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${1:-$REPO_ROOT/out/dev-agent}"
-HIL_BIN="$REPO_ROOT/target/arm-unknown-linux-gnueabihf/release/ruelle-hil-tool"
+HIL_BIN="$REPO_ROOT/target/armv7-unknown-linux-musleabihf/release/ruelle-hil-tool"
 
 if [[ ! -f "$HIL_BIN" ]]; then
     echo "error: ARMv7 ruelle-hil-tool binary not built yet (run: make arm-build)" >&2
@@ -49,9 +49,10 @@ else
     chmod 600 "$STAGE/mnt/onboard/.ruelle-dev/authorized_keys"
 fi
 
+chmod 0755 "$STAGE"
 mkdir -p "$OUT_DIR"
 PKG="$OUT_DIR/KoboRoot.tgz"
-tar -C "$STAGE" -czf "$PKG" .
+tar --owner=0 --group=0 -C "$STAGE" -czf "$PKG" etc mnt
 
 echo "Built reversible Kobo Dev Agent package: $PKG"
 tar -tzf "$PKG" | sort

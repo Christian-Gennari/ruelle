@@ -103,10 +103,33 @@ fn run() -> Result<(), String> {
     shell.state.note_draft = "Echoes Montaigne's back shop — tie to [[So".into();
     shell.render(&mut display, RefreshMode::Partial);
     display.save_png(&out_dir.join("09-note-composer.png"))?;
+    shell.apply_action(Action::ShowAccents('a'), &mut display);
+    display.save_png(&out_dir.join("19-keyboard-accents.png"))?;
+    shell.apply_action(Action::DismissAccents, &mut display);
 
     // 9. Settings screen (Nostos pairing, Auto-progress sync, Frontlight, USB, Export, Revert)
     shell.apply_action(Action::OpenSettings, &mut display);
     display.save_png(&out_dir.join("10-settings.png"))?;
+
+    // 9b. Notes: the commonplace book of every highlight and margin note
+    shell.apply_action(Action::OpenNotes, &mut display);
+    display.save_png(&out_dir.join("13-notes.png"))?;
+
+    // 9c. Sync timeline, Wi-Fi networks and the reader's Type & light sheet
+    shell.apply_action(Action::OpenSync, &mut display);
+    display.save_png(&out_dir.join("14-sync.png"))?;
+    shell.apply_action(Action::OpenWifi, &mut display);
+    shell.state.wifi_status = None;
+    shell.render(&mut display, RefreshMode::Partial);
+    display.save_png(&out_dir.join("15-wifi.png"))?;
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+    shell.apply_action(Action::ToggleTypography, &mut display);
+    display.save_png(&out_dir.join("16-reader-typography.png"))?;
+    shell.apply_action(Action::ToggleTypography, &mut display);
+    shell.apply_action(Action::ToggleToc, &mut display);
+    display.save_png(&out_dir.join("17-reader-contents.png"))?;
+    shell.apply_action(Action::OpenLibrary, &mut display);
 
     // 10. Sleep screen (full refresh before suspend)
     shell.render_sleep_screen(&mut display);
@@ -118,8 +141,12 @@ fn run() -> Result<(), String> {
     empty_shell.apply_action(Action::OpenLibrary, &mut display);
     display.save_png(&out_dir.join("12-empty-library.png"))?;
 
+    // 12. USB mass storage hand-off
+    empty_shell.render_usb_screen(&mut display);
+    display.save_png(&out_dir.join("18-usb.png"))?;
+
     println!(
-        "ruelle-sim [{}] rendered 12 screens to {} (full={}, partial={}, fast={})",
+        "ruelle-sim [{}] rendered 19 screens to {} (full={}, partial={}, fast={})",
         profile.slug(),
         out_dir.display(),
         display.metrics.full_count,

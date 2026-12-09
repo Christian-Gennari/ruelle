@@ -534,10 +534,10 @@ fn end_to_end_nostos_sync_pairing_resume_topics_conflict_delete_progress_and_ipc
     let client_paths = paths.clone();
     let sock_clone = sock_path.clone();
     let server_thread = thread::spawn(move || {
-        let store = RuelleStore::open(client_paths.db_path()).unwrap();
+        let mut store = RuelleStore::open(client_paths.db_path()).unwrap();
         let client = SyncClient::new(client_paths.clone());
         let mut radio = CountingRadio::default();
-        serve_one(&listener, &client, &mut radio, &store, &client_paths).unwrap();
+        serve_one(&listener, &client, &mut radio, &mut store, &client_paths).unwrap();
     });
     let ipc_resp = send_request(
         &sock_clone,

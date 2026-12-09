@@ -45,37 +45,51 @@ impl KoboWifiGate {
     }
 
     fn invoke(&self, action: &str) -> Result<(), String> {
+        let _ = self.invoke_output(action, &[])?;
+        Ok(())
+    }
+
+    fn invoke_output(&self, action: &str, extra_args: &[&str]) -> Result<String, String> {
         if !self.script_path.is_file() {
             return Err(format!(
                 "wifi control script missing at {}",
                 self.script_path.display()
             ));
         }
-        let output = Command::new("/bin/sh")
-            .arg(&self.script_path)
-            .arg(action)
-            .output()
-            .map_err(|e| {
-                format!(
-                    "failed spawning {} {action}: {e}",
-                    self.script_path.display()
-                )
-            })?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&self.script_path).arg(action);
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        let output = cmd.output().map_err(|e| {
+            format!(
+                "failed spawning {} {action}: {e}",
+                self.script_path.display()
+            )
+        })?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            return Err(format!(
-                "wifi-ctl {action} failed (status {}): {}{}",
+            eprintln!(
+                "ruelled: wifi-ctl {action} failed ({}): stdout={:?} stderr={:?}",
                 output.status,
                 stdout.trim(),
-                if stderr.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" | {}", stderr.trim())
-                }
-            ));
+                stderr.trim()
+            );
+            // Lead with the script's own reason (last stderr line) so the
+            // shell's one-line toast shows something actionable.
+            let last_line = |s: &str| {
+                s.lines()
+                    .map(str::trim)
+                    .rfind(|l| !l.is_empty())
+                    .map(str::to_string)
+            };
+            let reason = last_line(&stderr)
+                .or_else(|| last_line(&stdout))
+                .unwrap_or_else(|| "no details".into());
+            return Err(format!("Wi-Fi {action} failed: {reason}"));
         }
-        Ok(())
+        Ok(stdout)
     }
 }
 
@@ -95,6 +109,67 @@ impl RadioGate for KoboWifiGate {
         self.active = false;
         self.power_off_count += 1;
         res
+    }
+
+    fn saved_networks(&self) -> Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
+        let out = self.invoke_output("saved", &[])?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ssid| ruelle_protocol::WifiNetworkDto {
+                ssid: ssid.to_string(),
+                signal: 0,
+                secured: true,
+                saved: true,
+            })
+            .collect())
+    }
+
+    fn scan_networks(&mut self) -> Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
+        let saved: std::collections::HashSet<String> = self
+            .saved_networks()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| n.ssid)
+            .collect();
+        let out = self.invoke_output("scan", &[])?;
+        self.active = false;
+        let mut nets = Vec::new();
+        for line in out.lines() {
+            let mut parts = line.split('\t');
+            let Some(ssid) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let signal = parts
+                .next()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .unwrap_or(-70);
+            let secured = parts.next().map(|s| s.trim() != "0").unwrap_or(true);
+            nets.push(ruelle_protocol::WifiNetworkDto {
+                saved: saved.contains(ssid),
+                ssid: ssid.to_string(),
+                signal,
+                secured,
+            });
+        }
+        Ok(nets)
+    }
+
+    fn connect_network(&mut self, ssid: &str, password: &str) -> Result<String, String> {
+        let res = self.invoke_output("connect", &[ssid, password]);
+        // Always power radio right back off after testing Wi-Fi credentials (Rule 3)
+        let _ = self.power_off();
+        let out = res?;
+        let line = out.trim();
+        if let Some(rest) = line.strip_prefix("connected:") {
+            let mut parts = rest.rsplitn(2, ':');
+            let ip = parts.next().unwrap_or("ok");
+            let net = parts.next().unwrap_or(ssid);
+            Ok(format!("Connected to {net} ({ip}) · Wi-Fi turned off"))
+        } else {
+            Ok(format!("Saved & verified {ssid} · Wi-Fi turned off"))
+        }
     }
 }
 

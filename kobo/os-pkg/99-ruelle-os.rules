@@ -1,4 +1,4 @@
 # Ruelle OS reversible boot-hook installer (installed via KoboRoot.tgz).
 # Runs idempotently once /mnt/onboard is mounted to register the guarded
 # boot shim in /etc/init.d/rcS (keeping an untouched /etc/init.d/rcS.ruelle.bak).
-KERNEL=="mmcblk0p3", ACTION=="add", RUN+="/bin/sh /mnt/onboard/.adds/ruelle/scripts/install-hook.sh"
+KERNEL=="mmcblk0p3|mmcblk0p12", ACTION=="add", RUN+="/bin/sh /mnt/onboard/.adds/ruelle/scripts/install-hook.sh"

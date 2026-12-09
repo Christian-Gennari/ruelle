@@ -74,14 +74,19 @@ impl UsbStorageDriver for ScriptUsbStorageDriver {
 /// 2. Exposes `/mnt/onboard` over USB mass storage and waits for eject/remount.
 /// 3. Re-scans `books_dir` for new/moved EPUB & PDF files.
 pub fn run_usb_handoff<D: UsbStorageDriver>(
-    store: &RuelleStore,
+    store: &mut RuelleStore,
     paths: &DaemonPaths,
     driver: &mut D,
 ) -> Result<ReindexReport, String> {
     store
-        .checkpoint_and_integrity_check()
+        .detach_for_usb()
         .map_err(|e| format!("pre-unmount sqlite checkpoint failed: {e}"))?;
-    driver.expose_and_wait_for_disconnect()?;
+    let usb_res = driver.expose_and_wait_for_disconnect();
+    let reattach_res = store
+        .reattach_after_usb()
+        .map_err(|e| format!("post-usb sqlite reopen failed: {e}"));
+    usb_res?;
+    reattach_res?;
     reindex_books_dir(store, &paths.books_dir)
 }
 
@@ -276,14 +281,14 @@ mod tests {
             data_dir: dir.path().join("data"),
             books_dir: dir.path().join("Books"),
         };
-        let store = RuelleStore::open(paths.db_path()).unwrap();
+        let mut store = RuelleStore::open(paths.db_path()).unwrap();
 
         let mut driver = MockUsbDriver {
             books_dir: paths.books_dir.clone(),
             exposed: false,
         };
 
-        let report1 = run_usb_handoff(&store, &paths, &mut driver).unwrap();
+        let report1 = run_usb_handoff(&mut store, &paths, &mut driver).unwrap();
         assert!(driver.exposed);
         assert_eq!(report1.scanned_files, 1);
         assert_eq!(report1.new_books, 1);

@@ -9,7 +9,7 @@ use chrono::Utc;
 use reader::{BookDocument, BookFormat, Paginator, RenderedPage, TypographySettings};
 use ruelle_protocol::{
     extract_wikilink_topics, normalize_topic_name, HighlightColour, NoteKind, SourceAnchorKind,
-    TopicKindDto,
+    TopicKindDto, WifiNetworkDto,
 };
 use std::path::Path;
 use store::{
@@ -27,8 +27,18 @@ pub enum Screen {
     Reader,
     TopicPicker,
     NoteComposer,
+    Notes,
     Sync,
     Settings,
+    Wifi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiEditField {
+    #[default]
+    None,
+    Ssid,
+    Password,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,6 +48,15 @@ pub enum LibraryFilter {
     Reading,
     Unread,
     Highlights,
+}
+
+/// Filter for the Notes view (every highlight and margin note across books).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotesFilter {
+    #[default]
+    All,
+    WithNotes,
+    Unsynced,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +125,7 @@ pub struct AppState {
     pub store: RuelleStore,
     pub screen: Screen,
     pub library_filter: LibraryFilter,
+    pub notes_filter: NotesFilter,
     pub books: Vec<Book>,
     pub active_book_index: usize,
     pub topic_kinds: Vec<TopicKindDto>,
@@ -147,6 +167,7 @@ pub struct AppState {
 
     // Pagination, keyboard modes, pairing flow & status feedback
     pub library_page: usize,
+    pub notes_page: usize,
     pub topics_page: usize,
     pub topic_detail_page: usize,
     pub kbd_shift: bool,
@@ -156,6 +177,11 @@ pub struct AppState {
     pub pair_id: Option<String>,
     pub pair_status: Option<String>,
     pub pair_editing_url: bool,
+    pub wifi_networks: Vec<WifiNetworkDto>,
+    pub wifi_ssid_draft: String,
+    pub wifi_password_draft: String,
+    pub wifi_editing: WifiEditField,
+    pub wifi_status: Option<String>,
     pub remote_progress_dismissed_books: Vec<String>,
 }
 
@@ -275,6 +301,7 @@ impl AppState {
             store,
             screen,
             library_filter: LibraryFilter::All,
+            notes_filter: NotesFilter::All,
             books,
             active_book_index: 0,
             topic_kinds,
@@ -308,6 +335,7 @@ impl AppState {
             viewport_h,
             viewport_dpi: 300,
             library_page: 0,
+            notes_page: 0,
             topics_page: 0,
             topic_detail_page: 0,
             kbd_shift: false,
@@ -317,6 +345,11 @@ impl AppState {
             pair_id: None,
             pair_status: None,
             pair_editing_url: false,
+            wifi_networks: Vec::new(),
+            wifi_ssid_draft: String::new(),
+            wifi_password_draft: String::new(),
+            wifi_editing: WifiEditField::None,
+            wifi_status: None,
             remote_progress_dismissed_books: Vec::new(),
         })
     }
@@ -588,6 +621,7 @@ impl AppState {
             store,
             screen: Screen::FirstRun,
             library_filter: LibraryFilter::All,
+            notes_filter: NotesFilter::All,
             books,
             active_book_index: 0,
             topic_kinds: kinds,
@@ -627,6 +661,7 @@ impl AppState {
             viewport_h: 1448,
             viewport_dpi: 300,
             library_page: 0,
+            notes_page: 0,
             topics_page: 0,
             topic_detail_page: 0,
             kbd_shift: false,
@@ -636,6 +671,11 @@ impl AppState {
             pair_id: None,
             pair_status: None,
             pair_editing_url: false,
+            wifi_networks: Vec::new(),
+            wifi_ssid_draft: String::new(),
+            wifi_password_draft: String::new(),
+            wifi_editing: WifiEditField::None,
+            wifi_status: None,
             remote_progress_dismissed_books: Vec::new(),
         }
     }
@@ -1050,6 +1090,22 @@ impl AppState {
             .collect()
     }
 
+    /// Highlight indices for the Notes view, newest first, matching the
+    /// active `NotesFilter`.
+    pub fn filtered_notes(&self) -> Vec<usize> {
+        self.highlights
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, h)| match self.notes_filter {
+                NotesFilter::All => true,
+                NotesFilter::WithNotes => !h.note.trim().is_empty(),
+                NotesFilter::Unsynced => !h.synced,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     /// Search topics via SQLite FTS5 prefix search (falling back cleanly to
     /// in-memory normalized substring matching for non-FTS queries).
     pub fn filtered_topics(&self, query: &str) -> Vec<&Topic> {
@@ -1291,6 +1347,30 @@ fn resolve_paragraph_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtered_notes_lists_newest_first_and_filters() {
+        let mut state = AppState::sample();
+        let all = state.filtered_notes();
+        assert_eq!(all.len(), state.highlights.len());
+        assert!(all.windows(2).all(|w| w[0] > w[1]), "newest first");
+
+        state.highlights[0].note.clear();
+        state.notes_filter = NotesFilter::WithNotes;
+        let with_notes = state.filtered_notes();
+        assert!(!with_notes.contains(&0));
+        assert!(with_notes
+            .iter()
+            .all(|&i| !state.highlights[i].note.trim().is_empty()));
+
+        state.notes_filter = NotesFilter::Unsynced;
+        let unsynced = state.filtered_notes();
+        assert!(unsynced.iter().all(|&i| !state.highlights[i].synced));
+        assert_eq!(
+            unsynced.len(),
+            state.highlights.iter().filter(|h| !h.synced).count()
+        );
+    }
 
     #[test]
     fn default_highlight_pen_is_sage_and_persists_last_used() {

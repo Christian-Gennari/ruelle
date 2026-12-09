@@ -42,7 +42,7 @@ palette.
    make kobo-package
    ```
    This produces `out/ruelle-os/KoboRoot.tgz` bundling the ARMv7 binaries
-   (`ruelle-shell`, `ruelled`, `ruelle-hil-tool`), fonts (EB Garamond + DejaVu),
+   (`ruelle-shell`, `ruelled`, `ruelle-hil-tool`), the embedded Newsreader + Hanken Grotesk fonts,
    boot takeover shim, Wi-Fi gate, and USB handoff scripts.
 2. Connect your Kobo over USB and copy `out/ruelle-os/KoboRoot.tgz` to:
    ```text

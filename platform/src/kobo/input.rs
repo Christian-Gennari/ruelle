@@ -87,7 +87,11 @@ impl InputDecoder {
                     None
                 }
                 ABS_MT_TRACKING_ID => {
-                    self.pending_touch_state = Some(ev.value >= 0);
+                    if ev.value < 0 {
+                        self.pending_touch_state = Some(false);
+                    } else if self.pending_touch_state != Some(false) {
+                        self.pending_touch_state = Some(true);
+                    }
                     None
                 }
                 ABS_MT_PRESSURE => {
@@ -140,15 +144,17 @@ impl InputDecoder {
                     self.flipped_180,
                 );
                 if let Some(next_down) = self.pending_touch_state.take() {
-                    self.moved_since_sync = false;
                     if next_down && !self.touch_down {
+                        self.moved_since_sync = false;
                         self.touch_down = true;
                         return Some(InputEvent::TouchDown { x, y });
                     } else if !next_down && self.touch_down {
+                        self.moved_since_sync = false;
                         self.touch_down = false;
                         return Some(InputEvent::TouchUp { x, y });
                     }
-                } else if self.touch_down && self.moved_since_sync {
+                }
+                if self.touch_down && self.moved_since_sync {
                     self.moved_since_sync = false;
                     return Some(InputEvent::TouchMove { x, y });
                 }
@@ -159,6 +165,33 @@ impl InputDecoder {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct InputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+fn eviocgabs(axis: u16) -> libc::c_ulong {
+    // _IOR('E', 0x40 + axis, struct input_absinfo) -> sizeof(InputAbsInfo) == 24 (0x18)
+    0x8018_4540 | (axis as libc::c_ulong)
+}
+
+fn query_abs_max(file: &File, axis: u16) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut info = InputAbsInfo::default();
+    let ret = unsafe { libc::ioctl(file.as_raw_fd(), eviocgabs(axis) as _, &mut info) };
+    if ret == 0 && info.maximum > 0 {
+        Some(info.maximum as u32)
+    } else {
+        None
+    }
+}
+
 /// Non-blocking reader multiplexing all `/dev/input/event*` devices on Kobo.
 pub struct KoboInput {
     devices: Vec<File>,
@@ -166,7 +199,11 @@ pub struct KoboInput {
 }
 
 impl KoboInput {
-    pub fn open_all(transform: TouchTransform, screen_w: u32, screen_h: u32) -> io::Result<Self> {
+    pub fn open_all(
+        mut transform: TouchTransform,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> io::Result<Self> {
         let mut devices = Vec::new();
         for idx in 0..8 {
             let path = format!("/dev/input/event{idx}");
@@ -175,6 +212,18 @@ impl KoboInput {
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&path)
             {
+                let mt_x =
+                    query_abs_max(&file, ABS_MT_POSITION_X).or_else(|| query_abs_max(&file, ABS_X));
+                let mt_y =
+                    query_abs_max(&file, ABS_MT_POSITION_Y).or_else(|| query_abs_max(&file, ABS_Y));
+                if let (Some(mx), Some(my)) = (mt_x, mt_y) {
+                    eprintln!(
+                        "ruelle-input: calibrated touch from {path} raw_max={mx}x{my} (swap_xy={}, mirror_x={}, mirror_y={})",
+                        transform.swap_xy, transform.mirror_x, transform.mirror_y
+                    );
+                    transform.raw_max_x = mx;
+                    transform.raw_max_y = my;
+                }
                 devices.push(file);
             }
         }
@@ -314,6 +363,83 @@ mod tests {
                 value: 0
             }),
             Some(InputEvent::CoverOpened)
+        );
+    }
+
+    #[test]
+    fn decodes_snow_protocol_move_and_btn_touch_lift() {
+        let tf = TouchTransform {
+            swap_xy: false,
+            mirror_x: false,
+            mirror_y: false,
+            raw_max_x: 1072,
+            raw_max_y: 1448,
+        };
+        let mut dec = InputDecoder::new(tf, 1072, 1448);
+
+        // Snow protocol touch down (tracking_id=0, BTN_TOUCH=1)
+        dec.push(RawEvdevEvent {
+            ev_type: EV_ABS,
+            code: ABS_MT_TRACKING_ID,
+            value: 0,
+        });
+        dec.push(RawEvdevEvent {
+            ev_type: EV_ABS,
+            code: ABS_MT_POSITION_X,
+            value: 200,
+        });
+        dec.push(RawEvdevEvent {
+            ev_type: EV_ABS,
+            code: ABS_MT_POSITION_Y,
+            value: 400,
+        });
+        dec.push(RawEvdevEvent {
+            ev_type: EV_KEY,
+            code: BTN_TOUCH,
+            value: 1,
+        });
+        assert_eq!(
+            dec.push(RawEvdevEvent {
+                ev_type: EV_SYN,
+                code: SYN_REPORT,
+                value: 0
+            }),
+            Some(InputEvent::TouchDown { x: 200, y: 400 })
+        );
+
+        // Snow protocol move frame resends ABS_MT_TRACKING_ID=0
+        dec.push(RawEvdevEvent {
+            ev_type: EV_ABS,
+            code: ABS_MT_TRACKING_ID,
+            value: 0,
+        });
+        dec.push(RawEvdevEvent {
+            ev_type: EV_ABS,
+            code: ABS_MT_POSITION_X,
+            value: 350,
+        });
+        assert_eq!(
+            dec.push(RawEvdevEvent {
+                ev_type: EV_SYN,
+                code: SYN_REPORT,
+                value: 0
+            }),
+            Some(InputEvent::TouchMove { x: 350, y: 400 })
+        );
+
+        // Snow protocol lift uses BTN_TOUCH=0 (no ABS_MT_TRACKING_ID=-1)
+        dec.push(RawEvdevEvent {
+            ev_type: EV_KEY,
+            code: BTN_TOUCH,
+            value: 0,
+        });
+        assert_eq!(
+            dec.push(RawEvdevEvent {
+                ev_type: EV_SYN,
+                code: SYN_REPORT,
+                value: 0
+            }),
+            Some(InputEvent::TouchUp { x: 350, y: 400 })
         );
     }
 }

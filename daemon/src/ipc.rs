@@ -15,7 +15,7 @@ pub fn handle_request<R: RadioGate>(
     req: DaemonRequest,
     client: &SyncClient,
     radio: &mut R,
-    store: &RuelleStore,
+    store: &mut RuelleStore,
     paths: &DaemonPaths,
 ) -> DaemonResponse {
     match req {
@@ -32,6 +32,7 @@ pub fn handle_request<R: RadioGate>(
                 pair: None,
                 pair_poll: None,
                 sync: None,
+                wifi_networks: Vec::new(),
             }
         }
         DaemonRequest::StartPair {
@@ -43,6 +44,7 @@ pub fn handle_request<R: RadioGate>(
                 pair: Some(pair),
                 pair_poll: None,
                 sync: None,
+                wifi_networks: Vec::new(),
             },
             Err(e) => DaemonResponse::Error {
                 message: e.to_string(),
@@ -63,6 +65,7 @@ pub fn handle_request<R: RadioGate>(
                     pair: None,
                     pair_poll: Some(poll),
                     sync: None,
+                    wifi_networks: Vec::new(),
                 },
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
@@ -75,6 +78,7 @@ pub fn handle_request<R: RadioGate>(
                 pair: None,
                 pair_poll: None,
                 sync: Some(summary),
+                wifi_networks: Vec::new(),
             },
             Err(e) => DaemonResponse::Error {
                 message: e.to_string(),
@@ -87,6 +91,7 @@ pub fn handle_request<R: RadioGate>(
                     pair: None,
                     pair_poll: None,
                     sync: None,
+                    wifi_networks: Vec::new(),
                 },
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
@@ -100,6 +105,7 @@ pub fn handle_request<R: RadioGate>(
                     pair: None,
                     pair_poll: None,
                     sync: None,
+                    wifi_networks: Vec::new(),
                 },
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
@@ -115,6 +121,7 @@ pub fn handle_request<R: RadioGate>(
                 pair: None,
                 pair_poll: None,
                 sync: None,
+                wifi_networks: Vec::new(),
             },
             Err(e) => DaemonResponse::Error {
                 message: e.to_string(),
@@ -133,6 +140,7 @@ pub fn handle_request<R: RadioGate>(
                     pair: None,
                     pair_poll: None,
                     sync: None,
+                    wifi_networks: Vec::new(),
                 },
                 Err(message) => DaemonResponse::Error { message },
             }
@@ -149,6 +157,7 @@ pub fn handle_request<R: RadioGate>(
                 pair: None,
                 pair_poll: None,
                 sync: None,
+                wifi_networks: Vec::new(),
             },
             Err(message) => DaemonResponse::Error { message },
         },
@@ -159,9 +168,53 @@ pub fn handle_request<R: RadioGate>(
                 pair: None,
                 pair_poll: None,
                 sync: None,
+                wifi_networks: Vec::new(),
             },
             Err(message) => DaemonResponse::Error { message },
         },
+        DaemonRequest::WifiListSaved => match radio.saved_networks() {
+            Ok(nets) => DaemonResponse::Ok {
+                message: if nets.is_empty() {
+                    "No saved Wi-Fi networks yet".into()
+                } else {
+                    format!("{} saved network(s)", nets.len())
+                },
+                pair: None,
+                pair_poll: None,
+                sync: None,
+                wifi_networks: nets,
+            },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::WifiScan => match radio.scan_networks() {
+            Ok(nets) => DaemonResponse::Ok {
+                message: if nets.is_empty() {
+                    "No Wi-Fi networks found nearby".into()
+                } else {
+                    format!("Found {} nearby network(s) · radio turned off", nets.len())
+                },
+                pair: None,
+                pair_poll: None,
+                sync: None,
+                wifi_networks: nets,
+            },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::WifiConnect { ssid, password } => {
+            match radio.connect_network(&ssid, &password) {
+                Ok(message) => {
+                    let saved = radio.saved_networks().unwrap_or_default();
+                    DaemonResponse::Ok {
+                        message,
+                        pair: None,
+                        pair_poll: None,
+                        sync: None,
+                        wifi_networks: saved,
+                    }
+                }
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
     }
 }
 
@@ -170,7 +223,7 @@ pub fn serve_one<R: RadioGate>(
     listener: &UnixListener,
     client: &SyncClient,
     radio: &mut R,
-    store: &RuelleStore,
+    store: &mut RuelleStore,
     paths: &DaemonPaths,
 ) -> std::io::Result<()> {
     let (mut stream, _) = listener.accept()?;

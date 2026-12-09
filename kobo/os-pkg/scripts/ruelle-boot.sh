@@ -10,8 +10,24 @@
 #      and returns immediately so stock Kobo Nickel boots normally.
 #   4. If the user selects Settings -> Return to Kobo Nickel, ruelle-shell exits 0
 #      after removing `enabled`; this shim stops ruelled and hands off to Nickel.
+#   5. If ruelle-shell exits 3 (restart requested, e.g. a KoboRoot.tgz update was
+#      copied over USB), this shim stops ruelled, syncs, and restarts the Kobo.
+#      BusyBox init ignores `reboot` while rcS is still running this shim, so the
+#      restart is forced (`reboot -f`) after the filesystems are synced.
 
 set -u
+
+# If invoked directly from /mnt/onboard, re-exec from /tmp so /bin/sh holds
+# zero open file descriptors on /mnt/onboard during USB Mass Storage handoff.
+case "$0" in
+  /mnt/onboard/*)
+    if [ -d /tmp ]; then
+      cp -f "$0" /tmp/ruelle-boot.sh 2>/dev/null && \
+        chmod 0755 /tmp/ruelle-boot.sh 2>/dev/null && \
+        exec /bin/sh /tmp/ruelle-boot.sh "$@"
+    fi
+    ;;
+esac
 
 RUELLE_DIR="${RUELLE_DIR:-/mnt/onboard/.adds/ruelle}"
 BIN_DIR="${RUELLE_BIN_DIR:-$RUELLE_DIR/bin}"
@@ -21,6 +37,7 @@ SOCKET_PATH="${RUELLE_SOCKET_PATH:-/tmp/ruelled.sock}"
 LOG_DIR="${RUELLE_LOG_DIR:-$RUELLE_DIR/logs}"
 CRASH_LIMIT="${RUELLE_CRASH_LIMIT:-3}"
 CRASH_WINDOW="${RUELLE_CRASH_WINDOW:-30}"
+REBOOT_CMD="${RUELLE_REBOOT_CMD:-reboot -f}"
 
 ENABLED_FILE="$RUELLE_DIR/enabled"
 REVERT_FILE="$RUELLE_DIR/revert"
@@ -39,15 +56,57 @@ fi
 
 mkdir -p "$LOG_DIR" "$BOOKS_DIR"
 
+# Stop stock Kobo boot-progress animation so it never paints over Ruelle
+killall -q on-animator.sh 2>/dev/null || true
+
+# Stage runtime binaries and scripts into tmpfs when running on real Kobo so
+# /mnt/onboard has zero open executable/script descriptors during USB handoff.
+# Fonts are compiled into ruelle-shell; remove the font folder older packages left.
+rm -rf "$RUELLE_DIR/fonts" 2>/dev/null || true
+RUN_BIN_DIR="$BIN_DIR"
+RUN_SCRIPTS_DIR="$SCRIPTS_DIR"
+RUN_LOG_DIR="$LOG_DIR"
+if [ "$RUELLE_DIR" = "/mnt/onboard/.adds/ruelle" ] && [ -d /tmp ]; then
+  cd /tmp 2>/dev/null || true
+  RUN_ROOT="/tmp/ruelle-run"
+  rm -rf "$RUN_ROOT"
+  mkdir -p "$RUN_ROOT/bin" "$RUN_ROOT/scripts" "$RUN_ROOT/logs"
+  cp -f "$BIN_DIR"/* "$RUN_ROOT/bin/" 2>/dev/null || true
+  cp -f "$SCRIPTS_DIR"/* "$RUN_ROOT/scripts/" 2>/dev/null || true
+  chmod 0755 "$RUN_ROOT/bin"/* "$RUN_ROOT/scripts"/* 2>/dev/null || true
+  RUN_BIN_DIR="$RUN_ROOT/bin"
+  RUN_SCRIPTS_DIR="$RUN_ROOT/scripts"
+  RUN_LOG_DIR="$RUN_ROOT/logs"
+  export RUELLE_USB_SCRIPT="$RUN_SCRIPTS_DIR/usb-gadget.sh"
+fi
+
+flush_logs_to_onboard() {
+  if [ "$RUN_LOG_DIR" != "$LOG_DIR" ] && [ -d "$LOG_DIR" ]; then
+    cp -f "$RUN_LOG_DIR"/*.log "$LOG_DIR/" 2>/dev/null || true
+  fi
+}
+
 # 2. Enforce strict radio-off at boot
-if [ -x "$SCRIPTS_DIR/wifi-ctl.sh" ]; then
-  "$SCRIPTS_DIR/wifi-ctl.sh" off >> "$LOG_DIR/wifi.log" 2>&1 || true
+if [ -x "$RUN_SCRIPTS_DIR/wifi-ctl.sh" ]; then
+  "$RUN_SCRIPTS_DIR/wifi-ctl.sh" off >> "$RUN_LOG_DIR/wifi.log" 2>&1 || true
+fi
+
+# Optional non-destructive developer HIL agent (inert unless .ruelle-dev/enabled exists)
+if [ -f /mnt/onboard/.ruelle-dev/enabled ] && [ -x /mnt/onboard/.ruelle-dev/start-dev-agent.sh ]; then
+  cp -f /mnt/onboard/.ruelle-dev/start-dev-agent.sh /tmp/ruelle-start-dev-agent.sh 2>/dev/null || true
+  chmod 0755 /tmp/ruelle-start-dev-agent.sh 2>/dev/null || true
+  /bin/sh /tmp/ruelle-start-dev-agent.sh >/dev/null 2>&1 &
 fi
 
 # 3. Start ruelled (sole owner of network I/O, Wi-Fi gate, USB handoff)
 RUELLED_PID=""
-if [ -x "$BIN_DIR/ruelled" ]; then
-  "$BIN_DIR/ruelled"     --data-dir "$RUELLE_DIR"     --books-dir "$BOOKS_DIR"     --socket "$SOCKET_PATH"     --wifi-script "$SCRIPTS_DIR/wifi-ctl.sh"     >> "$LOG_DIR/ruelled.log" 2>&1 &
+if [ -x "$RUN_BIN_DIR/ruelled" ]; then
+  "$RUN_BIN_DIR/ruelled" \
+    --data-dir "$RUELLE_DIR" \
+    --books-dir "$BOOKS_DIR" \
+    --socket "$SOCKET_PATH" \
+    --wifi-script "$RUN_SCRIPTS_DIR/wifi-ctl.sh" \
+    >> "$RUN_LOG_DIR/ruelled.log" 2>&1 &
   RUELLED_PID="$!"
 fi
 
@@ -57,9 +116,10 @@ cleanup_daemon() {
     wait "$RUELLED_PID" 2>/dev/null || true
   fi
   rm -f "$SOCKET_PATH"
-  if [ -x "$SCRIPTS_DIR/wifi-ctl.sh" ]; then
-    "$SCRIPTS_DIR/wifi-ctl.sh" off >> "$LOG_DIR/wifi.log" 2>&1 || true
+  if [ -x "$RUN_SCRIPTS_DIR/wifi-ctl.sh" ]; then
+    "$RUN_SCRIPTS_DIR/wifi-ctl.sh" off >> "$RUN_LOG_DIR/wifi.log" 2>&1 || true
   fi
+  flush_logs_to_onboard
 }
 
 record_crash_and_check() {
@@ -86,6 +146,7 @@ record_crash_and_check() {
   if [ "$count" -ge "$CRASH_LIMIT" ]; then
     rm -f "$ENABLED_FILE"
     echo "auto-reverted after $count crashes within ${CRASH_WINDOW}s at $now" > "$CRASH_REVERT"
+    flush_logs_to_onboard
     sync
     return 1
   fi
@@ -94,14 +155,15 @@ record_crash_and_check() {
 
 # 4. Supervise ruelle-shell in kiosk loop
 while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
-  if [ ! -x "$BIN_DIR/ruelle-shell" ]; then
+  if [ ! -x "$RUN_BIN_DIR/ruelle-shell" ]; then
     rm -f "$ENABLED_FILE"
     echo "ruelle-shell missing; reverting to stock Nickel" > "$CRASH_REVERT"
     break
   fi
 
-  "$BIN_DIR/ruelle-shell" --kobo >> "$LOG_DIR/shell.log" 2>&1
+  "$RUN_BIN_DIR/ruelle-shell" --kobo >> "$RUN_LOG_DIR/shell.log" 2>&1
   status="$?"
+  flush_logs_to_onboard
 
   # Clean exit (e.g. user tapped Return to Kobo Nickel)
   if [ "$status" -eq 0 ]; then
@@ -111,6 +173,19 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
     fi
     # Clean exit without revert requested -> restart cleanly
     continue
+  fi
+
+  # Restart requested (install a KoboRoot.tgz update, like Nickel does)
+  if [ "$status" -eq 3 ]; then
+    cleanup_daemon
+    sync
+    if [ "$RUELLE_DIR" = "/mnt/onboard/.adds/ruelle" ]; then
+      mount -o remount,ro /mnt/onboard 2>/dev/null || true
+      sync
+    fi
+    $REBOOT_CMD
+    # Only reached when the restart failed: hand off to stock Nickel (safe).
+    break
   fi
 
   # Non-zero exit -> evaluate crash-loop guard

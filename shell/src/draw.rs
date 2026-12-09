@@ -6,135 +6,133 @@ use std::fs;
 use std::path::PathBuf;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
+/// Bundled typefaces (SIL Open Font License, see `shell/fonts/`):
+/// Newsreader for titles, book text and navigation; Hanken Grotesk for
+/// running heads, labels, numbers and buttons.
 pub struct FontPack {
+    /// Newsreader Regular (text optical size): book text and body copy.
     pub serif: FontArc,
+    /// Newsreader Italic: authors, notes, quiet secondary lines.
+    pub serif_italic: FontArc,
+    /// Newsreader Medium (display optical size): page titles.
+    pub display: FontArc,
+    /// Hanken Grotesk Regular: small UI text and numbers.
     pub sans: FontArc,
+    /// Hanken Grotesk SemiBold: running heads, labels and buttons.
     pub sans_bold: FontArc,
 }
 
+const NEWSREADER_REGULAR: &[u8] = include_bytes!("../fonts/Newsreader-Regular.ttf");
+const NEWSREADER_ITALIC: &[u8] = include_bytes!("../fonts/Newsreader-Italic.ttf");
+const NEWSREADER_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-DisplayMedium.ttf");
+const HANKEN_REGULAR: &[u8] = include_bytes!("../fonts/HankenGrotesk-Regular.ttf");
+const HANKEN_SEMIBOLD: &[u8] = include_bytes!("../fonts/HankenGrotesk-SemiBold.ttf");
+
 impl FontPack {
-    /// Load editorial serif + clean UI sans fonts from env overrides or standard
-    /// Linux/Kobo system paths.
+    /// Load the bundled Ruelle typefaces. `RUELLE_SERIF_FONT` and
+    /// `RUELLE_SANS_FONT` may point at other font files to override the book
+    /// serif and the UI sans.
     pub fn load_default() -> Result<Self, String> {
-        let serif_candidates = [
-            std::env::var("RUELLE_SERIF_FONT").ok(),
-            Some("/mnt/onboard/.adds/ruelle/fonts/EBGaramond12-Regular.otf".into()),
-            Some("/usr/share/fonts/opentype/ebgaramond/EBGaramond12-Regular.otf".into()),
-            Some("/usr/share/fonts/truetype/ebgaramond/EBGaramond12-Regular.ttf".into()),
-            Some("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf".into()),
-        ];
-        let sans_candidates = [
-            std::env::var("RUELLE_SANS_FONT").ok(),
-            Some("/mnt/onboard/.adds/ruelle/fonts/DejaVuSans.ttf".into()),
-            Some("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into()),
-        ];
-        let sans_bold_candidates = [
-            std::env::var("RUELLE_SANS_BOLD_FONT").ok(),
-            Some("/mnt/onboard/.adds/ruelle/fonts/DejaVuSans-Bold.ttf".into()),
-            Some("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf".into()),
-        ];
-
-        let serif = load_first_font(&serif_candidates, "serif")?;
-        let sans = load_first_font(&sans_candidates, "sans")?;
-        let sans_bold =
-            load_first_font(&sans_bold_candidates, "sans-bold").unwrap_or_else(|_| sans.clone());
-
+        let serif = match std::env::var("RUELLE_SERIF_FONT") {
+            Ok(path) if !path.is_empty() => load_font_file(&path, "serif")?,
+            _ => embedded(NEWSREADER_REGULAR, "Newsreader Regular")?,
+        };
+        let sans = match std::env::var("RUELLE_SANS_FONT") {
+            Ok(path) if !path.is_empty() => load_font_file(&path, "sans")?,
+            _ => embedded(HANKEN_REGULAR, "Hanken Grotesk Regular")?,
+        };
         Ok(Self {
             serif,
+            serif_italic: embedded(NEWSREADER_ITALIC, "Newsreader Italic")?,
+            display: embedded(NEWSREADER_DISPLAY, "Newsreader Display Medium")?,
             sans,
-            sans_bold,
+            sans_bold: embedded(HANKEN_SEMIBOLD, "Hanken Grotesk SemiBold")?,
         })
     }
 }
 
-fn load_first_font(candidates: &[Option<String>], role: &str) -> Result<FontArc, String> {
-    for path in candidates.iter().flatten() {
-        let pb = PathBuf::from(path);
-        if pb.is_file() {
-            let bytes = fs::read(&pb)
-                .map_err(|e| format!("failed reading {role} font {}: {e}", pb.display()))?;
-            return FontArc::try_from_vec(bytes)
-                .map_err(|_| format!("invalid {role} font data at {}", pb.display()));
-        }
+fn embedded(bytes: &'static [u8], name: &str) -> Result<FontArc, String> {
+    FontArc::try_from_slice(bytes).map_err(|_| format!("bundled font {name} is invalid"))
+}
+
+fn load_font_file(path: &str, role: &str) -> Result<FontArc, String> {
+    let pb = PathBuf::from(path);
+    let bytes =
+        fs::read(&pb).map_err(|e| format!("failed reading {role} font {}: {e}", pb.display()))?;
+    FontArc::try_from_vec(bytes)
+        .map_err(|_| format!("invalid {role} font data at {}", pb.display()))
+}
+
+/// Ruelle's ink-on-paper tokens. Every neutral uses equal RGB channels so
+/// Kaleido 3 colour panels never quantize grays into pink or lavender casts.
+pub mod ink {
+    use tiny_skia::Color;
+
+    fn gray(v: u8) -> Color {
+        Color::from_rgba8(v, v, v, 255)
     }
-    Err(format!("no {role} font found in system paths"))
-}
 
-/// Channel-aligned e-ink color palette.
-///
-/// All neutral grays use equal RGB channels (`r == g == b`) so 4-bit Kaleido 3
-/// color panels never split channels across quantization boundaries into
-/// unintended pink or lavender casts.
-pub struct Palette {
-    pub ink: Color,
-    pub muted: Color,
-    pub hairline: Color,
-    pub surface: Color,
-    pub surface_tint: Color,
-    pub accent: Color,
-    pub danger: Color,
-}
-
-impl Palette {
-    pub fn for_display(is_color: bool) -> Self {
-        let ink = Color::from_rgba8(20, 20, 20, 255);
-        let muted = Color::from_rgba8(102, 102, 102, 255);
-        let hairline = Color::from_rgba8(204, 204, 204, 255);
-        let surface = Color::from_rgba8(238, 238, 238, 255);
-        let surface_tint = if is_color {
-            // Cool pale slate-blue that quantizes cleanly without lavender shift.
-            Color::from_rgba8(220, 234, 246, 255)
-        } else {
-            surface
-        };
-        let accent = if is_color {
-            Color::from_rgba8(36, 57, 78, 255)
-        } else {
-            ink
-        };
-        let danger = if is_color {
-            Color::from_rgba8(138, 44, 44, 255)
-        } else {
-            ink
-        };
-        Self {
-            ink,
-            muted,
-            hairline,
-            surface,
-            surface_tint,
-            accent,
-            danger,
-        }
+    /// Text, rules and the full stop.
+    pub fn ink() -> Color {
+        gray(17)
+    }
+    /// Bookcloth: dark covers and the sleep screen.
+    pub fn cloth() -> Color {
+        gray(43)
+    }
+    /// Secondary text (7.5:1 on paper).
+    pub fn muted() -> Color {
+        gray(68)
+    }
+    /// Tertiary text: inactive tabs, numerals (5.3:1 on paper).
+    pub fn faint() -> Color {
+        gray(107)
+    }
+    /// Linen: mid-gray covers and pending timeline rules.
+    pub fn linen() -> Color {
+        gray(138)
+    }
+    /// Hairline rules between rows.
+    pub fn rule() -> Color {
+        gray(153)
+    }
+    /// Light hairlines and the Amber pen wash.
+    pub fn wash() -> Color {
+        gray(217)
+    }
+    /// Quiet fills: keyboard bed, note preview.
+    pub fn quiet() -> Color {
+        gray(242)
+    }
+    pub fn paper() -> Color {
+        gray(255)
     }
 }
 
 /// Draw the locked Ruelle `r.` vector mark (1024-unit coordinate space from
-/// `brand/README.md`).
-pub fn draw_ruelle_mark(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, is_color: bool) {
+/// `brand/README.md`). `size` is the width of the mark's 1024 tile; the glyph
+/// itself occupies x 290..734, y 276..764 of that tile. With `tile`, the
+/// rounded bookcloth tile is filled behind the glyph.
+pub fn draw_ruelle_mark(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    size: f32,
+    glyph: Color,
+    dot: Color,
+    tile: Option<Color>,
+) {
     let scale = size / 1024.0;
     let tf = Transform::from_scale(scale, scale).post_translate(x, y);
 
-    if is_color {
-        // Bookcloth Indigo tile (#24394E), rx=205
+    if let Some(tile_color) = tile {
         let mut tile_paint = Paint::default();
-        tile_paint.set_color_rgba8(36, 57, 78, 255);
+        tile_paint.set_color(tile_color);
         tile_paint.anti_alias = true;
         if let Some(tile_path) = rounded_rect_path(0.0, 0.0, 1024.0, 1024.0, 205.0) {
             pixmap.fill_path(&tile_path, &tile_paint, FillRule::Winding, tf, None);
         }
     }
-
-    let glyph_color = if is_color {
-        Color::WHITE
-    } else {
-        Color::from_rgba8(34, 34, 34, 255)
-    };
-    let dot_color = if is_color {
-        Color::from_rgba8(229, 169, 59, 255)
-    } else {
-        Color::from_rgba8(34, 34, 34, 255)
-    };
 
     // Asymmetric `r` arch constructed directly from `brand/README.md` ellipses:
     // Outer ellipse center (522, 510) rx=232 ry=234, theta from -pi to -33.5 deg.
@@ -162,47 +160,97 @@ pub fn draw_ruelle_mark(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, is_color
 
     if let Some(arch) = pb.finish() {
         let mut paint = Paint::default();
-        paint.set_color(glyph_color);
+        paint.set_color(glyph);
         paint.anti_alias = true;
         pixmap.fill_path(&arch, &paint, FillRule::Winding, tf, None);
     }
 
     // Period circle centered at (646, 676), r=88
-    if let Some(dot) = PathBuilder::from_circle(646.0, 676.0, 88.0) {
+    if let Some(dot_path) = PathBuilder::from_circle(646.0, 676.0, 88.0) {
         let mut paint = Paint::default();
-        paint.set_color(dot_color);
+        paint.set_color(dot);
         paint.anti_alias = true;
-        pixmap.fill_path(&dot, &paint, FillRule::Winding, tf, None);
+        pixmap.fill_path(&dot_path, &paint, FillRule::Winding, tf, None);
     }
 }
 
-pub fn pen_swatch_color(pen: HighlightColour, is_color: bool) -> Color {
-    if is_color {
-        match pen {
-            HighlightColour::Amber => Color::from_rgba8(245, 224, 174, 255),
-            HighlightColour::Sage => Color::from_rgba8(206, 229, 209, 255),
-            HighlightColour::Blue => Color::from_rgba8(204, 223, 244, 255),
-            HighlightColour::Rose => Color::from_rgba8(242, 210, 216, 255),
-        }
-    } else {
-        Color::from_rgba8(221, 221, 221, 255)
+/// Draw the glyph-only `r.` mark so that its visible bounds start at
+/// (`x`, `y`) and are `height` tall (width is `height * 444 / 488`).
+pub fn draw_ruelle_glyph(pixmap: &mut Pixmap, x: f32, y: f32, height: f32, color: Color) {
+    let tile = height * 1024.0 / 488.0;
+    let scale = tile / 1024.0;
+    draw_ruelle_mark(
+        pixmap,
+        x - 290.0 * scale,
+        y - 276.0 * scale,
+        tile,
+        color,
+        color,
+        None,
+    );
+}
+
+/// Soft paper-friendly pen tint used on Kaleido 3 colour panels.
+pub fn pen_tint(pen: HighlightColour) -> Color {
+    match pen {
+        HighlightColour::Amber => Color::from_rgba8(245, 224, 174, 255),
+        HighlightColour::Sage => Color::from_rgba8(206, 229, 209, 255),
+        HighlightColour::Blue => Color::from_rgba8(204, 223, 244, 255),
+        HighlightColour::Rose => Color::from_rgba8(242, 210, 216, 255),
     }
 }
 
-pub fn pen_dot_color(pen: HighlightColour, is_color: bool) -> Color {
+/// Mark one line of highlighted text spanning `x..x+w` with its baseline at
+/// `baseline` for a font of `size` px.
+///
+/// Monochrome panels tell the four pens apart by shape alone (spec §1):
+/// Amber = gray wash, Sage = dotted underline, Blue = solid underline,
+/// Rose = double underline. Colour panels use the pen's soft tint.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pen_mark(
+    pixmap: &mut Pixmap,
+    x: f32,
+    baseline: f32,
+    w: f32,
+    size: f32,
+    pen: HighlightColour,
+    is_color: bool,
+    stroke: f32,
+) {
     if is_color {
-        match pen {
-            HighlightColour::Amber => Color::from_rgba8(214, 154, 42, 255),
-            HighlightColour::Sage => Color::from_rgba8(74, 134, 86, 255),
-            HighlightColour::Blue => Color::from_rgba8(62, 112, 168, 255),
-            HighlightColour::Rose => Color::from_rgba8(184, 82, 98, 255),
+        fill_rect(
+            pixmap,
+            x - stroke * 2.0,
+            baseline - size * 0.80,
+            w + stroke * 4.0,
+            size * 1.06,
+            pen_tint(pen),
+        );
+        return;
+    }
+    let under = baseline + size * 0.16;
+    match pen {
+        HighlightColour::Amber => fill_rect(
+            pixmap,
+            x - stroke * 2.0,
+            baseline - size * 0.80,
+            w + stroke * 4.0,
+            size * 1.06,
+            ink::wash(),
+        ),
+        HighlightColour::Sage => {
+            let dot = stroke * 1.1;
+            let step = dot * 3.2;
+            let mut cx = x + dot;
+            while cx < x + w {
+                fill_circle(pixmap, cx, under, dot, ink::ink());
+                cx += step;
+            }
         }
-    } else {
-        match pen {
-            HighlightColour::Amber => Color::from_rgba8(34, 34, 34, 255),
-            HighlightColour::Sage => Color::from_rgba8(85, 85, 85, 255),
-            HighlightColour::Blue => Color::from_rgba8(119, 119, 119, 255),
-            HighlightColour::Rose => Color::from_rgba8(51, 51, 51, 255),
+        HighlightColour::Blue => fill_rect(pixmap, x, under - stroke, w, stroke * 2.0, ink::ink()),
+        HighlightColour::Rose => {
+            fill_rect(pixmap, x, under - stroke * 1.5, w, stroke, ink::ink());
+            fill_rect(pixmap, x, under + stroke * 1.5, w, stroke, ink::ink());
         }
     }
 }
@@ -222,50 +270,70 @@ pub fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) 
     }
 }
 
-pub fn draw_highlight_line(
+pub fn stroke_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, width: f32) {
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+/// Pixel-snapped filled rectangle. Snapping keeps rules crisp on e-ink and
+/// avoids tiny-skia's anti-aliased hairline path for sub-pixel slivers.
+pub fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    let (x0, y0) = (x.round(), y.round());
+    let (x1, y1) = ((x + w).round(), (y + h).round());
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 || !(x0.is_finite() && y0.is_finite()) {
+        return;
+    }
+    if let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) {
+        let mut paint = Paint {
+            anti_alias: false,
+            ..Default::default()
+        };
+        paint.set_color(color);
+        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+    }
+}
+
+/// Square-cornered outline drawn fully inside `x, y, w, h`.
+pub fn stroke_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color, width: f32) {
+    fill_rect(pixmap, x, y, w, width, color);
+    fill_rect(pixmap, x, y + h - width, w, width, color);
+    fill_rect(pixmap, x, y, width, h, color);
+    fill_rect(pixmap, x + w - width, y, width, h, color);
+}
+
+/// Dashed outline used for suggestions that are not attached yet.
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_rect_dashed(
     pixmap: &mut Pixmap,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    pen: HighlightColour,
-    is_color: bool,
+    color: Color,
+    width: f32,
+    dash: f32,
 ) {
-    let band = pen_swatch_color(pen, is_color);
-    fill_rounded_rect(pixmap, x - 4.0, y, w + 8.0, h, 4.0, band);
-
-    if !is_color {
-        let underline_y = y + h - 2.0;
-        let dark = Color::from_rgba8(51, 51, 51, 255);
-        match pen {
-            HighlightColour::Amber => draw_hline(pixmap, x, underline_y, x + w, dark, 2.0),
-            HighlightColour::Sage => {
-                let mut cx = x;
-                while cx < x + w {
-                    draw_hline(pixmap, cx, underline_y, (cx + 10.0).min(x + w), dark, 2.0);
-                    cx += 16.0;
-                }
-            }
-            HighlightColour::Blue => {
-                draw_hline(pixmap, x, underline_y - 3.0, x + w, dark, 1.5);
-                draw_hline(pixmap, x, underline_y, x + w, dark, 1.5);
-            }
-            HighlightColour::Rose => {
-                let mut cx = x;
-                while cx < x + w {
-                    fill_rect(pixmap, cx, underline_y - 1.5, 4.0, 3.0, dark);
-                    cx += 10.0;
-                }
-            }
-        }
+    let mut cx = x;
+    while cx < x + w {
+        let seg = dash.min(x + w - cx);
+        fill_rect(pixmap, cx, y, seg, width, color);
+        fill_rect(pixmap, cx, y + h - width, seg, width, color);
+        cx += dash * 2.0;
     }
-}
-
-pub fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
-    if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+    let mut cy = y;
+    while cy < y + h {
+        let seg = dash.min(y + h - cy);
+        fill_rect(pixmap, x, cy, width, seg, color);
+        fill_rect(pixmap, x + w - width, cy, width, seg, color);
+        cy += dash * 2.0;
     }
 }
 
@@ -292,41 +360,18 @@ pub fn fill_rounded_rect(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn stroke_rounded_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    color: Color,
-    width: f32,
-) {
-    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
+/// Crisp horizontal rule `width` px thick whose top edge sits at `y`.
+pub fn draw_hline(pixmap: &mut Pixmap, x0: f32, y: f32, x1: f32, color: Color, width: f32) {
+    fill_rect(pixmap, x0, y, (x1 - x0).max(0.0), width.max(1.0), color);
 }
 
-pub fn draw_hline(pixmap: &mut Pixmap, x0: f32, y: f32, x1: f32, color: Color, width: f32) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(x0, y);
-    pb.line_to(x1, y);
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        let stroke = Stroke {
-            width,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+/// Dotted leader (as in a book's table of contents) along `y`.
+pub fn draw_dotted_hline(pixmap: &mut Pixmap, x0: f32, y: f32, x1: f32, color: Color, dot: f32) {
+    let step = dot * 3.0;
+    let mut cx = x0;
+    while cx + dot <= x1 {
+        fill_rect(pixmap, cx, y, dot, dot, color);
+        cx += step;
     }
 }
 
@@ -347,10 +392,45 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_
     pb.finish()
 }
 
+/// Simple chevron (`<` when `left`, `>` otherwise) centred on `cx, cy`.
+pub fn draw_chevron(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    left: bool,
+    color: Color,
+    width: f32,
+) {
+    let dx = if left { size * 0.3 } else { -size * 0.3 };
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + dx, cy - size * 0.5);
+    pb.line_to(cx - dx, cy);
+    pb.line_to(cx + dx, cy + size * 0.5);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: tiny_skia::LineCap::Square,
+            line_join: tiny_skia::LineJoin::Miter,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
 pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
+    measure_tracked(font, text, size, 0.0)
+}
+
+/// Text width with `tracking` extra px after every character but the last.
+pub fn measure_tracked(font: &FontArc, text: &str, size: f32, tracking: f32) -> f32 {
     let scaled = font.as_scaled(PxScale::from(size));
     let mut width = 0.0f32;
     let mut prev = None;
+    let mut count = 0usize;
     for ch in text.chars() {
         let id = font.glyph_id(ch);
         if let Some(p) = prev {
@@ -358,8 +438,9 @@ pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
         }
         width += scaled.h_advance(id);
         prev = Some(id);
+        count += 1;
     }
-    width
+    width + tracking * count.saturating_sub(1) as f32
 }
 
 /// Truncate `text` with a trailing ellipsis (`…`) if its measured pixel width
@@ -411,6 +492,29 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
     lines
 }
 
+/// Wrap and keep at most `max_lines`, ending the last kept line with `…` when
+/// text was cut.
+pub fn wrap_clamped(
+    font: &FontArc,
+    text: &str,
+    size: f32,
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines = wrap_text(font, text, size, max_width);
+    if lines.len() > max_lines && max_lines > 0 {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let with_ellipsis = format!("{last}…");
+            *last = truncate_to_width(font, &with_ellipsis, size, max_width);
+            if !last.ends_with('…') {
+                last.push('…');
+            }
+        }
+    }
+    lines
+}
+
 pub fn draw_text_centered(
     pixmap: &mut Pixmap,
     font: &FontArc,
@@ -441,6 +545,22 @@ pub fn draw_text(
     baseline_y: f32,
     color: Color,
 ) {
+    draw_tracked(pixmap, font, text, size, start_x, baseline_y, color, 0.0);
+}
+
+/// Draw `text` with `tracking` extra px between characters (letter-spaced
+/// small caps for running heads and labels).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tracked(
+    pixmap: &mut Pixmap,
+    font: &FontArc,
+    text: &str,
+    size: f32,
+    start_x: f32,
+    baseline_y: f32,
+    color: Color,
+    tracking: f32,
+) {
     let scaled = font.as_scaled(PxScale::from(size));
     let mut cursor_x = start_x;
     let mut prev = None;
@@ -457,7 +577,7 @@ pub fn draw_text(
     for ch in text.chars() {
         let gid = font.glyph_id(ch);
         if let Some(p) = prev {
-            cursor_x += scaled.kern(p, gid);
+            cursor_x += scaled.kern(p, gid) + tracking;
         }
         let glyph =
             gid.with_scale_and_position(PxScale::from(size), ab_glyph::point(cursor_x, baseline_y));

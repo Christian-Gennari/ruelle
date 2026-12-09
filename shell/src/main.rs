@@ -14,7 +14,7 @@ use ruelle_protocol::{DaemonRequest, DaemonResponse, SyncReason};
 use ruelle_shell::{FontPack, Shell, ShellSignal};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -68,7 +68,21 @@ fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonRespon
     serde_json::from_str(line.trim()).map_err(|e| format!("decode error: {e}"))
 }
 
-fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
+/// Exit code that asks `ruelle-boot.sh` to stop services, sync, and restart
+/// the Kobo. BusyBox init ignores `reboot` while rcS still runs Ruelle, so the
+/// boot shim performs the restart itself (stock rcS then installs any
+/// `.kobo/KoboRoot.tgz` update, exactly as after a Nickel USB session).
+const EXIT_RESTART: i32 = 3;
+const KOBO_UPDATE_PACKAGE: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
+
+enum KoboExit {
+    /// Return to the boot shim (Return to Kobo Nickel).
+    Normal,
+    /// Restart the device (e.g. to install a KoboRoot.tgz update).
+    Restart,
+}
+
+fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, String> {
     let info = detect()
         .ok_or_else(|| "no Kobo hardware detected at /mnt/onboard/.kobo/version".to_string())?;
     eprintln!(
@@ -101,6 +115,24 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
 
     let mut shell = Shell::new(state, fonts);
     shell.render(&mut display, RefreshMode::Full);
+
+    // On first launch with an empty library, ask ruelled to index any existing
+    // sideloaded EPUB/PDF books in /mnt/onboard/Books/ after the initial frame
+    // is already visible on screen.
+    if shell.state.books.is_empty() {
+        for _ in 0..8 {
+            if send_daemon_ipc(&socket_path, &DaemonRequest::ReindexBooks).is_ok() {
+                if shell.state.reload_from_store().is_ok() && !shell.state.books.is_empty() {
+                    if shell.state.screen == Screen::FirstRun {
+                        shell.state.screen = Screen::Library;
+                    }
+                    shell.render(&mut display, RefreshMode::Full);
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
 
     loop {
         let events = input.poll_events();
@@ -179,6 +211,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
                                             shell.state.pair_id = Some(pair.pair_id);
                                             shell.state.pair_status =
                                                 Some("Waiting for approval in Nostos…".into());
+                                            shell.state.clear_status();
                                         }
                                         Ok(DaemonResponse::Error { message }) => {
                                             shell.state.pair_status = Some(message.clone());
@@ -227,6 +260,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
                                                     "Status: {} — tap Check Approval once approved",
                                                     poll.status
                                                 ));
+                                                shell.state.clear_status();
                                             }
                                         }
                                         Ok(DaemonResponse::Error { message }) => {
@@ -259,18 +293,132 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
                                     shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestUsbConnect => {
-                                    match send_daemon_ipc(&socket_path, &DaemonRequest::UsbConnect)
-                                    {
+                                    shell.render_usb_screen(&mut display);
+                                    if let Err(e) = shell.state.store.detach_for_usb() {
+                                        eprintln!(
+                                            "ruelle-shell: warning detaching store for USB: {e}"
+                                        );
+                                    }
+                                    let usb_res =
+                                        send_daemon_ipc(&socket_path, &DaemonRequest::UsbConnect);
+                                    let mut reattached = false;
+                                    for _ in 0..15 {
+                                        if shell.state.store.reattach_after_usb().is_ok() {
+                                            reattached = true;
+                                            break;
+                                        }
+                                        thread::sleep(Duration::from_millis(200));
+                                    }
+                                    if !reattached {
+                                        eprintln!(
+                                            "ruelle-shell: failed to reattach store after USB"
+                                        );
+                                    }
+                                    match usb_res {
                                         Ok(DaemonResponse::Ok { message, .. }) => {
                                             let _ = shell.state.reload_from_store();
                                             shell.state.set_status(message);
                                         }
                                         Ok(DaemonResponse::Error { message }) => {
+                                            let _ = shell.state.reload_from_store();
                                             shell.state.set_status(format!("USB error: {message}"));
                                         }
-                                        Err(e) => shell.state.set_status(e),
+                                        Err(e) => {
+                                            let _ = shell.state.reload_from_store();
+                                            shell.state.set_status(e);
+                                        }
+                                    }
+                                    if Path::new(KOBO_UPDATE_PACKAGE).is_file() {
+                                        shell.state.set_status(
+                                            "Kobo update found — restarting to install…",
+                                        );
+                                        shell.render(&mut display, RefreshMode::Full);
+                                        return Ok(KoboExit::Restart);
                                     }
                                     shell.render(&mut display, RefreshMode::Full);
+                                }
+                                ShellSignal::RequestWifiListSaved => {
+                                    match send_daemon_ipc(
+                                        &socket_path,
+                                        &DaemonRequest::WifiListSaved,
+                                    ) {
+                                        Ok(DaemonResponse::Ok {
+                                            wifi_networks,
+                                            message,
+                                            ..
+                                        }) => {
+                                            shell.state.wifi_networks = wifi_networks;
+                                            if shell.state.wifi_ssid_draft.is_empty() {
+                                                if let Some(first) =
+                                                    shell.state.wifi_networks.first()
+                                                {
+                                                    shell.state.wifi_ssid_draft =
+                                                        first.ssid.clone();
+                                                }
+                                            }
+                                            shell.state.wifi_status = Some(message);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell.state.wifi_status = Some(message);
+                                        }
+                                        Err(e) => {
+                                            shell.state.wifi_status = Some(e);
+                                        }
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestWifiScan => {
+                                    match send_daemon_ipc(&socket_path, &DaemonRequest::WifiScan) {
+                                        Ok(DaemonResponse::Ok {
+                                            wifi_networks,
+                                            message,
+                                            ..
+                                        }) => {
+                                            shell.state.wifi_networks = wifi_networks;
+                                            shell.state.wifi_status = Some(message);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell.state.wifi_status =
+                                                Some(format!("Scan failed: {message}"));
+                                        }
+                                        Err(e) => {
+                                            shell.state.wifi_status =
+                                                Some(format!("Scan error: {e}"));
+                                        }
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestWifiConnect { ssid, password } => {
+                                    match send_daemon_ipc(
+                                        &socket_path,
+                                        &DaemonRequest::WifiConnect { ssid, password },
+                                    ) {
+                                        Ok(DaemonResponse::Ok {
+                                            wifi_networks,
+                                            message,
+                                            ..
+                                        }) => {
+                                            if !wifi_networks.is_empty() {
+                                                shell.state.wifi_networks = wifi_networks;
+                                            }
+                                            shell.state.wifi_password_draft.clear();
+                                            shell.state.wifi_status = Some(message.clone());
+                                            shell.state.set_status(message);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell.state.wifi_status =
+                                                Some(format!("Wi-Fi failed: {message}"));
+                                            shell
+                                                .state
+                                                .set_status(format!("Wi-Fi failed: {message}"));
+                                        }
+                                        Err(e) => {
+                                            shell.state.wifi_status =
+                                                Some(format!("Wi-Fi error: {e}"));
+                                            shell.state.set_status(e);
+                                        }
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestReindexBooks => {
                                     match send_daemon_ipc(
@@ -314,7 +462,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<(), String> {
                                         &socket_path,
                                         &DaemonRequest::RevertToNickel,
                                     );
-                                    return Ok(());
+                                    return Ok(KoboExit::Normal);
                                 }
                             }
                         }
@@ -360,9 +508,13 @@ fn main() {
     if args.iter().any(|a| a == "--kobo") || detect().is_some() {
         let db = PathBuf::from("/mnt/onboard/.adds/ruelle/ruelle.db");
         let sock = PathBuf::from("/tmp/ruelled.sock");
-        if let Err(e) = run_kobo_loop(db, sock) {
-            eprintln!("ruelle-shell fatal: {e}");
-            std::process::exit(1);
+        match run_kobo_loop(db, sock) {
+            Ok(KoboExit::Normal) => {}
+            Ok(KoboExit::Restart) => std::process::exit(EXIT_RESTART),
+            Err(e) => {
+                eprintln!("ruelle-shell fatal: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }
