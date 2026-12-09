@@ -695,3 +695,57 @@ fn revoked_device_reports_pair_again_instead_of_http_401() {
     assert!(err.to_string().contains("pair it again"), "{err}");
     assert!(!radio.is_on);
 }
+
+/// A book deleted in Nostos: the copy Ruelle downloaded is removed, so a
+/// later reindex cannot bring it back as a sideloaded book.
+#[test]
+fn book_deleted_in_nostos_removes_its_download() {
+    let mut state = MockNostosState::new(vec![b'E'; 1024]);
+    state.truncate_first_download = false;
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(
+            &mut radio,
+            &store,
+            &server_url,
+            "Kobo Clara",
+            &start.pair_id,
+        )
+        .unwrap();
+    // A file the reader copied in by USB must survive.
+    std::fs::create_dir_all(&paths.books_dir).unwrap();
+    let mine = paths.books_dir.join("my-own.epub");
+    std::fs::write(&mine, b"not touched").unwrap();
+
+    client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    let file = store
+        .get_book("book-meditations")
+        .unwrap()
+        .unwrap()
+        .file_path
+        .expect("downloaded");
+    assert!(std::path::Path::new(&file).exists());
+
+    mock_state.lock().unwrap().books[0].deleted = true;
+    client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert!(!std::path::Path::new(&file).exists());
+    let row = store.get_book("book-meditations").unwrap().unwrap();
+    assert!(row.deleted && row.file_path.is_none());
+    assert!(mine.exists());
+}

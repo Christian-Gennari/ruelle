@@ -450,6 +450,30 @@ impl RuelleStore {
             .map_err(Into::into)
     }
 
+    /// Forget a book's local file (upsert_book keeps an existing path).
+    pub fn clear_book_file(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE books SET file_path = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Every book row with a file, deleted ones included.
+    pub fn list_book_files(&self) -> Result<Vec<StoredBook>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, author, format, file_path, file_sha256, file_size,
+                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+             FROM books WHERE file_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], row_to_book)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn list_books(&self) -> Result<Vec<StoredBook>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, author, format, file_path, file_sha256, file_size,
