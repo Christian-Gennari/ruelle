@@ -474,22 +474,63 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
-        let candidate = if current.is_empty() {
-            word.to_string()
+        // A word wider than the whole line (a URL, a long identifier) is
+        // broken into pieces instead of running off the edge of the screen.
+        let pieces = if measure_text(font, word, size) > max_width {
+            break_long_word(font, word, size, max_width)
         } else {
-            format!("{current} {word}")
+            vec![word.to_string()]
         };
-        if !current.is_empty() && measure_text(font, &candidate, size) > max_width {
-            lines.push(std::mem::take(&mut current));
-            current.push_str(word);
-        } else {
-            current = candidate;
+        for piece in pieces {
+            let candidate = if current.is_empty() {
+                piece.clone()
+            } else {
+                format!("{current} {piece}")
+            };
+            if !current.is_empty() && measure_text(font, &candidate, size) > max_width {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(&piece);
+            } else {
+                current = candidate;
+            }
         }
     }
     if !current.is_empty() {
         lines.push(current);
     }
     lines
+}
+
+/// Split one overlong word into pieces that each fit `max_width`, preferring
+/// to break after `/ - . _ ? & =` so URLs stay readable.
+fn break_long_word(font: &FontArc, word: &str, size: f32, max_width: f32) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut rest: Vec<char> = word.chars().collect();
+    while !rest.is_empty() {
+        let mut fit = 0;
+        let mut chunk = String::new();
+        for (i, c) in rest.iter().enumerate() {
+            chunk.push(*c);
+            if measure_text(font, &chunk, size) > max_width {
+                break;
+            }
+            fit = i + 1;
+        }
+        if fit == rest.len() {
+            pieces.push(rest.iter().collect());
+            break;
+        }
+        let fit = fit.max(1); // a single glyph wider than the line still advances
+        let soft = rest[..fit]
+            .iter()
+            .rposition(|c| matches!(c, '/' | '-' | '.' | '_' | '?' | '&' | '='))
+            .map(|p| p + 1)
+            .filter(|&p| p * 2 >= fit);
+        let cut = soft.unwrap_or(fit);
+        pieces.push(rest[..cut].iter().collect());
+        rest.drain(..cut);
+    }
+    pieces
 }
 
 /// Wrap and keep at most `max_lines`, ending the last kept line with `…` when

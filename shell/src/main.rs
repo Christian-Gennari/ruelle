@@ -144,6 +144,12 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
     eprintln!("ruelle-shell: first frame shown");
     heartbeat(120);
     let mut last_beat = std::time::Instant::now();
+    // A book-close sync runs in the background so the library stays usable
+    // while Wi-Fi comes up; ruelled serves one request at a time, so a later
+    // foreground request simply waits for it.
+    let mut background_sync: Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>> =
+        None;
+    let mut reload_pending = false;
 
     // On first launch with an empty library, ask ruelled to index any existing
     // sideloaded EPUB/PDF books in /mnt/onboard/Books/ after the initial frame
@@ -192,8 +198,24 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                 ShellSignal::FrontlightChanged { brightness, warmth } => {
                                     controls.set_frontlight(brightness, warmth);
                                 }
+                                ShellSignal::RequestSync {
+                                    reason: SyncReason::BookClosed,
+                                } => {
+                                    if background_sync.is_none() {
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        let socket = socket_path.clone();
+                                        thread::spawn(move || {
+                                            let _ = tx.send(send_daemon_ipc(
+                                                &socket,
+                                                &DaemonRequest::SyncNow {
+                                                    reason: SyncReason::BookClosed,
+                                                },
+                                            ));
+                                        });
+                                        background_sync = Some(rx);
+                                    }
+                                }
                                 ShellSignal::RequestSync { reason } => {
-                                    let quiet = reason == SyncReason::BookClosed;
                                     match send_daemon_ipc(
                                         &socket_path,
                                         &DaemonRequest::SyncNow { reason },
@@ -206,18 +228,12 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                             shell.state.sync_steps = summary.steps;
                                             let _ = shell.state.reload_from_store();
                                             shell.state.last_sync_label = "Just now".into();
-                                            if !quiet {
-                                                shell.state.set_status(message);
-                                            }
+                                            shell.state.set_status(message);
                                         }
                                         Ok(DaemonResponse::Ok { message, .. }) => {
                                             let _ = shell.state.reload_from_store();
-                                            if !quiet {
-                                                shell.state.set_status(message);
-                                            }
+                                            shell.state.set_status(message);
                                         }
-                                        Ok(DaemonResponse::Error { .. }) if quiet => {}
-                                        Err(_) if quiet => {}
                                         Ok(DaemonResponse::Error { message }) => {
                                             shell
                                                 .state
@@ -504,6 +520,32 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                         }
                     }
                 }
+            }
+        }
+        if let Some(rx) = &background_sync {
+            match rx.try_recv() {
+                Ok(result) => {
+                    background_sync = None;
+                    if let Ok(DaemonResponse::Ok { sync, .. }) = result {
+                        if let Some(summary) = sync {
+                            shell.state.sync_steps = summary.steps;
+                            shell.state.last_sync_label = "Just now".into();
+                        }
+                        // Reloading re-opens the current book: never do it
+                        // under the reader's feet.
+                        reload_pending = true;
+                    }
+                    // Failures stay quiet; progress is still dirty and is
+                    // sent by the next sync.
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => background_sync = None,
+            }
+        }
+        if reload_pending && shell.state.screen != Screen::Reader {
+            reload_pending = false;
+            if shell.state.reload_from_store().is_ok() {
+                shell.render(&mut display, RefreshMode::Partial);
             }
         }
         if last_beat.elapsed() >= Duration::from_secs(5) {
