@@ -227,7 +227,8 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                         }) => {
                                             shell.state.sync_steps = summary.steps;
                                             let _ = shell.state.reload_from_store();
-                                            shell.state.last_sync_label = "Just now".into();
+                                            shell.state.last_sync_label =
+                                                chrono::Utc::now().to_rfc3339();
                                             shell.state.set_status(message);
                                         }
                                         Ok(DaemonResponse::Ok { message, .. }) => {
@@ -529,7 +530,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                     if let Ok(DaemonResponse::Ok { sync, .. }) = result {
                         if let Some(summary) = sync {
                             shell.state.sync_steps = summary.steps;
-                            shell.state.last_sync_label = "Just now".into();
+                            shell.state.last_sync_label = chrono::Utc::now().to_rfc3339();
                         }
                         // Reloading re-opens the current book: never do it
                         // under the reader's feet.

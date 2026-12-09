@@ -618,13 +618,24 @@ impl Shell {
         let min_cover = m.px(200.0);
         let cols = (((max_w + gap) / (min_cover + gap)).floor() as usize).max(2);
         let cover_w = (max_w - gap * (cols as f32 - 1.0)) / cols as f32;
-        let cover_h = (cover_w * 1.36).round();
         let ts = m.sp(26.0);
-        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0);
-        let row_h = cell_h + m.px(28.0);
+        let below_cover = m.px(12.0) + ts * 1.2 + m.px(16.0) + m.px(28.0);
         let grid_top = y + m.px(16.0);
         let pager_h = m.px(TAP_H);
-        let rows = (((bottom - grid_top - pager_h + m.px(28.0)) / row_h).floor() as usize).max(1);
+        let avail = bottom - grid_top - pager_h + m.px(28.0);
+        // Natural covers; when that leaves room for only one row with a big
+        // gap below, use slightly shorter covers so a second row fits (8
+        // books a page instead of 4).
+        let natural_h = (cover_w * 1.36).round();
+        let mut rows = ((avail / (natural_h + below_cover)).floor() as usize).max(1);
+        let mut cover_h = natural_h;
+        let shorter = (avail / (rows + 1) as f32 - below_cover).floor();
+        if shorter >= natural_h * 0.85 {
+            rows += 1;
+            cover_h = shorter.min(natural_h);
+        }
+        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0);
+        let row_h = cell_h + m.px(28.0);
         let per_page = rows * cols;
         let total_pages = filtered.len().div_ceil(per_page).max(1);
         if self.state.library_page >= total_pages {
@@ -1022,16 +1033,18 @@ impl Shell {
         }
 
         let pager_h = m.px(TAP_H);
-        let est = m.px(400.0);
-        let per_page = (((bottom - y - pager_h) / est).floor() as usize).max(1);
-        let total_pages = entries.len().div_ceil(per_page).max(1);
+        let limit = bottom - pager_h;
+        let heights: Vec<f32> = entries
+            .iter()
+            .map(|(_, _, quote, note, _)| self.passage_height(m, w, quote, note, false))
+            .collect();
+        let pages = Self::page_ranges(&heights, limit - y);
+        let total_pages = pages.len();
         if self.state.topic_detail_page >= total_pages {
             self.state.topic_detail_page = total_pages - 1;
         }
         let page = self.state.topic_detail_page;
-        let start = page * per_page;
-        let end = (start + per_page).min(entries.len());
-        let limit = bottom - pager_h;
+        let (start, end) = pages[page];
         let count = end - start;
         for (n, (idx, book, quote, note, pen)) in entries[start..end].iter().enumerate() {
             let last = n + 1 == count;
@@ -1065,6 +1078,46 @@ impl Shell {
             Action::TopicDetailPrevPage,
             Action::TopicDetailNextPage,
         );
+    }
+
+    /// Height `passage` will use for an entry, without drawing it.
+    fn passage_height(&self, m: Metrics, w: f32, quote: &str, note: &str, has_topics: bool) -> f32 {
+        let max_w = w - m.margin(w) * 2.0;
+        let qs = m.sp(34.0);
+        let mut h = m.px(36.0) + m.sp(20.0) + m.px(18.0);
+        h += wrap_clamped(&self.fonts.serif, quote, qs, max_w, 4).len() as f32 * qs * 1.42;
+        if !note.trim().is_empty() {
+            let ns = m.sp(30.0);
+            h += m.px(10.0)
+                + wrap_clamped(&self.fonts.serif_italic, note, ns, max_w, 2).len() as f32
+                    * ns
+                    * 1.4;
+        }
+        if has_topics {
+            h += m.px(14.0) + m.sp(22.0);
+        }
+        h + m.px(32.0)
+    }
+
+    /// Split entries of the given heights into pages that each fit `avail`.
+    /// Every entry lands on exactly one page; one taller than a page gets a
+    /// page of its own.
+    fn page_ranges(heights: &[f32], avail: f32) -> Vec<(usize, usize)> {
+        let mut pages = Vec::new();
+        let mut start = 0;
+        let mut used = 0.0;
+        for (i, h) in heights.iter().enumerate() {
+            if i > start && used + h > avail {
+                pages.push((start, i));
+                start = i;
+                used = 0.0;
+            }
+            used += h;
+        }
+        if start < heights.len() || pages.is_empty() {
+            pages.push((start, heights.len()));
+        }
+        pages
     }
 
     /// One kept passage: small-caps source, quotation with its pen mark,
@@ -1218,16 +1271,26 @@ impl Shell {
         }
 
         let pager_h = m.px(TAP_H);
-        let est = m.px(330.0);
-        let per_page = (((bottom - y - pager_h) / est).floor() as usize).max(1);
-        let total_pages = indices.len().div_ceil(per_page).max(1);
+        let limit = bottom - pager_h;
+        let heights: Vec<f32> = indices
+            .iter()
+            .map(|&i| {
+                self.state.highlights.get(i).map_or(0.0, |hl| {
+                    let has_topics = hl
+                        .topic_ids
+                        .iter()
+                        .any(|t| self.state.topic_name(t).is_some());
+                    self.passage_height(m, w, &hl.selected_text, &hl.note, has_topics)
+                })
+            })
+            .collect();
+        let pages = Self::page_ranges(&heights, limit - y);
+        let total_pages = pages.len();
         if self.state.notes_page >= total_pages {
             self.state.notes_page = total_pages - 1;
         }
         let page = self.state.notes_page;
-        let start = page * per_page;
-        let end = (start + per_page).min(indices.len());
-        let limit = bottom - pager_h;
+        let (start, end) = pages[page];
         let entries: Vec<_> = indices[start..end]
             .iter()
             .filter_map(|&i| self.state.highlights.get(i).map(|hl| (i, hl.clone())))
@@ -2539,7 +2602,10 @@ impl Shell {
             .trim_start_matches("http://")
             .to_string();
         let pending = self.state.pending_sync_count();
-        let mut sub = format!("With {host} · last time {}", self.state.last_sync_label);
+        let mut sub = format!(
+            "With {host} · last time {}",
+            ruelle_core::friendly_time(&self.state.last_sync_label, chrono::Utc::now())
+        );
         if pending > 0 {
             sub.push_str(&format!(
                 " · {pending} {} waiting",
@@ -2686,7 +2752,8 @@ impl Shell {
                     format!("Paired with {host}"),
                     format!(
                         "{} · last sync {}",
-                        self.state.device_name, self.state.last_sync_label
+                        self.state.device_name,
+                        ruelle_core::friendly_time(&self.state.last_sync_label, chrono::Utc::now())
                     ),
                     "Re-pair",
                 )

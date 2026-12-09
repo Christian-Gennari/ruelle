@@ -1540,6 +1540,33 @@ impl AppState {
 
 /// Chapter and paragraph of a stored highlight: by its text when the book
 /// is loaded, otherwise from its CFI (spine step → chapter, `/4/N` → paragraph).
+/// "just now", "12 min ago", "3 h ago", "yesterday", "9 Dec" or
+/// "9 Dec 2025" for a stored RFC 3339 time; anything else is shown as is.
+pub fn friendly_time(raw: &str, now: chrono::DateTime<Utc>) -> String {
+    let Ok(t) = chrono::DateTime::parse_from_rfc3339(raw.trim()) else {
+        return raw.to_string();
+    };
+    let t = t.with_timezone(&Utc);
+    let secs = (now - t).num_seconds();
+    if secs < 60 {
+        return "just now".into();
+    }
+    if secs < 3600 {
+        return format!("{} min ago", secs / 60);
+    }
+    if secs < 24 * 3600 {
+        return format!("{} h ago", secs / 3600);
+    }
+    if secs < 48 * 3600 {
+        return "yesterday".into();
+    }
+    if t.format("%Y").to_string() == now.format("%Y").to_string() {
+        t.format("%-d %b").to_string()
+    } else {
+        t.format("%-d %b %Y").to_string()
+    }
+}
+
 /// (chapter, paragraph, words of that paragraph on earlier pages) for the
 /// first text on each page: a position that survives repagination.
 fn page_start_keys(pages: &[RenderedPage]) -> Vec<(usize, usize, usize)> {
@@ -2105,5 +2132,20 @@ mod tests {
             .flat_map(|p| p.text.split_whitespace())
             .collect();
         assert!(shown.contains(&first_word.as_str()) || book.current_page == mid);
+    }
+
+    #[test]
+    fn sync_times_read_naturally() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T22:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let f = |r: &str| friendly_time(r, now);
+        assert_eq!(f("2026-12-09T21:59:30Z"), "just now");
+        assert_eq!(f("2026-12-09T21:48:00+00:00"), "12 min ago");
+        assert_eq!(f("2026-12-09T18:55:18.798554489+00:00"), "3 h ago");
+        assert_eq!(f("2026-12-08T20:00:00Z"), "yesterday");
+        assert_eq!(f("2026-11-02T10:00:00Z"), "2 Nov");
+        assert_eq!(f("2025-11-02T10:00:00Z"), "2 Nov 2025");
+        assert_eq!(f("Never"), "Never");
     }
 }

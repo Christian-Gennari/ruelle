@@ -359,26 +359,33 @@ impl Shell {
         let margin = m.margin(w);
         let size = m.sp(22.0);
         let row_h = m.px(TAP_H);
-        let base = top + row_h / 2.0 + size * 0.36;
+        let first_base = top + row_h / 2.0 + size * 0.36;
         let gap = m.px(36.0);
         let trailing_w = trailing
             .map(|t| measure_text(&self.fonts.serif_italic, t, m.sp(26.0)) + gap)
             .unwrap_or(0.0);
-        let limit = w - margin - trailing_w;
+        // Tabs that do not fit wrap onto another row (many topic kinds);
+        // dropping them made those kinds impossible to filter by.
+        let mut limit = w - margin - trailing_w;
+        let mut row_top = top;
         let mut x = margin;
         for (label, active, action) in items {
             let tw = self.caps_width(label, size);
-            if x + tw > limit {
-                break;
+            if x + tw > limit && x > margin {
+                row_top += row_h;
+                x = margin;
+                limit = w - margin;
             }
+            let base = row_top + row_h / 2.0 + size * 0.36;
             let color = if *active { ink::ink() } else { ink::faint() };
             self.caps(pixmap, label, size, x, base, color);
             if *active {
                 fill_rect(pixmap, x, base + m.px(12.0), tw, m.px(4.0), ink::ink());
             }
-            self.register_hit(x - gap / 2.0, top, tw + gap, row_h, action.clone());
+            self.register_hit(x - gap / 2.0, row_top, tw + gap, row_h, action.clone());
             x += tw + gap;
         }
+        let base = first_base;
         if let Some(t) = trailing {
             let ts = m.sp(26.0);
             let tw = measure_text(&self.fonts.serif_italic, t, ts);
@@ -392,7 +399,7 @@ impl Shell {
                 ink::muted(),
             );
         }
-        top + row_h
+        row_top + row_h
     }
 
     /// Library · Topics · Notes, with a full stop after the active view.
