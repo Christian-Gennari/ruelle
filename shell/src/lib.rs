@@ -46,6 +46,10 @@ pub enum Action {
     PrevPage,
     ToggleReaderOverlay,
     ToggleToc,
+    TocPrevPage,
+    TocNextPage,
+    HighlightsPrevPage,
+    HighlightsNextPage,
     JumpToChapter(usize),
     ToggleTypography,
     FontLarger,
@@ -804,8 +808,29 @@ impl Shell {
             }
             Action::ToggleToc => {
                 self.state.toc_open = !self.state.toc_open;
+                self.state.toc_page = None;
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::HighlightsPrevPage => {
+                self.state.highlights_page = self.state.highlights_page.saturating_sub(1);
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::HighlightsNextPage => {
+                // Clamped to the last page while drawing.
+                self.state.highlights_page += 1;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::TocPrevPage => {
+                if let Some(p) = self.state.toc_page {
+                    self.state.toc_page = Some(p.saturating_sub(1));
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::TocNextPage => {
+                // Clamped to the last page while drawing.
+                self.state.toc_page = Some(self.state.toc_page.unwrap_or(0) + 1);
                 self.render(display, RefreshMode::Partial);
             }
             Action::JumpToChapter(ch) => {
@@ -844,6 +869,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleHighlightsPanel => {
+                self.state.highlights_page = 0;
                 self.state.highlights_panel_open = !self.state.highlights_panel_open;
                 self.state.toc_open = false;
                 self.state.typography_sheet_open = false;
@@ -855,6 +881,9 @@ impl Shell {
                 }
             }
             Action::HighlightParagraph(para_idx) => {
+                if self.state.active_book().is_some_and(|b| b.open_failed) {
+                    return;
+                }
                 let Some(book) = self.state.active_book().cloned() else {
                     return;
                 };
