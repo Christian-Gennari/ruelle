@@ -1363,6 +1363,7 @@ impl Shell {
             .active_page()
             .map(|p| p.paragraphs.clone())
             .unwrap_or_default();
+        let page_chapter = book.active_page().map(|p| p.chapter_index).unwrap_or(0);
 
         for pp in &page_paragraphs {
             if y > bottom_limit {
@@ -1375,7 +1376,11 @@ impl Shell {
                 .highlights
                 .iter()
                 .enumerate()
-                .find(|(_, hl)| hl.book_id == book.id && hl.paragraph_index == pp.paragraph_index)
+                .find(|(_, hl)| {
+                    hl.book_id == book.id
+                        && hl.chapter_index == page_chapter
+                        && hl.paragraph_index == pp.paragraph_index
+                })
                 .map(|(i, hl)| (i, hl.colour));
 
             for line in &lines {

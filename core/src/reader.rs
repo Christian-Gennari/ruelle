@@ -142,6 +142,10 @@ impl TypographySettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chapter {
     pub index: usize,
+    /// Position in the EPUB spine (or PDF page index). Differs from `index`
+    /// when empty spine items (covers, image pages) are skipped; CFIs shared
+    /// with Nostos must use the spine position.
+    pub spine_index: usize,
     pub title: String,
     pub href: String,
     pub paragraphs: Vec<String>,
@@ -198,6 +202,7 @@ impl BookDocument {
             file_size: 0,
             chapters: vec![Chapter {
                 index: 0,
+                spine_index: 0,
                 title: chapter_title,
                 href: "chapter1.xhtml".into(),
                 paragraphs,
@@ -259,6 +264,7 @@ impl BookDocument {
             });
             chapters.push(Chapter {
                 index: chapter_index,
+                spine_index: spine_idx,
                 title,
                 href: href.clone(),
                 paragraphs,
@@ -268,6 +274,7 @@ impl BookDocument {
         if chapters.is_empty() {
             chapters.push(Chapter {
                 index: 0,
+                spine_index: 0,
                 title: opf.title.clone(),
                 href: "empty.xhtml".into(),
                 paragraphs: vec!["(No readable text extracted from EPUB.)".into()],
@@ -324,6 +331,7 @@ impl BookDocument {
             });
             chapters.push(Chapter {
                 index: idx,
+                spine_index: idx,
                 title: label,
                 href: format!("page-{page_num}"),
                 paragraphs,
@@ -333,6 +341,7 @@ impl BookDocument {
         if chapters.is_empty() {
             chapters.push(Chapter {
                 index: 0,
+                spine_index: 0,
                 title: "Page 1".into(),
                 href: "page-1".into(),
                 paragraphs: vec!["(Empty PDF document.)".into()],
@@ -376,7 +385,12 @@ impl BookDocument {
 
         match self.format {
             BookFormat::Epub => {
-                let spine_step = (chapter_index + 1) * 2;
+                let spine_index = self
+                    .chapters
+                    .get(chapter_index)
+                    .map(|c| c.spine_index)
+                    .unwrap_or(chapter_index);
+                let spine_step = (spine_index + 1) * 2;
                 let para_step = (paragraph_index + 1) * 2;
                 let start_cfi = format!("epubcfi(/6/{spine_step}!/4/{para_step},/1:{start})");
                 let range_cfi =
@@ -533,7 +547,7 @@ impl Paginator {
                         global_page_index: page_idx,
                         chapter_index: chapter.index,
                         chapter_title: chapter.title.clone(),
-                        locator: epub_page_locator(chapter.index, cur[0].paragraph_index),
+                        locator: epub_page_locator(chapter.spine_index, cur[0].paragraph_index),
                         paragraphs: std::mem::take(cur),
                     });
                     *y = frame.first_baseline;
@@ -598,12 +612,20 @@ impl Paginator {
     }
 }
 
-fn epub_page_locator(chapter_index: usize, paragraph_index: usize) -> String {
+fn epub_page_locator(spine_index: usize, paragraph_index: usize) -> String {
     format!(
         "epubcfi(/6/{}!/4/{})",
-        (chapter_index + 1) * 2,
+        (spine_index + 1) * 2,
         (paragraph_index + 1) * 2
     )
+}
+
+/// Spine position named by an EPUB CFI (`epubcfi(/6/N!…)` → N/2 - 1).
+pub fn cfi_spine_index(cfi: &str) -> Option<usize> {
+    let rest = cfi.split("/6/").nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let step: usize = digits.parse().ok()?;
+    (step >= 2).then(|| step / 2 - 1)
 }
 
 fn estimate_wrap(text: &str, chars_per_line: usize) -> Vec<String> {
