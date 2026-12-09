@@ -88,6 +88,30 @@ impl Book {
         }
     }
 
+    /// Open at the saved position after pagination. Progress pulled from
+    /// Nostos carries a locator and a percent but no Ruelle page index (it is
+    /// stored as page 0 of 1), so trusting `page_index` alone reopened such
+    /// books on page 1 although the library showed e.g. 44 %.
+    pub fn place_at_saved_progress(&mut self, prog: Option<&StoredProgress>) {
+        let Some(prog) = prog else {
+            return;
+        };
+        let last = self.total_pages.saturating_sub(1);
+        let page = if let Some(i) = self.pages.iter().position(|p| p.locator == prog.locator) {
+            i
+        } else if prog.total_pages == self.total_pages && prog.total_pages > 1 {
+            prog.page_index
+        } else if prog.percent > 0 {
+            (prog.percent as usize * last) / 100
+        } else {
+            prog.page_index
+        };
+        self.current_page = page.min(last);
+        if let Some(p) = self.pages.get(self.current_page) {
+            self.chapter_title = p.chapter_title.clone();
+        }
+    }
+
     pub fn active_page(&self) -> Option<&RenderedPage> {
         self.pages.get(self.current_page)
     }
@@ -250,6 +274,7 @@ impl AppState {
                 pages: Vec::new(),
             };
             book.repaginate(viewport_w, viewport_h, &typography);
+            book.place_at_saved_progress(prog.as_ref());
             books.push(book);
         }
 
@@ -844,6 +869,7 @@ impl AppState {
                 pages: Vec::new(),
             };
             book.repaginate(self.viewport_w, self.viewport_h, &self.typography);
+            book.place_at_saved_progress(prog.as_ref());
             books.push(book);
         }
         self.books = books;
@@ -1503,5 +1529,50 @@ mod tests {
         assert_eq!(state.should_show_remote_progress_banner(), Some(44));
         state.dismiss_remote_progress_for_active_book();
         assert_eq!(state.should_show_remote_progress_banner(), None);
+    }
+
+    #[test]
+    fn book_opens_at_progress_pulled_from_nostos_not_page_one() {
+        let state = AppState::sample();
+        let mut book = state.books[0].clone();
+        let template = book.pages[0].clone();
+        book.pages = (0..50)
+            .map(|i| RenderedPage {
+                global_page_index: i,
+                locator: format!("ruelle-page-{i}"),
+                ..template.clone()
+            })
+            .collect();
+        book.total_pages = book.pages.len();
+        book.current_page = 0;
+        // What record_remote_progress stores for a book first seen via sync.
+        let pulled = StoredProgress {
+            book_id: book.id.clone(),
+            locator: "nostos:locator-not-a-ruelle-page".into(),
+            chapter_index: 0,
+            page_index: 0,
+            total_pages: 1,
+            percent: 44,
+            updated_at: "2026-12-09T10:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+        };
+        book.place_at_saved_progress(Some(&pulled));
+        assert_eq!(book.current_page, 44 * (book.total_pages - 1) / 100);
+        assert!(book.current_page > 0);
+
+        // A Ruelle page locator wins over the percent.
+        let target = book.pages[3].locator.clone();
+        let local = StoredProgress {
+            locator: target,
+            page_index: 3,
+            total_pages: book.total_pages,
+            percent: 1,
+            ..pulled
+        };
+        book.place_at_saved_progress(Some(&local));
+        assert_eq!(book.current_page, 3);
     }
 }

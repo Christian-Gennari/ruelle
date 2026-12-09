@@ -199,10 +199,14 @@ mod tests {
             .expect("+ Topic present");
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.screen, Screen::TopicPicker);
+        let partial_before = display.metrics.partial_count;
+        let full_before = display.metrics.full_count;
         for ch in "Inner".chars() {
             shell.apply_action(Action::KeyChar(ch), &mut display);
         }
-        assert!(display.metrics.fast_mono_count >= 5);
+        // Typing uses clean, non-flashing partial updates for every key.
+        assert_eq!(display.metrics.partial_count, partial_before + 5);
+        assert_eq!(display.metrics.full_count, full_before);
 
         // Create "Inner" as Idea topic and close back to Reader
         let idea_id = shell.state.topic_kinds[1].kind_id.clone();
