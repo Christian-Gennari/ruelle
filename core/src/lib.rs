@@ -74,6 +74,61 @@ pub struct Book {
     pub remote_locator: Option<String>,
     pub document: BookDocument,
     pub pages: Vec<RenderedPage>,
+    /// `false` while only the library metadata is in memory. The EPUB/PDF is
+    /// parsed and paginated on open (`AppState::ensure_book_loaded`), so start
+    /// up and post-sync reloads stay fast however many books are downloaded.
+    pub loaded: bool,
+    /// Position to restore when the book is loaded.
+    pub saved_progress: Option<StoredProgress>,
+}
+
+/// Lightweight document shown for a book that is not loaded (yet).
+fn placeholder_document(title: &str, author: &str, downloaded: bool) -> BookDocument {
+    let text = if downloaded {
+        format!("Opening '{title}' by {author}…")
+    } else {
+        format!("Book '{title}' by {author} is indexed from Nostos. Tap Sync to download the full file.")
+    };
+    BookDocument::from_paragraphs(
+        title.to_string(),
+        author.to_string(),
+        title.to_string(),
+        vec![text],
+    )
+}
+
+/// Library entry for a stored book without reading its file.
+fn lazy_book(
+    sb: StoredBook,
+    prog: Option<StoredProgress>,
+    viewport_w: u32,
+    viewport_h: u32,
+    typography: &TypographySettings,
+) -> Book {
+    let downloaded = sb.file_path.is_some();
+    let mut book = Book {
+        document: placeholder_document(&sb.title, &sb.author, downloaded),
+        id: sb.id,
+        title: sb.title,
+        author: sb.author,
+        format: if sb.format == "pdf" {
+            BookFormat::Pdf
+        } else {
+            BookFormat::Epub
+        },
+        file_path: sb.file_path,
+        percent: prog.as_ref().map(|p| p.percent).unwrap_or(0),
+        current_page: 0,
+        total_pages: 1,
+        chapter_title: String::new(),
+        remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
+        remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
+        pages: Vec::new(),
+        loaded: !downloaded,
+        saved_progress: prog,
+    };
+    book.repaginate(viewport_w, viewport_h, typography);
+    book
 }
 
 impl Book {
@@ -238,44 +293,8 @@ impl AppState {
         let stored_books = store.list_books()?;
         let mut books = Vec::new();
         for sb in stored_books {
-            let doc = sb
-                .file_path
-                .as_deref()
-                .and_then(|p| BookDocument::open(p).ok())
-                .unwrap_or_else(|| {
-                    BookDocument::from_paragraphs(
-                        sb.title.clone(),
-                        sb.author.clone(),
-                        sb.title.clone(),
-                        vec![format!(
-                            "Book '{}' by {} is indexed from Nostos. Tap Sync to download the full file.",
-                            sb.title, sb.author
-                        )],
-                    )
-                });
             let prog = store.get_progress(&sb.id)?;
-            let mut book = Book {
-                id: sb.id,
-                title: sb.title,
-                author: sb.author,
-                format: if sb.format == "pdf" {
-                    BookFormat::Pdf
-                } else {
-                    BookFormat::Epub
-                },
-                file_path: sb.file_path,
-                percent: prog.as_ref().map(|p| p.percent).unwrap_or(0),
-                current_page: prog.as_ref().map(|p| p.page_index).unwrap_or(0),
-                total_pages: 1,
-                chapter_title: String::new(),
-                remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
-                remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
-                document: doc,
-                pages: Vec::new(),
-            };
-            book.repaginate(viewport_w, viewport_h, &typography);
-            book.place_at_saved_progress(prog.as_ref());
-            books.push(book);
+            books.push(lazy_book(sb, prog, viewport_w, viewport_h, &typography));
         }
 
         let stored_anns = store.list_all_annotations()?;
@@ -544,6 +563,8 @@ impl AppState {
                 remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
                 document: doc.clone(),
                 pages: Vec::new(),
+                loaded: true,
+                saved_progress: None,
             };
             b.repaginate(1072, 1448, &typo);
             books.push(b);
@@ -749,6 +770,8 @@ impl AppState {
             remote_locator: None,
             document: doc,
             pages: Vec::new(),
+            loaded: true,
+            saved_progress: None,
         };
         let scaled = self.scaled_typography();
         book.repaginate(self.viewport_w, self.viewport_h, &scaled);
@@ -833,44 +856,14 @@ impl AppState {
         let stored_books = self.store.list_books()?;
         let mut books = Vec::new();
         for sb in stored_books {
-            let doc = sb
-                .file_path
-                .as_deref()
-                .and_then(|p| BookDocument::open(p).ok())
-                .unwrap_or_else(|| {
-                    BookDocument::from_paragraphs(
-                        sb.title.clone(),
-                        sb.author.clone(),
-                        sb.title.clone(),
-                        vec![format!(
-                            "Book '{}' by {} is indexed from Nostos. Tap Sync to download the full file.",
-                            sb.title, sb.author
-                        )],
-                    )
-                });
             let prog = self.store.get_progress(&sb.id)?;
-            let mut book = Book {
-                id: sb.id,
-                title: sb.title,
-                author: sb.author,
-                format: if sb.format == "pdf" {
-                    BookFormat::Pdf
-                } else {
-                    BookFormat::Epub
-                },
-                file_path: sb.file_path,
-                percent: prog.as_ref().map(|p| p.percent).unwrap_or(0),
-                current_page: prog.as_ref().map(|p| p.page_index).unwrap_or(0),
-                total_pages: 1,
-                chapter_title: String::new(),
-                remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
-                remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
-                document: doc,
-                pages: Vec::new(),
-            };
-            book.repaginate(self.viewport_w, self.viewport_h, &self.typography);
-            book.place_at_saved_progress(prog.as_ref());
-            books.push(book);
+            books.push(lazy_book(
+                sb,
+                prog,
+                self.viewport_w,
+                self.viewport_h,
+                &self.scaled_typography(),
+            ));
         }
         self.books = books;
 
@@ -915,6 +908,9 @@ impl AppState {
             .unwrap_or(0);
         self.active_highlight_index =
             prev_hl_id.and_then(|id| self.highlights.iter().position(|h| h.id == id));
+        if self.screen == Screen::Reader && !self.books.is_empty() {
+            self.ensure_book_loaded(self.active_book_index);
+        }
         if self.books.is_empty() && self.screen == Screen::Reader {
             self.screen = Screen::Library;
         }
@@ -929,6 +925,7 @@ impl AppState {
         let Some(book_idx) = self.books.iter().position(|b| b.id == hl.book_id) else {
             return false;
         };
+        self.ensure_book_loaded(book_idx);
         self.active_book_index = book_idx;
         if let Some(book) = self.books.get_mut(book_idx) {
             if let Some(page_idx) = book.pages.iter().position(|p| {
@@ -967,8 +964,56 @@ impl AppState {
         (remote > book.percent).then_some(remote)
     }
 
+    /// Parse and paginate book `idx` if needed, restoring its saved position,
+    /// and drop every other book's document so only one is in memory.
+    pub fn ensure_book_loaded(&mut self, idx: usize) {
+        if idx >= self.books.len() {
+            return;
+        }
+        let scaled = self.scaled_typography();
+        let (w, h) = (self.viewport_w, self.viewport_h);
+        for (i, b) in self.books.iter_mut().enumerate() {
+            if i != idx && b.loaded && b.file_path.is_some() {
+                b.document = placeholder_document(&b.title, &b.author, true);
+                b.pages.clear();
+                b.loaded = false;
+                b.saved_progress = self.store.get_progress(&b.id).ok().flatten();
+                b.repaginate(w, h, &scaled);
+            }
+        }
+        let book = &mut self.books[idx];
+        if book.loaded {
+            return;
+        }
+        let path = book.file_path.clone().unwrap_or_default();
+        book.document = match BookDocument::open(&path) {
+            Ok(doc) => doc,
+            Err(e) => BookDocument::from_paragraphs(
+                book.title.clone(),
+                book.author.clone(),
+                book.title.clone(),
+                vec![format!("Ruelle could not open this book: {e}")],
+            ),
+        };
+        book.loaded = true;
+        book.repaginate(w, h, &scaled);
+        let prog = book.saved_progress.clone();
+        book.place_at_saved_progress(prog.as_ref());
+        let book_id = book.id.clone();
+        // Highlights could only be placed on paragraphs once the text exists.
+        for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
+            hl.paragraph_index = resolve_paragraph_index(
+                &self.books,
+                &hl.book_id,
+                hl.cfi_range.as_deref(),
+                &hl.selected_text,
+            );
+        }
+    }
+
     pub fn open_book(&mut self, idx: usize) {
         if idx < self.books.len() {
+            self.ensure_book_loaded(idx);
             self.active_book_index = idx;
             self.screen = Screen::Reader;
             self.reader_overlay_open = false;

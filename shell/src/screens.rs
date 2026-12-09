@@ -528,7 +528,13 @@ impl Shell {
             let py = top + ch - m.px(46.0);
             self.progress_rule(pixmap, m, tx, py, tw, book.percent, ink::ink(), ink::rule());
             let ms = m.sp(22.0);
-            let left = format!("p. {} of {}", book.current_page + 1, book.total_pages);
+            let left = if book.file_path.is_none() {
+                "In Nostos · tap Sync to download".to_string()
+            } else if book.loaded {
+                format!("p. {} of {}", book.current_page + 1, book.total_pages)
+            } else {
+                "On this Kobo".to_string()
+            };
             let right = if hl == 1 {
                 format!("{}% · 1 highlight", book.percent)
             } else {
