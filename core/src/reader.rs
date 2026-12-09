@@ -287,7 +287,11 @@ impl BookDocument {
 
     pub fn open_pdf<P: AsRef<Path>>(path: P) -> Result<Self> {
         let (file_sha256, file_size) = hash_file(&path)?;
-        let doc = lopdf::Document::load(&path).map_err(|e| ReaderError::Pdf(e.to_string()))?;
+        // Images are never shown (Ruelle reads a PDF's text) but would be
+        // decoded into memory: a 4 MB scanned PDF needed ~180 MB, too much for
+        // a 512 MB Kobo. Drop image streams while parsing.
+        let doc = lopdf::Document::load_filtered(&path, drop_pdf_images)
+            .map_err(|e| ReaderError::Pdf(e.to_string()))?;
 
         let (title, author) = extract_pdf_metadata(&doc, path.as_ref());
         let pages = doc.get_pages();
@@ -426,6 +430,29 @@ pub struct RenderedPage {
     pub paragraphs: Vec<PageParagraph>,
 }
 
+/// Wraps text exactly like the screen renderer does. The shell supplies one
+/// backed by the real fonts so pages hold exactly what the reader can draw;
+/// without one the paginator falls back to an average-width estimate.
+pub trait LineMeasure: Send + Sync {
+    fn wrap(&self, text: &str, typeface: Typeface, font_px: f32, max_w: f32) -> Vec<String>;
+}
+
+/// Where body text goes on a reader page, in device pixels: the first
+/// baseline, the last allowed baseline and the space after a paragraph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageFrame {
+    pub first_baseline: f32,
+    pub last_baseline: f32,
+    pub paragraph_gap: f32,
+}
+
+/// Pagination inputs that belong to the renderer.
+#[derive(Clone, Copy)]
+pub struct Layout<'a> {
+    pub measure: &'a dyn LineMeasure,
+    pub frame: PageFrame,
+}
+
 /// Deterministic paginator dividing chapters into e-ink pages based on viewport
 /// dimensions and `TypographySettings`.
 pub struct Paginator;
@@ -437,14 +464,36 @@ impl Paginator {
         viewport_h: u32,
         typo: &TypographySettings,
     ) -> Vec<RenderedPage> {
-        let usable_w = viewport_w.saturating_sub(typo.margin_px * 2).max(200) as f32;
-        // Reserve top running header + bottom running footer margins proportionally.
-        let vertical_chrome = ((viewport_h as f32) * 0.18).clamp(180.0, 270.0) as u32;
-        let usable_h = viewport_h.saturating_sub(vertical_chrome).max(240) as f32;
+        Self::paginate_with(doc, viewport_w, viewport_h, typo, None)
+    }
+
+    pub fn paginate_with(
+        doc: &BookDocument,
+        viewport_w: u32,
+        viewport_h: u32,
+        typo: &TypographySettings,
+        layout: Option<Layout<'_>>,
+    ) -> Vec<RenderedPage> {
+        let max_w = viewport_w.saturating_sub(typo.margin_px * 2).max(200) as f32;
+        let line_h = (typo.font_size_px * typo.line_height).max(1.0);
+        let frame = layout.map(|l| l.frame).unwrap_or_else(|| {
+            let vertical_chrome = ((viewport_h as f32) * 0.18).clamp(180.0, 270.0);
+            PageFrame {
+                first_baseline: vertical_chrome * 0.55,
+                last_baseline: viewport_h as f32 - vertical_chrome * 0.45,
+                paragraph_gap: typo.font_size_px * 0.52,
+            }
+        });
         let avg_char_w = (typo.font_size_px * 0.49).max(8.0);
-        let chars_per_line = (usable_w / avg_char_w).floor().max(20.0) as usize;
-        let line_h = typo.font_size_px * typo.line_height;
-        let max_lines = (usable_h / line_h).floor().max(6.0) as usize;
+        let chars_per_line = (max_w / avg_char_w).floor().max(20.0) as usize;
+        let wrap = |text: &str| -> Vec<String> {
+            match layout {
+                Some(l) => l
+                    .measure
+                    .wrap(text, typo.typeface, typo.font_size_px, max_w),
+                None => estimate_wrap(text, chars_per_line),
+            }
+        };
 
         let mut pages = Vec::new();
         for chapter in &doc.chapters {
@@ -470,39 +519,70 @@ impl Paginator {
                 continue;
             }
 
-            let mut cur_lines = 0usize;
-            let mut cur_paras: Vec<PageParagraph> = Vec::new();
-            for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
-                let est_lines = estimate_wrapped_lines(para, chars_per_line) + 1;
-                if !cur_paras.is_empty() && cur_lines + est_lines > max_lines {
-                    let first_para = cur_paras[0].paragraph_index;
+            // Mirror the renderer: a line is drawn while its baseline is at or
+            // above `last_baseline`; paragraphs are followed by `paragraph_gap`.
+            let mut y = frame.first_baseline;
+            let mut cur: Vec<PageParagraph> = Vec::new();
+            let flush =
+                |cur: &mut Vec<PageParagraph>, pages: &mut Vec<RenderedPage>, y: &mut f32| {
+                    if cur.is_empty() {
+                        return;
+                    }
                     let page_idx = pages.len();
                     pages.push(RenderedPage {
                         global_page_index: page_idx,
                         chapter_index: chapter.index,
                         chapter_title: chapter.title.clone(),
-                        locator: epub_page_locator(chapter.index, first_para),
-                        paragraphs: std::mem::take(&mut cur_paras),
+                        locator: epub_page_locator(chapter.index, cur[0].paragraph_index),
+                        paragraphs: std::mem::take(cur),
                     });
-                    cur_lines = 0;
+                    *y = frame.first_baseline;
+                };
+            for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
+                let mut lines = wrap(para);
+                if lines.is_empty() {
+                    lines.push(String::new());
                 }
-                cur_paras.push(PageParagraph {
-                    paragraph_index: p_idx,
-                    text: para.clone(),
-                });
-                cur_lines += est_lines;
+                let mut rest: &[String] = &lines;
+                while !rest.is_empty() {
+                    let fit = if y > frame.last_baseline {
+                        0
+                    } else {
+                        (((frame.last_baseline - y) / line_h).floor() as usize + 1).min(rest.len())
+                    };
+                    // Keep short paragraphs whole on the next page instead of
+                    // leaving a single orphan line, unless the page is empty.
+                    let take = if fit == rest.len() {
+                        fit
+                    } else if cur.is_empty() {
+                        fit.max(1)
+                    } else if fit >= 2 && rest.len() - fit >= 2 {
+                        fit
+                    } else {
+                        0
+                    };
+                    if take == 0 {
+                        flush(&mut cur, &mut pages, &mut y);
+                        continue;
+                    }
+                    let (now, later) = rest.split_at(take);
+                    cur.push(PageParagraph {
+                        paragraph_index: p_idx,
+                        text: if later.is_empty() && now.len() == lines.len() {
+                            para.clone()
+                        } else {
+                            now.join(" ")
+                        },
+                    });
+                    rest = later;
+                    if rest.is_empty() {
+                        y += take as f32 * line_h + frame.paragraph_gap;
+                    } else {
+                        flush(&mut cur, &mut pages, &mut y);
+                    }
+                }
             }
-            if !cur_paras.is_empty() {
-                let first_para = cur_paras[0].paragraph_index;
-                let page_idx = pages.len();
-                pages.push(RenderedPage {
-                    global_page_index: page_idx,
-                    chapter_index: chapter.index,
-                    chapter_title: chapter.title.clone(),
-                    locator: epub_page_locator(chapter.index, first_para),
-                    paragraphs: cur_paras,
-                });
-            }
+            flush(&mut cur, &mut pages, &mut y);
         }
 
         if pages.is_empty() {
@@ -526,19 +606,22 @@ fn epub_page_locator(chapter_index: usize, paragraph_index: usize) -> String {
     )
 }
 
-fn estimate_wrapped_lines(text: &str, chars_per_line: usize) -> usize {
-    let mut lines = 1usize;
-    let mut cur = 0usize;
+fn estimate_wrap(text: &str, chars_per_line: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
     for word in text.split_whitespace() {
         let len = word.chars().count();
-        if cur > 0 && cur + 1 + len > chars_per_line {
-            lines += 1;
-            cur = len;
-        } else if cur == 0 {
-            cur = len;
-        } else {
-            cur += 1 + len;
+        let cur_len = cur.chars().count();
+        if cur_len > 0 && cur_len + 1 + len > chars_per_line {
+            lines.push(std::mem::take(&mut cur));
         }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
     }
     lines
 }
@@ -863,6 +946,26 @@ fn extract_xhtml_paragraphs(xhtml: &str) -> (Option<String>, Vec<String>) {
     (heading, paragraphs)
 }
 
+fn drop_pdf_images(
+    id: (u32, u16),
+    object: &mut lopdf::Object,
+) -> Option<((u32, u16), lopdf::Object)> {
+    if let lopdf::Object::Stream(stream) = object {
+        let is_image = stream
+            .dict
+            .get(b"Subtype")
+            .and_then(|o| o.as_name())
+            .map(|n| n == b"Image")
+            .unwrap_or(false);
+        if is_image {
+            return None;
+        }
+    }
+    // lopdf keeps `object` itself for top-level objects and uses the returned
+    // copy only for objects inside object streams, so leave `object` intact.
+    Some((id, object.clone()))
+}
+
 fn extract_pdf_metadata(doc: &lopdf::Document, path: &Path) -> (String, String) {
     let fallback_title = path
         .file_stem()
@@ -1095,5 +1198,87 @@ mod tests {
         let pts_212 = at_212.font_size_px * 72.0 / 212.0;
         assert!((pts_300 - pts_212).abs() < 0.05);
         assert_eq!(at_212.margin_px, 45);
+    }
+}
+
+#[cfg(test)]
+mod pagination_fit_tests {
+    use super::*;
+
+    /// Fixed-width wrap: 3 words per line.
+    struct ThreeWords;
+    impl LineMeasure for ThreeWords {
+        fn wrap(&self, text: &str, _: Typeface, _: f32, _: f32) -> Vec<String> {
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .chunks(3)
+                .map(|c| c.join(" "))
+                .collect()
+        }
+    }
+
+    fn words(n: usize, tag: &str) -> String {
+        (0..n)
+            .map(|i| format!("{tag}{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn pages_never_hold_more_than_the_frame_and_no_text_is_lost() {
+        let paragraphs = vec![
+            words(5, "a"),
+            words(400, "long"), // far longer than a page
+            words(2, "b"),
+            words(31, "c"),
+            words(1, "d"),
+        ];
+        let doc = BookDocument::from_paragraphs("T", "A", "Ch", paragraphs.clone());
+        let typo = TypographySettings {
+            font_size_px: 10.0,
+            line_height: 1.0,
+            ..TypographySettings::default()
+        };
+        let frame = PageFrame {
+            first_baseline: 10.0,
+            last_baseline: 100.0, // 10 lines per page
+            paragraph_gap: 5.0,
+        };
+        let layout = Layout {
+            measure: &ThreeWords,
+            frame,
+        };
+        let pages = Paginator::paginate_with(&doc, 600, 800, &typo, Some(layout));
+
+        for page in &pages {
+            // Replay the renderer.
+            let mut y = frame.first_baseline;
+            for pp in &page.paragraphs {
+                let lines = ThreeWords.wrap(&pp.text, Typeface::Serif, 10.0, 0.0);
+                for _ in &lines {
+                    assert!(
+                        y <= frame.last_baseline,
+                        "line drawn below the frame on {page:?}"
+                    );
+                    y += 10.0;
+                }
+                y += frame.paragraph_gap;
+            }
+        }
+        for (i, para) in paragraphs.iter().enumerate() {
+            let rebuilt: Vec<&str> = pages
+                .iter()
+                .flat_map(|p| p.paragraphs.iter())
+                .filter(|pp| pp.paragraph_index == i)
+                .flat_map(|pp| pp.text.split_whitespace())
+                .collect();
+            assert_eq!(
+                rebuilt,
+                para.split_whitespace().collect::<Vec<_>>(),
+                "paragraph {i}"
+            );
+        }
+        // 400 words / 3 per line = 134 lines -> spread over >= 14 pages.
+        assert!(pages.len() >= 14, "{}", pages.len());
     }
 }

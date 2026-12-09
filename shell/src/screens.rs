@@ -1348,16 +1348,17 @@ impl Shell {
         } else {
             None
         };
+        let frame = reader_page_frame(m, h, font_size);
         let footer_top = h - m.px(112.0);
         let bottom_limit = if self.state.annotation_sheet_open {
             h - sheet_h - m.px(32.0)
         } else if remote_banner_pct.is_some() {
             footer_top - m.px(136.0)
         } else {
-            footer_top - m.px(8.0)
+            frame.last_baseline
         };
 
-        let mut y = m.px(150.0);
+        let mut y = frame.first_baseline;
         let page_paragraphs = book
             .active_page()
             .map(|p| p.paragraphs.clone())
@@ -1411,7 +1412,7 @@ impl Shell {
                     );
                 }
             }
-            y += font_size * 0.52;
+            y += frame.paragraph_gap;
         }
 
         if let Some(remote_pct) = remote_banner_pct {
@@ -3427,6 +3428,20 @@ fn roman(mut n: usize) -> String {
     }
     out.push('.');
     out
+}
+
+/// Body text frame of the reader page; shared with the paginator so a page
+/// never holds more lines than the reader draws.
+pub(crate) fn reader_page_frame(
+    m: Metrics,
+    screen_h: f32,
+    font_px: f32,
+) -> ruelle_core::reader::PageFrame {
+    ruelle_core::reader::PageFrame {
+        first_baseline: m.px(150.0),
+        last_baseline: screen_h - m.px(112.0) - m.px(8.0),
+        paragraph_gap: font_px * 0.52,
+    }
 }
 
 #[cfg(test)]

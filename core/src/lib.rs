@@ -6,12 +6,16 @@ pub mod reader;
 pub mod store;
 
 use chrono::Utc;
-use reader::{BookDocument, BookFormat, Paginator, RenderedPage, TypographySettings};
+use reader::{
+    BookDocument, BookFormat, Layout, LineMeasure, PageFrame, Paginator, RenderedPage,
+    TypographySettings,
+};
 use ruelle_protocol::{
     extract_wikilink_topics, normalize_topic_name, HighlightColour, NoteKind, SourceAnchorKind,
     TopicKindDto, WifiNetworkDto,
 };
 use std::path::Path;
+use std::sync::Arc;
 use store::{
     NewAnnotation, RuelleStore, StoredAnnotation, StoredBook, StoredProgress, StoredTopic,
 };
@@ -72,8 +76,9 @@ pub struct Book {
     pub chapter_title: String,
     pub remote_percent: Option<u8>,
     pub remote_locator: Option<String>,
-    pub document: BookDocument,
-    pub pages: Vec<RenderedPage>,
+    /// Shared so cloning a `Book` (the renderer does, every frame) is cheap.
+    pub document: Arc<BookDocument>,
+    pub pages: Arc<Vec<RenderedPage>>,
     /// `false` while only the library metadata is in memory. The EPUB/PDF is
     /// parsed and paginated on open (`AppState::ensure_book_loaded`), so start
     /// up and post-sync reloads stay fast however many books are downloaded.
@@ -107,7 +112,7 @@ fn lazy_book(
 ) -> Book {
     let downloaded = sb.file_path.is_some();
     let mut book = Book {
-        document: placeholder_document(&sb.title, &sb.author, downloaded),
+        document: Arc::new(placeholder_document(&sb.title, &sb.author, downloaded)),
         id: sb.id,
         title: sb.title,
         author: sb.author,
@@ -123,7 +128,7 @@ fn lazy_book(
         chapter_title: String::new(),
         remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
         remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
-        pages: Vec::new(),
+        pages: Arc::new(Vec::new()),
         loaded: !downloaded,
         saved_progress: prog,
     };
@@ -133,8 +138,48 @@ fn lazy_book(
 
 impl Book {
     pub fn repaginate(&mut self, width: u32, height: u32, typo: &TypographySettings) {
-        self.pages = Paginator::paginate(&self.document, width, height, typo);
+        self.repaginate_with(width, height, typo, None);
+    }
+
+    /// Re-paginate and stay on the same text: the page that holds the first
+    /// paragraph of the page shown before.
+    pub fn repaginate_with(
+        &mut self,
+        width: u32,
+        height: u32,
+        typo: &TypographySettings,
+        layout: Option<Layout<'_>>,
+    ) {
+        let anchor = self.pages.get(self.current_page).map(|p| {
+            (
+                p.chapter_index,
+                p.paragraphs
+                    .first()
+                    .map(|pp| pp.paragraph_index)
+                    .unwrap_or(0),
+            )
+        });
+        self.pages = Arc::new(Paginator::paginate_with(
+            &self.document,
+            width,
+            height,
+            typo,
+            layout,
+        ));
         self.total_pages = self.pages.len().max(1);
+        if let Some(anchor) = anchor {
+            if let Some(i) = self.pages.iter().rposition(|p| {
+                (
+                    p.chapter_index,
+                    p.paragraphs
+                        .first()
+                        .map(|pp| pp.paragraph_index)
+                        .unwrap_or(0),
+                ) <= anchor
+            }) {
+                self.current_page = i;
+            }
+        }
         if self.current_page >= self.total_pages {
             self.current_page = self.total_pages - 1;
         }
@@ -243,6 +288,10 @@ pub struct AppState {
     pub viewport_w: u32,
     pub viewport_h: u32,
     pub viewport_dpi: u16,
+    /// Real-font line wrapping and page frame from the renderer, so pages
+    /// hold exactly what fits on screen (`None` in headless use).
+    pub line_measure: Option<Arc<dyn LineMeasure>>,
+    pub page_frame: Option<PageFrame>,
 
     // Pagination, keyboard modes, pairing flow & status feedback
     pub library_page: usize,
@@ -378,6 +427,8 @@ impl AppState {
             viewport_w,
             viewport_h,
             viewport_dpi: 300,
+            line_measure: None,
+            page_frame: None,
             library_page: 0,
             notes_page: 0,
             topics_page: 0,
@@ -561,8 +612,8 @@ impl AppState {
                 chapter_title: doc.chapters[0].title.clone(),
                 remote_percent: remote_pct,
                 remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
-                document: doc.clone(),
-                pages: Vec::new(),
+                document: Arc::new(doc.clone()),
+                pages: Arc::new(Vec::new()),
                 loaded: true,
                 saved_progress: None,
             };
@@ -706,6 +757,8 @@ impl AppState {
             viewport_w: 1072,
             viewport_h: 1448,
             viewport_dpi: 300,
+            line_measure: None,
+            page_frame: None,
             library_page: 0,
             notes_page: 0,
             topics_page: 0,
@@ -752,7 +805,7 @@ impl AppState {
         };
         self.store.upsert_book(&stored).map_err(|e| e.to_string())?;
 
-        let mut book = Book {
+        let book = Book {
             id,
             title: doc.title.clone(),
             author: doc.author.clone(),
@@ -768,14 +821,13 @@ impl AppState {
                 .unwrap_or_default(),
             remote_percent: None,
             remote_locator: None,
-            document: doc,
-            pages: Vec::new(),
+            document: Arc::new(doc),
+            pages: Arc::new(Vec::new()),
             loaded: true,
             saved_progress: None,
         };
-        let scaled = self.scaled_typography();
-        book.repaginate(self.viewport_w, self.viewport_h, &scaled);
         self.books.insert(0, book);
+        self.repaginate_book(0);
         Ok(0)
     }
 
@@ -795,9 +847,39 @@ impl AppState {
         self.viewport_w = width;
         self.viewport_h = height;
         self.viewport_dpi = dpi;
+        self.repaginate_all();
+    }
+
+    /// Install the renderer's real-font line wrapping.
+    pub fn set_line_measure(&mut self, measure: Arc<dyn LineMeasure>) {
+        self.line_measure = Some(measure);
+        self.repaginate_all();
+    }
+
+    /// Update where body text sits on the page; re-paginates when it moved.
+    pub fn set_page_frame(&mut self, frame: PageFrame) {
+        if self.page_frame != Some(frame) {
+            self.page_frame = Some(frame);
+            self.repaginate_all();
+        }
+    }
+
+    fn repaginate_book(&mut self, idx: usize) {
         let scaled = self.scaled_typography();
-        for b in &mut self.books {
-            b.repaginate(width, height, &scaled);
+        let measure = self.line_measure.clone();
+        let layout = match (measure.as_deref(), self.page_frame) {
+            (Some(measure), Some(frame)) => Some(Layout { measure, frame }),
+            _ => None,
+        };
+        let (w, h) = (self.viewport_w, self.viewport_h);
+        if let Some(b) = self.books.get_mut(idx) {
+            b.repaginate_with(w, h, &scaled, layout);
+        }
+    }
+
+    pub fn repaginate_all(&mut self) {
+        for i in 0..self.books.len() {
+            self.repaginate_book(i);
         }
     }
 
@@ -970,15 +1052,15 @@ impl AppState {
         if idx >= self.books.len() {
             return;
         }
-        let scaled = self.scaled_typography();
-        let (w, h) = (self.viewport_w, self.viewport_h);
-        for (i, b) in self.books.iter_mut().enumerate() {
+        for i in 0..self.books.len() {
+            let b = &mut self.books[i];
             if i != idx && b.loaded && b.file_path.is_some() {
-                b.document = placeholder_document(&b.title, &b.author, true);
-                b.pages.clear();
+                b.document = Arc::new(placeholder_document(&b.title, &b.author, true));
+                b.pages = Arc::new(Vec::new());
+                b.current_page = 0;
                 b.loaded = false;
                 b.saved_progress = self.store.get_progress(&b.id).ok().flatten();
-                b.repaginate(w, h, &scaled);
+                self.repaginate_book(i);
             }
         }
         let book = &mut self.books[idx];
@@ -986,7 +1068,7 @@ impl AppState {
             return;
         }
         let path = book.file_path.clone().unwrap_or_default();
-        book.document = match BookDocument::open(&path) {
+        book.document = Arc::new(match BookDocument::open(&path) {
             Ok(doc) => doc,
             Err(e) => BookDocument::from_paragraphs(
                 book.title.clone(),
@@ -994,9 +1076,11 @@ impl AppState {
                 book.title.clone(),
                 vec![format!("Ruelle could not open this book: {e}")],
             ),
-        };
+        });
         book.loaded = true;
-        book.repaginate(w, h, &scaled);
+        book.current_page = 0;
+        self.repaginate_book(idx);
+        let book = &mut self.books[idx];
         let prog = book.saved_progress.clone();
         book.place_at_saved_progress(prog.as_ref());
         let book_id = book.id.clone();
@@ -1087,6 +1171,11 @@ impl AppState {
         let Some(book) = self.books.get_mut(self.active_book_index) else {
             return;
         };
+        // A book that is not on the Kobo shows a one-page placeholder; saving
+        // "page 1 of 1" would push 0 % to Nostos over the real position.
+        if book.file_path.is_none() || !book.loaded {
+            return;
+        }
         let page = book.pages.get(book.current_page).cloned();
         let (locator, chapter_index, chapter_title) = match page {
             Some(p) => (p.locator, p.chapter_index, p.chapter_title),
@@ -1378,10 +1467,7 @@ impl AppState {
 
     pub fn adjust_typography(&mut self, f: impl FnOnce(&mut TypographySettings)) {
         f(&mut self.typography);
-        let scaled = self.scaled_typography();
-        for b in &mut self.books {
-            b.repaginate(self.viewport_w, self.viewport_h, &scaled);
-        }
+        self.repaginate_all();
     }
 }
 
@@ -1581,13 +1667,15 @@ mod tests {
         let state = AppState::sample();
         let mut book = state.books[0].clone();
         let template = book.pages[0].clone();
-        book.pages = (0..50)
-            .map(|i| RenderedPage {
-                global_page_index: i,
-                locator: format!("ruelle-page-{i}"),
-                ..template.clone()
-            })
-            .collect();
+        book.pages = Arc::new(
+            (0..50)
+                .map(|i| RenderedPage {
+                    global_page_index: i,
+                    locator: format!("ruelle-page-{i}"),
+                    ..template.clone()
+                })
+                .collect(),
+        );
         book.total_pages = book.pages.len();
         book.current_page = 0;
         // What record_remote_progress stores for a book first seen via sync.

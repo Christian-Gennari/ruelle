@@ -387,8 +387,13 @@ fn end_to_end_nostos_sync_pairing_resume_topics_conflict_delete_progress_and_ipc
 
     // 2. First sync pulls library & triggers truncated book download -> fails safely
     // and guarantees radio powers off, preserving `.part` file!
-    let first_err = client.sync_all(&mut radio, &store, SyncReason::Manual);
-    assert!(first_err.is_err(), "first truncated download must fail");
+    let first = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect("a failed download must not fail the whole sync");
+    assert_eq!(
+        first.books_downloaded, 0,
+        "truncated download is not counted"
+    );
     assert!(!radio.is_on, "radio MUST turn off even when sync errors");
     assert_eq!(radio.on_calls, radio.off_calls);
 
@@ -648,4 +653,45 @@ fn first_sync_with_existing_remote_highlights_does_not_violate_foreign_keys() {
     assert!(store.get_annotation("n-orphan").unwrap().is_none());
     let odd = store.get_topic("nostos-topic-odd-kind").unwrap().unwrap();
     assert_eq!(odd.kind_id, None);
+}
+
+/// A Kobo removed in Nostos gets 401 on every call; the user must see what
+/// to do, not a raw "status code 401".
+#[test]
+fn revoked_device_reports_pair_again_instead_of_http_401() {
+    let mut state = MockNostosState::new(vec![b'E'; 64]);
+    state.truncate_first_download = false;
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(
+            &mut radio,
+            &store,
+            &server_url,
+            "Kobo Clara",
+            &start.pair_id,
+        )
+        .unwrap();
+
+    mock_state.lock().unwrap().expected_token = "revoked".into();
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("revoked token must fail");
+    assert!(
+        matches!(err, ruelled::sync::SyncError::Unauthorized),
+        "{err}"
+    );
+    assert!(err.to_string().contains("pair it again"), "{err}");
+    assert!(!radio.is_on);
 }
