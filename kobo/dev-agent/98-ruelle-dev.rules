@@ -1,2 +1,2 @@
 # Non-destructive Ruelle Dev Agent trigger. Safe to delete at any time.
-KERNEL=="mmcblk0p3", ACTION=="add", RUN+="/bin/sh /mnt/onboard/.ruelle-dev/start-dev-agent.sh"
+KERNEL=="mmcblk0p3|mmcblk0p12", ACTION=="add", RUN+="/bin/sh /mnt/onboard/.ruelle-dev/start-dev-agent.sh"

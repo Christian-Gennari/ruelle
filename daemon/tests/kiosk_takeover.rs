@@ -161,3 +161,72 @@ fn install_hook_inserts_before_nickel_once_and_uninstall_restores_stock_rcs() {
     assert_eq!(fs::read_to_string(&rcs).unwrap(), stock_rcs);
     assert!(!dir.path().join("rcS.ruelle.bak").exists());
 }
+
+#[test]
+fn boot_shim_restarts_device_when_shell_requests_restart() {
+    let dir = tempdir().unwrap();
+    let ruelle_dir = dir.path().join("ruelle");
+    let bin_dir = ruelle_dir.join("bin");
+    let scripts_dir = ruelle_dir.join("scripts");
+    let books_dir = dir.path().join("Books");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&scripts_dir).unwrap();
+    fs::create_dir_all(&books_dir).unwrap();
+    fs::write(ruelle_dir.join("enabled"), "1\n").unwrap();
+
+    let wifi_log = dir.path().join("wifi-calls.log");
+    let wifi_script = scripts_dir.join("wifi-ctl.sh");
+    fs::write(
+        &wifi_script,
+        format!("#!/bin/sh\necho \"$1\" >> \"{}\"\n", wifi_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&wifi_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Shell asks for a restart (exit 3), e.g. a KoboRoot.tgz update arrived over USB.
+    let shell_bin = bin_dir.join("ruelle-shell");
+    fs::write(&shell_bin, "#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(&shell_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Stub restart command (never reboot the test host).
+    let reboot_log = dir.path().join("reboot.log");
+    let reboot_stub = dir.path().join("fake-reboot.sh");
+    fs::write(
+        &reboot_stub,
+        format!("#!/bin/sh\necho reboot >> \"{}\"\n", reboot_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&reboot_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let boot_script = repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh");
+    let status = Command::new("sh")
+        .arg(&boot_script)
+        .env("RUELLE_DIR", &ruelle_dir)
+        .env("RUELLE_BIN_DIR", &bin_dir)
+        .env("RUELLE_SCRIPTS_DIR", &scripts_dir)
+        .env("RUELLE_BOOKS_DIR", &books_dir)
+        .env("RUELLE_SOCKET_PATH", dir.path().join("ruelled.sock"))
+        .env("RUELLE_REBOOT_CMD", &reboot_stub)
+        .status()
+        .expect("run ruelle-boot.sh");
+
+    assert!(status.success());
+    assert_eq!(
+        fs::read_to_string(&reboot_log).unwrap().lines().count(),
+        1,
+        "restart must be requested exactly once"
+    );
+    assert!(
+        ruelle_dir.join("enabled").exists(),
+        "a restart must keep Ruelle enabled"
+    );
+    assert!(
+        !ruelle_dir.join("crash-log").exists(),
+        "a restart is not a crash"
+    );
+    let wifi_calls = fs::read_to_string(&wifi_log).unwrap();
+    assert!(
+        wifi_calls.lines().all(|c| c == "off"),
+        "Wi-Fi must be off before restart, got {wifi_calls:?}"
+    );
+}

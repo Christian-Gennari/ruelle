@@ -78,6 +78,16 @@ impl TouchTransform {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrontlightDriver {
+    /// Separate brightness sysfs node + ComfortLight PRO color-temperature mixer
+    /// (e.g. `mxc_msp430.0/brightness` + `lm3630a_led/color` on Clara BW/Colour/HD/2E, Libra 2/Colour, Forma).
+    SysfsBrightnessAndMixer {
+        brightness_path: PathBuf,
+        brightness_max: u32,
+        mixer_path: PathBuf,
+        mixer_min: u32,
+        mixer_max: u32,
+        mixer_inverted: bool,
+    },
     /// Dual-channel ComfortLight PRO (separate white & amber sysfs brightness nodes).
     SysfsDualWhiteAmber {
         white_path: PathBuf,
@@ -183,6 +193,7 @@ fn codename_for_model_id(id: u32) -> &'static str {
         390 => "monza",
         391 => "spaBW",
         393 => "spaColour",
+        395 => "spaBWTPV",
         _ => "kobo-generic",
     }
 }
@@ -202,7 +213,8 @@ fn model_id_for_codename(name: &str) -> Option<u32> {
         "goldfinch" => Some(386),
         "condor" => Some(389),
         "monza" => Some(390),
-        "spabw" => Some(391),
+        "spabw" | "spakobobw" | "spatolinobw" => Some(391),
+        "spabwtpv" => Some(395),
         "spacolour" | "spacolor" => Some(393),
         _ => None,
     }
@@ -250,19 +262,19 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
             },
             is_kaleido3: true,
             touch_transform: TouchTransform {
-                swap_xy: false,
+                swap_xy: true,
                 mirror_x: true,
                 mirror_y: false,
-                raw_max_x: 1072,
-                raw_max_y: 1448,
+                raw_max_x: 1448,
+                raw_max_y: 1072,
             },
             frontlight: FrontlightDriver::NtxIo {
                 device: PathBuf::from("/dev/ntx_io"),
             },
             battery_dir: None,
         },
-        // Mark 11: Kobo Clara BW (spaBW) — MediaTek grayscale
-        391 => KoboHardwareInfo {
+        // Mark 11: Kobo Clara BW (N365 spaBW = 391, P365 spaBWTPV = 395) — MediaTek grayscale
+        391 | 395 => KoboHardwareInfo {
             model_id,
             codename: codename.into(),
             model_name: "Kobo Clara BW".into(),
@@ -272,11 +284,11 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
             display: DeviceProfile::ClaraBw.spec(),
             is_kaleido3: false,
             touch_transform: TouchTransform {
-                swap_xy: false,
+                swap_xy: true,
                 mirror_x: true,
                 mirror_y: false,
-                raw_max_x: 1072,
-                raw_max_y: 1448,
+                raw_max_x: 1448,
+                raw_max_y: 1072,
             },
             frontlight: FrontlightDriver::NtxIo {
                 device: PathBuf::from("/dev/ntx_io"),
@@ -531,16 +543,58 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
     }
 }
 
+fn read_sysfs_max_brightness(brightness_path: &Path, fallback: u32) -> u32 {
+    brightness_path
+        .parent()
+        .and_then(|dir| fs::read_to_string(dir.join("max_brightness")).ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(fallback)
+}
+
 fn detect_frontlight_driver(root: &Path, _gen: KoboGeneration) -> FrontlightDriver {
-    // 1. Check MediaTek / modern dual-channel white + amber LEDs
+    // 1. Check brightness + ComfortLight PRO color mixer (Clara BW/Colour/HD/2E, Libra 2/Colour, Forma)
+    let brightness_candidates = [
+        "sys/class/backlight/mxc_msp430.0/brightness",
+        "sys/class/backlight/mxc_msp430_fl.0/brightness",
+    ];
+    let mixer_candidates = [
+        ("sys/class/backlight/lm3630a_led/color", 0u32, 10u32, true),
+        ("sys/class/backlight/tlc5947_bl/color", 0u32, 10u32, true),
+    ];
+    for b_rel in brightness_candidates {
+        let bp = root.join(b_rel);
+        if bp.exists() {
+            for (m_rel, m_min, m_max, m_inv) in mixer_candidates {
+                let mp = root.join(m_rel);
+                if mp.exists() {
+                    let brightness_max = read_sysfs_max_brightness(&bp, 100);
+                    return FrontlightDriver::SysfsBrightnessAndMixer {
+                        brightness_path: bp,
+                        brightness_max,
+                        mixer_path: mp,
+                        mixer_min: m_min,
+                        mixer_max: m_max,
+                        mixer_inverted: m_inv,
+                    };
+                }
+            }
+        }
+    }
+
+    // 2. Check dual-channel white + amber LEDs (always writable `brightness`)
     let dual_pairs = [
         (
-            "sys/class/backlight/mxc_msp430.0/actual_brightness",
+            "sys/class/backlight/mxc_msp430.0/brightness",
             "sys/class/leds/aw99703-bl_FL1/brightness",
         ),
         (
             "sys/class/backlight/lm3630a_ledb/brightness",
             "sys/class/backlight/lm3630a_leda/brightness",
+        ),
+        (
+            "sys/class/leds/lm3697_led0/brightness",
+            "sys/class/leds/lm3697_led1/brightness",
         ),
         (
             "sys/class/leds/fl_white/brightness",
@@ -551,15 +605,16 @@ fn detect_frontlight_driver(root: &Path, _gen: KoboGeneration) -> FrontlightDriv
         let wp = root.join(white_rel);
         let ap = root.join(amber_rel);
         if wp.exists() && ap.exists() {
+            let max_value = read_sysfs_max_brightness(&wp, 255);
             return FrontlightDriver::SysfsDualWhiteAmber {
                 white_path: wp,
                 amber_path: ap,
-                max_value: 255,
+                max_value,
             };
         }
     }
 
-    // 2. Check standard single-channel sysfs backlight
+    // 3. Check standard single-channel sysfs backlight
     let single_candidates = [
         "sys/class/backlight/mxc_msp430.0/brightness",
         "sys/class/backlight/mxc_msp430_fl.0/brightness",
@@ -568,10 +623,8 @@ fn detect_frontlight_driver(root: &Path, _gen: KoboGeneration) -> FrontlightDriv
     for rel in single_candidates {
         let p = root.join(rel);
         if p.exists() {
-            return FrontlightDriver::SysfsSingle {
-                path: p,
-                max_value: 100,
-            };
+            let max_value = read_sysfs_max_brightness(&p, 100);
+            return FrontlightDriver::SysfsSingle { path: p, max_value };
         }
     }
 
@@ -583,13 +636,23 @@ fn detect_frontlight_driver(root: &Path, _gen: KoboGeneration) -> FrontlightDriv
 fn detect_battery_dir(root: &Path) -> Option<PathBuf> {
     let base = root.join("sys/class/power_supply");
     let entries = fs::read_dir(&base).ok()?;
+    let mut fallback = None;
     for entry in entries.flatten() {
         let p = entry.path();
         if p.join("capacity").is_file() {
-            return Some(p);
+            let is_battery = fs::read_to_string(p.join("type"))
+                .ok()
+                .map(|t| t.trim().eq_ignore_ascii_case("battery"))
+                .unwrap_or(false);
+            if is_battery {
+                return Some(p);
+            }
+            if fallback.is_none() {
+                fallback = Some(p);
+            }
         }
     }
-    None
+    fallback
 }
 
 #[cfg(test)]
@@ -605,6 +668,15 @@ mod tests {
 
         let clara_bw = "N365...,4.39,00000000-0000-0000-0000-000000000391";
         assert_eq!(parse_kobo_model_id(clara_bw), Some(391));
+
+        let clara_bw_p365 =
+            "P365532003628,4.9.77,4.46.23836,4.9.77,4.9.77,00000000-0000-0000-0000-000000000395";
+        assert_eq!(parse_kobo_model_id(clara_bw_p365), Some(395));
+        let p365_info = lookup_model(395, "spaBWTPV");
+        assert_eq!(p365_info.model_name, "Kobo Clara BW");
+        assert_eq!(p365_info.generation, KoboGeneration::Mark11);
+        assert_eq!(p365_info.epdc, EpdcFamily::MediatekHwtcon);
+        assert!(!p365_info.is_kaleido3);
 
         let libra_2 = "N418...,4.38,00000000-0000-0000-0000-000000000388";
         assert_eq!(parse_kobo_model_id(libra_2), Some(388));

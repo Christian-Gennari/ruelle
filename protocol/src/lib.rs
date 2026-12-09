@@ -63,7 +63,12 @@ pub enum NoteKind {
 pub enum SourceAnchorKind {
     EpubCfi,
     PdfPage,
+    /// Audiobook position (Nostos audiobook notes). Ruelle cannot open these,
+    /// but keeps the kind so a round-trip never rewrites the anchor.
+    ExternalAudioTimestamp,
+    /// Any anchor kind this build does not know yet (forward compatible).
     #[default]
+    #[serde(other)]
     Unknown,
 }
 
@@ -419,6 +424,20 @@ pub enum DaemonRequest {
     UsbConnect,
     ReindexBooks,
     RevertToNickel,
+    WifiListSaved,
+    WifiScan,
+    WifiConnect {
+        ssid: String,
+        password: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiNetworkDto {
+    pub ssid: String,
+    pub signal: i32,
+    pub secured: bool,
+    pub saved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +465,8 @@ pub enum DaemonResponse {
         pair_poll: Option<PairPollResponse>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sync: Option<SyncSummaryDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wifi_networks: Vec<WifiNetworkDto>,
     },
     Error {
         message: String,

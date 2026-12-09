@@ -128,3 +128,56 @@ fn deserializes_nostos_library_topics_annotations_and_progress_payloads() {
     assert_eq!(prog.entries[0].percent as i32, 41);
     assert_eq!(prog.entries[0].reading_status.as_deref(), Some("reading"));
 }
+
+/// Nostos sends audiobook notes with `external_audio_timestamp` anchors; a
+/// single such note used to fail the whole annotations sync. Unknown future
+/// anchor kinds must also parse (as `Unknown`) instead of aborting sync.
+#[test]
+fn annotations_accept_audio_and_unknown_anchor_kinds() {
+    let json = r#"{
+        "annotations": [
+            {
+                "note_id": "44444444-0000-0000-0000-000000000001",
+                "book_id": "22222222-0000-0000-0000-000000000001",
+                "kind": "note",
+                "text": "Listened note",
+                "note": null,
+                "highlight_colour": null,
+                "source_anchor_kind": "external_audio_timestamp",
+                "source_anchor_value": "1234",
+                "topic_ids": [],
+                "created_at": "2026-12-07T05:30:00Z",
+                "updated_at": "2026-12-07T05:35:00Z",
+                "base_updated_at": "2026-12-07T05:35:00Z"
+            },
+            {
+                "note_id": "44444444-0000-0000-0000-000000000002",
+                "book_id": "22222222-0000-0000-0000-000000000001",
+                "kind": "passage",
+                "text": "Future anchor",
+                "note": null,
+                "highlight_colour": "rose",
+                "source_anchor_kind": "some_future_anchor",
+                "source_anchor_value": "x",
+                "topic_ids": [],
+                "created_at": "2026-12-07T05:30:00Z",
+                "updated_at": "2026-12-07T05:35:00Z",
+                "base_updated_at": "2026-12-07T05:35:00Z"
+            }
+        ],
+        "cursor": "2026-12-07T06:00:02Z"
+    }"#;
+    let anns: AnnotationsSyncResponse = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        anns.annotations[0].source_anchor_kind,
+        SourceAnchorKind::ExternalAudioTimestamp
+    );
+    assert_eq!(
+        serde_json::to_value(anns.annotations[0].source_anchor_kind).unwrap(),
+        "external_audio_timestamp"
+    );
+    assert_eq!(
+        anns.annotations[1].source_anchor_kind,
+        SourceAnchorKind::Unknown
+    );
+}

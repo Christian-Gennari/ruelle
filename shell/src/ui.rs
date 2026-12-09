@@ -1,0 +1,1085 @@
+//! Ruelle's visual language as reusable pieces: "the book as interface".
+//!
+//! Every screen is set like a printed page: a running head in letter-spaced
+//! small caps, serif titles, a heavy-plus-hairline double rule that opens the
+//! content, and the `r.` mark's full stop as the one sign of state (the active
+//! tab, your place in a book, the chosen option, changes not yet in Nostos).
+//!
+//! All sizes are 300-PPI reference pixels scaled through [`Metrics`].
+
+use crate::draw::{
+    draw_chevron, draw_dotted_hline, draw_hline, draw_ruelle_glyph, draw_text, draw_text_centered,
+    draw_tracked, fill_circle, fill_rect, ink, measure_text, measure_tracked, stroke_circle,
+    stroke_rect, stroke_rect_dashed, truncate_to_width,
+};
+use crate::{Action, Metrics, Shell};
+use ab_glyph::FontArc;
+use ruelle_core::Screen;
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
+
+/// Running head height (hairline included).
+pub(crate) const HEAD_H: f32 = 112.0;
+/// Bottom navigation height.
+pub(crate) const NAV_H: f32 = 112.0;
+/// Status banner height.
+pub(crate) const BANNER_H: f32 = 96.0;
+/// Standard button height (~9 mm).
+pub(crate) const BUTTON_H: f32 = 104.0;
+/// Minimum touch target (~7.5 mm) for text links and tabs.
+pub(crate) const TAP_H: f32 = 88.0;
+
+/// Left side of a running head.
+pub(crate) enum Head<'a> {
+    /// Top-level view: the `r.` glyph plus the view name.
+    Section(&'a str),
+    /// Sub-page: a back chevron plus where it returns to.
+    Back(&'a str, Action),
+}
+
+/// Right side of a running head.
+pub(crate) enum HeadRight<'a> {
+    /// Sync (with pending count), Settings and battery.
+    Full,
+    /// Battery only.
+    Battery,
+    /// A text link (for example "Wi-Fi" or "Scan").
+    Link(&'a str, Action),
+}
+
+impl Shell {
+    // ---------------------------------------------------------------------
+    // Text
+    // ---------------------------------------------------------------------
+
+    /// Letter-spaced uppercase label. Returns its width.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn caps(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        size: f32,
+        x: f32,
+        baseline: f32,
+        color: Color,
+    ) -> f32 {
+        let upper = text.to_uppercase();
+        let tracking = size * 0.16;
+        draw_tracked(
+            pixmap,
+            &self.fonts.sans_bold,
+            &upper,
+            size,
+            x,
+            baseline,
+            color,
+            tracking,
+        );
+        measure_tracked(&self.fonts.sans_bold, &upper, size, tracking)
+    }
+
+    pub(crate) fn caps_width(&self, text: &str, size: f32) -> f32 {
+        measure_tracked(
+            &self.fonts.sans_bold,
+            &text.to_uppercase(),
+            size,
+            size * 0.16,
+        )
+    }
+
+    /// Draw `text` truncated to `max_w`; returns the drawn width.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn text_fit(
+        &self,
+        pixmap: &mut Pixmap,
+        font: &FontArc,
+        text: &str,
+        size: f32,
+        x: f32,
+        baseline: f32,
+        max_w: f32,
+        color: Color,
+    ) -> f32 {
+        let t = truncate_to_width(font, text, size, max_w);
+        draw_text(pixmap, font, &t, size, x, baseline, color);
+        measure_text(font, &t, size)
+    }
+
+    // ---------------------------------------------------------------------
+    // Page furniture
+    // ---------------------------------------------------------------------
+
+    /// Running head across the top of a page. Returns the y below it.
+    pub(crate) fn running_head(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        left: Head,
+        right: HeadRight,
+    ) -> f32 {
+        let w = pixmap.width() as f32;
+        let margin = m.margin(w);
+        let head_h = m.px(HEAD_H);
+        let mid = m.px(60.0);
+        let label = m.sp(22.0);
+        let base = mid + label * 0.36;
+
+        match left {
+            Head::Section(name) => {
+                let gh = m.px(34.0);
+                draw_ruelle_glyph(pixmap, margin, mid - gh / 2.0, gh, ink::ink());
+                self.caps(pixmap, name, label, margin + m.px(52.0), base, ink::ink());
+            }
+            Head::Back(name, action) => {
+                draw_chevron(
+                    pixmap,
+                    margin + m.px(8.0),
+                    mid,
+                    m.px(22.0),
+                    true,
+                    ink::ink(),
+                    m.px(4.0),
+                );
+                let lw = self.caps(pixmap, name, label, margin + m.px(32.0), base, ink::ink());
+                self.register_hit(
+                    0.0,
+                    0.0,
+                    margin + m.px(32.0) + lw + m.px(40.0),
+                    head_h,
+                    action,
+                );
+            }
+        }
+
+        let mut rx = w - margin;
+        match right {
+            HeadRight::Full => {
+                rx = self.battery(pixmap, m, rx, mid);
+                rx -= m.px(40.0);
+                // Settings gear
+                let gr = m.px(17.0);
+                let gcx = rx - gr;
+                draw_gear(pixmap, gcx, mid, gr, ink::ink());
+                self.register_hit(
+                    gcx - m.px(44.0),
+                    0.0,
+                    m.px(88.0),
+                    head_h,
+                    Action::OpenSettings,
+                );
+                rx = gcx - gr - m.px(40.0);
+                // Sync + pending count
+                let pending = self.state.pending_sync_count();
+                let sf = m.sp(24.0);
+                let mut sync_w = measure_text(&self.fonts.sans_bold, "Sync", sf);
+                let count = pending.to_string();
+                if pending > 0 {
+                    sync_w += m.px(24.0) + measure_text(&self.fonts.sans, &count, sf);
+                }
+                let sx = rx - sync_w;
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    "Sync",
+                    sf,
+                    sx,
+                    mid + sf * 0.36,
+                    ink::ink(),
+                );
+                if pending > 0 {
+                    let dx = sx + measure_text(&self.fonts.sans_bold, "Sync", sf) + m.px(13.0);
+                    fill_circle(pixmap, dx, mid, m.px(5.0), ink::ink());
+                    draw_text(
+                        pixmap,
+                        &self.fonts.sans,
+                        &count,
+                        sf,
+                        dx + m.px(11.0),
+                        mid + sf * 0.36,
+                        ink::muted(),
+                    );
+                }
+                self.register_hit(
+                    sx - m.px(20.0),
+                    0.0,
+                    sync_w + m.px(40.0),
+                    head_h,
+                    Action::OpenSync,
+                );
+            }
+            HeadRight::Battery => {
+                self.battery(pixmap, m, rx, mid);
+            }
+            HeadRight::Link(text, action) => {
+                let lf = m.sp(24.0);
+                let lw = measure_text(&self.fonts.sans_bold, text, lf);
+                self.text_link(pixmap, m, text, rx - lw, mid + lf * 0.36);
+                self.register_hit(rx - lw - m.px(24.0), 0.0, lw + m.px(48.0), head_h, action);
+            }
+        }
+
+        draw_hline(pixmap, 0.0, head_h - m.px(2.0), w, ink::ink(), m.px(2.0));
+        head_h
+    }
+
+    /// Battery outline plus percentage, right-aligned at `right`. Returns the
+    /// x where it starts.
+    fn battery(&self, pixmap: &mut Pixmap, m: Metrics, right: f32, mid: f32) -> f32 {
+        let pct = self.state.battery_percent.min(100);
+        let tf = m.sp(24.0);
+        let txt = format!("{pct}%");
+        let tw = measure_text(&self.fonts.sans, &txt, tf);
+        let tx = right - tw;
+        draw_text(
+            pixmap,
+            &self.fonts.sans,
+            &txt,
+            tf,
+            tx,
+            mid + tf * 0.36,
+            ink::muted(),
+        );
+        let bw = m.px(36.0);
+        let bh = m.px(18.0);
+        let bx = tx - m.px(10.0) - bw - m.px(4.0);
+        let by = mid - bh / 2.0;
+        let lw = m.px(2.0);
+        stroke_rect(pixmap, bx, by, bw, bh, ink::muted(), lw);
+        let inner = (bw - lw * 4.0) * pct as f32 / 100.0;
+        fill_rect(
+            pixmap,
+            bx + lw * 2.0,
+            by + lw * 2.0,
+            inner,
+            bh - lw * 4.0,
+            ink::muted(),
+        );
+        fill_rect(
+            pixmap,
+            bx + bw,
+            by + bh * 0.3,
+            m.px(4.0),
+            bh * 0.4,
+            ink::muted(),
+        );
+        bx
+    }
+
+    /// Page title with optional small-caps kicker above and italic line below.
+    /// `dot` sets the full stop after the title. Returns the y below it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn title_block(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        kicker: Option<&str>,
+        title: &str,
+        dot: bool,
+        subtitle: Option<&str>,
+    ) -> f32 {
+        let w = pixmap.width() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+        let mut y = top + m.px(44.0);
+        if let Some(k) = kicker {
+            let ks = m.sp(20.0);
+            y += ks;
+            self.caps(pixmap, k, ks, margin, y, ink::muted());
+            y += m.px(14.0);
+        }
+        let ts = m.sp(80.0);
+        y += ts * 0.78;
+        let tw = self.text_fit(
+            pixmap,
+            &self.fonts.display.clone(),
+            title,
+            ts,
+            margin,
+            y,
+            max_w - m.px(24.0),
+            ink::ink(),
+        );
+        if dot {
+            fill_circle(
+                pixmap,
+                margin + tw + m.px(12.0),
+                y - m.px(8.0),
+                m.px(8.0),
+                ink::ink(),
+            );
+        }
+        y += m.px(24.0);
+        if let Some(sub) = subtitle {
+            let ss = m.sp(32.0);
+            let lines = crate::draw::wrap_clamped(&self.fonts.serif_italic, sub, ss, max_w, 2);
+            for line in lines {
+                y += ss * 1.3;
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    &line,
+                    ss,
+                    margin,
+                    y - ss * 0.3,
+                    ink::muted(),
+                );
+            }
+            y += m.px(16.0);
+        }
+        y
+    }
+
+    /// Heavy + hairline double rule that opens a page's content.
+    pub(crate) fn double_rule(&self, pixmap: &mut Pixmap, m: Metrics, y: f32) -> f32 {
+        let w = pixmap.width() as f32;
+        let margin = m.margin(w);
+        draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(4.0));
+        draw_hline(
+            pixmap,
+            margin,
+            y + m.px(8.0),
+            w - margin,
+            ink::ink(),
+            m.px(2.0),
+        );
+        y + m.px(10.0)
+    }
+
+    /// Small-caps tabs; the active one is ink with a heavy underline.
+    /// Returns the y below the row.
+    pub(crate) fn tabs(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        items: &[(String, bool, Action)],
+        trailing: Option<&str>,
+    ) -> f32 {
+        let w = pixmap.width() as f32;
+        let margin = m.margin(w);
+        let size = m.sp(22.0);
+        let row_h = m.px(TAP_H);
+        let base = top + row_h / 2.0 + size * 0.36;
+        let gap = m.px(36.0);
+        let trailing_w = trailing
+            .map(|t| measure_text(&self.fonts.serif_italic, t, m.sp(26.0)) + gap)
+            .unwrap_or(0.0);
+        let limit = w - margin - trailing_w;
+        let mut x = margin;
+        for (label, active, action) in items {
+            let tw = self.caps_width(label, size);
+            if x + tw > limit {
+                break;
+            }
+            let color = if *active { ink::ink() } else { ink::faint() };
+            self.caps(pixmap, label, size, x, base, color);
+            if *active {
+                fill_rect(pixmap, x, base + m.px(12.0), tw, m.px(4.0), ink::ink());
+            }
+            self.register_hit(x - gap / 2.0, top, tw + gap, row_h, action.clone());
+            x += tw + gap;
+        }
+        if let Some(t) = trailing {
+            let ts = m.sp(26.0);
+            let tw = measure_text(&self.fonts.serif_italic, t, ts);
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                t,
+                ts,
+                w - margin - tw,
+                base,
+                ink::muted(),
+            );
+        }
+        top + row_h
+    }
+
+    /// Library · Topics · Notes, with a full stop after the active view.
+    pub(crate) fn bottom_nav(&mut self, pixmap: &mut Pixmap, m: Metrics, active: Screen) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let nav_h = m.px(NAV_H);
+        let top = h - nav_h;
+        fill_rect(pixmap, 0.0, top, w, nav_h, ink::paper());
+        draw_hline(pixmap, 0.0, top, w, ink::ink(), m.px(2.0));
+        let items = [
+            ("Library", Screen::Library, Action::OpenLibrary),
+            ("Topics", Screen::Topics, Action::OpenTopics),
+            ("Notes", Screen::Notes, Action::OpenNotes),
+        ];
+        let col = w / 3.0;
+        let size = m.sp(40.0);
+        let base = top + nav_h / 2.0 + size * 0.32;
+        for (i, (label, screen, action)) in items.into_iter().enumerate() {
+            let is_active =
+                active == screen || (active == Screen::TopicDetail && screen == Screen::Topics);
+            let font = if is_active {
+                self.fonts.display.clone()
+            } else {
+                self.fonts.serif.clone()
+            };
+            let tw = measure_text(&font, label, size);
+            let cx = col * i as f32 + col / 2.0;
+            let x = cx - tw / 2.0;
+            draw_text(
+                pixmap,
+                &font,
+                label,
+                size,
+                x,
+                base,
+                if is_active { ink::ink() } else { ink::faint() },
+            );
+            if is_active {
+                fill_circle(
+                    pixmap,
+                    x + tw + m.px(9.0),
+                    base - m.px(5.0),
+                    m.px(6.0),
+                    ink::ink(),
+                );
+            }
+            self.register_hit(col * i as f32, top, col, nav_h, action);
+        }
+    }
+
+    /// Lowest y that page content may use, leaving room for the status
+    /// banner and, when `with_nav`, the bottom navigation.
+    pub(crate) fn content_bottom(&self, m: Metrics, h: f32, with_nav: bool) -> f32 {
+        let mut b = h;
+        if with_nav {
+            b -= m.px(NAV_H);
+        }
+        if self.state.status_banner.is_some() {
+            b -= m.px(BANNER_H);
+        }
+        b
+    }
+
+    /// Small-caps section label with an optional italic numeral before it.
+    pub(crate) fn section_label(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        baseline: f32,
+        numeral: Option<&str>,
+        label: &str,
+    ) {
+        let mut lx = x;
+        if let Some(n) = numeral {
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                n,
+                m.sp(28.0),
+                x,
+                baseline,
+                ink::faint(),
+            );
+            lx = x + m.px(48.0);
+        }
+        self.caps(pixmap, label, m.sp(20.0), lx, baseline, ink::ink());
+    }
+
+    /// Contents-style row: label, dotted leader, value. Returns the y below.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn leader_row(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        indent: f32,
+        numeral: Option<&str>,
+        label: &str,
+        value: &str,
+        action: Option<Action>,
+        divider: bool,
+    ) -> f32 {
+        let w = pixmap.width() as f32;
+        let margin = m.margin(w);
+        let row_h = m.px(BUTTON_H);
+        let ls = m.sp(36.0);
+        let base = top + row_h / 2.0 + ls * 0.34;
+        let mut x = margin + indent;
+        if let Some(n) = numeral {
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                n,
+                m.sp(28.0),
+                margin,
+                base,
+                ink::faint(),
+            );
+            x = margin + m.px(48.0);
+        }
+        let vs = m.sp(24.0);
+        let vw = measure_text(&self.fonts.sans, value, vs);
+        let lw = self.text_fit(
+            pixmap,
+            &self.fonts.serif.clone(),
+            label,
+            ls,
+            x,
+            base,
+            w - margin - x - vw - m.px(40.0),
+            ink::ink(),
+        );
+        draw_text(
+            pixmap,
+            &self.fonts.sans,
+            value,
+            vs,
+            w - margin - vw,
+            base,
+            ink::muted(),
+        );
+        draw_dotted_hline(
+            pixmap,
+            x + lw + m.px(14.0),
+            base - m.px(2.0),
+            w - margin - vw - m.px(14.0),
+            ink::rule(),
+            m.px(2.0),
+        );
+        if divider {
+            draw_hline(
+                pixmap,
+                x,
+                top + row_h - m.px(2.0),
+                w - margin,
+                ink::wash(),
+                m.px(2.0),
+            );
+        }
+        if let Some(a) = action {
+            self.register_hit(margin, top, w - margin * 2.0, row_h, a);
+        }
+        top + row_h
+    }
+
+    // ---------------------------------------------------------------------
+    // Controls
+    // ---------------------------------------------------------------------
+
+    /// Solid ink button: the one action you came to the screen for.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn button_primary(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        action: Action,
+    ) {
+        fill_rect(pixmap, x, y, w, h, ink::ink());
+        let size = m.sp(28.0);
+        let t = truncate_to_width(&self.fonts.sans_bold, label, size, w - m.px(24.0));
+        draw_text_centered(
+            pixmap,
+            &self.fonts.sans_bold,
+            &t,
+            size,
+            x + w / 2.0,
+            y + h / 2.0 + size * 0.36,
+            ink::paper(),
+        );
+        self.register_hit(x, y, w, h, action);
+    }
+
+    /// Outlined button for the second choice.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn button_secondary(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        action: Option<Action>,
+    ) {
+        let enabled = action.is_some();
+        fill_rect(pixmap, x, y, w, h, ink::paper());
+        stroke_rect(
+            pixmap,
+            x,
+            y,
+            w,
+            h,
+            if enabled { ink::ink() } else { ink::rule() },
+            m.px(2.0),
+        );
+        let size = m.sp(28.0);
+        let t = truncate_to_width(&self.fonts.sans_bold, label, size, w - m.px(24.0));
+        draw_text_centered(
+            pixmap,
+            &self.fonts.sans_bold,
+            &t,
+            size,
+            x + w / 2.0,
+            y + h / 2.0 + size * 0.36,
+            if enabled { ink::ink() } else { ink::faint() },
+        );
+        if let Some(a) = action {
+            self.register_hit(x, y, w, h, a);
+        }
+    }
+
+    /// Underlined small sans link (hit area is registered by the caller).
+    /// Returns its width.
+    pub(crate) fn text_link(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        text: &str,
+        x: f32,
+        baseline: f32,
+    ) -> f32 {
+        let size = m.sp(24.0);
+        draw_text(
+            pixmap,
+            &self.fonts.sans_bold,
+            text,
+            size,
+            x,
+            baseline,
+            ink::ink(),
+        );
+        let tw = measure_text(&self.fonts.sans_bold, text, size);
+        fill_rect(pixmap, x, baseline + m.px(6.0), tw, m.px(2.0), ink::ink());
+        tw
+    }
+
+    /// Topic chip. Attached chips are solid ink; suggestions are dashed.
+    /// Returns the chip width.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chip(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        label: &str,
+        kind: Option<&str>,
+        attached: bool,
+        action: Action,
+    ) -> f32 {
+        let h = m.px(72.0);
+        let ls = m.sp(30.0);
+        let ks = m.sp(16.0);
+        let pad = m.px(24.0);
+        let lw = measure_text(&self.fonts.serif, label, ls);
+        let kw = kind
+            .map(|k| self.caps_width(k, ks) + m.px(16.0))
+            .unwrap_or(0.0);
+        let cw = pad * 2.0 + lw + kw;
+        let base = y + h / 2.0 + ls * 0.32;
+        if attached {
+            fill_rect(pixmap, x, y, cw, h, ink::ink());
+            draw_text(
+                pixmap,
+                &self.fonts.serif,
+                label,
+                ls,
+                x + pad,
+                base,
+                ink::paper(),
+            );
+            if let Some(k) = kind {
+                self.caps(
+                    pixmap,
+                    k,
+                    ks,
+                    x + pad + lw + m.px(16.0),
+                    base - m.px(2.0),
+                    ink::wash(),
+                );
+            }
+        } else {
+            stroke_rect_dashed(pixmap, x, y, cw, h, ink::faint(), m.px(2.0), m.px(6.0));
+            draw_text(
+                pixmap,
+                &self.fonts.serif,
+                label,
+                ls,
+                x + pad,
+                base,
+                ink::muted(),
+            );
+            if let Some(k) = kind {
+                self.caps(
+                    pixmap,
+                    k,
+                    ks,
+                    x + pad + lw + m.px(16.0),
+                    base - m.px(2.0),
+                    ink::faint(),
+                );
+            }
+        }
+        self.register_hit(x, y, cw, h, action);
+        cw
+    }
+
+    pub(crate) fn chip_width(&self, m: Metrics, label: &str, kind: Option<&str>) -> f32 {
+        let lw = measure_text(&self.fonts.serif, label, m.sp(30.0));
+        let kw = kind
+            .map(|k| self.caps_width(k, m.sp(16.0)) + m.px(16.0))
+            .unwrap_or(0.0);
+        m.px(48.0) + lw + kw
+    }
+
+    /// Square −/+ stepper with a value and small-caps caption between.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stepper(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        value: &str,
+        caption: &str,
+        minus: Action,
+        plus: Action,
+    ) {
+        let b = m.px(TAP_H);
+        for (bx, sign, action) in [(x, "−", minus), (x + w - b, "+", plus)] {
+            stroke_rect(pixmap, bx, y, b, b, ink::ink(), m.px(2.0));
+            let s = m.sp(40.0);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif,
+                sign,
+                s,
+                bx + b / 2.0,
+                y + b / 2.0 + s * 0.3,
+                ink::ink(),
+            );
+            self.register_hit(bx, y, b, b, action);
+        }
+        let vs = m.sp(36.0);
+        draw_text_centered(
+            pixmap,
+            &self.fonts.serif,
+            value,
+            vs,
+            x + w / 2.0,
+            y + b * 0.52,
+            ink::ink(),
+        );
+        let cs = m.sp(16.0);
+        let cw = self.caps_width(caption, cs);
+        self.caps(
+            pixmap,
+            caption,
+            cs,
+            x + w / 2.0 - cw / 2.0,
+            y + b * 0.52 + m.px(30.0),
+            ink::muted(),
+        );
+    }
+
+    /// Page indicator with chevrons for e-ink pagination.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pager(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        y: f32,
+        page_idx: usize,
+        total_pages: usize,
+        prev: Action,
+        next: Action,
+    ) {
+        if total_pages <= 1 {
+            return;
+        }
+        let w = pixmap.width() as f32;
+        let cx = w / 2.0;
+        let size = m.sp(22.0);
+        let label = format!("{} / {}", page_idx + 1, total_pages);
+        let lw = measure_tracked(&self.fonts.sans, &label, size, size * 0.12);
+        let mid = y + m.px(TAP_H) / 2.0;
+        draw_tracked(
+            pixmap,
+            &self.fonts.sans,
+            &label,
+            size,
+            cx - lw / 2.0,
+            mid + size * 0.36,
+            ink::muted(),
+            size * 0.12,
+        );
+        let off = lw / 2.0 + m.px(56.0);
+        let box_w = m.px(120.0);
+        if page_idx > 0 {
+            draw_chevron(
+                pixmap,
+                cx - off,
+                mid,
+                m.px(20.0),
+                true,
+                ink::ink(),
+                m.px(3.0),
+            );
+            self.register_hit(cx - off - box_w / 2.0, y, box_w, m.px(TAP_H), prev);
+        }
+        if page_idx + 1 < total_pages {
+            draw_chevron(
+                pixmap,
+                cx + off,
+                mid,
+                m.px(20.0),
+                false,
+                ink::ink(),
+                m.px(3.0),
+            );
+            self.register_hit(cx + off - box_w / 2.0, y, box_w, m.px(TAP_H), next);
+        }
+    }
+
+    /// Hairline progress rule with a heavy read portion and a dot at your
+    /// place.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn progress_rule(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        percent: u8,
+        fg: Color,
+        bg: Color,
+    ) {
+        let pct = percent.min(100) as f32 / 100.0;
+        draw_hline(pixmap, x, y - m.px(1.0), x + w, bg, m.px(2.0));
+        draw_hline(pixmap, x, y - m.px(3.0), x + w * pct, fg, m.px(6.0));
+        fill_circle(pixmap, x + w * pct, y, m.px(10.0), fg);
+    }
+
+    /// Ring (open circle) used for pending steps.
+    pub(crate) fn ring(&self, pixmap: &mut Pixmap, m: Metrics, cx: f32, cy: f32, r: f32, c: Color) {
+        fill_circle(pixmap, cx, cy, r, ink::paper());
+        stroke_circle(pixmap, cx, cy, r - m.px(1.5), c, m.px(3.0));
+    }
+}
+
+/// Eight-tooth settings gear.
+pub(crate) fn draw_gear(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    let teeth = 8;
+    let mut pb = PathBuilder::new();
+    let outer = r;
+    let inner = r * 0.74;
+    let steps = teeth * 4;
+    for i in 0..steps {
+        let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+        let rr = if (i % 4) < 2 { outer } else { inner };
+        let (px, py) = (cx + rr * a.cos(), cy + rr * a.sin());
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    fill_circle(pixmap, cx, cy, r * 0.36, ink::paper());
+}
+
+/// One of five bookcloth cover styles, picked from the title so a book keeps
+/// its look. Used when a book has no cover image.
+#[derive(Clone, Copy)]
+pub(crate) enum CoverStyle {
+    /// Dark cloth, white italic title, inner frame line.
+    Cloth,
+    /// Paper with a double inset frame and centred title.
+    Framed,
+    /// Linen gray, title at the foot under a rule.
+    Linen,
+    /// Paper with a solid ink band across the top.
+    Banded,
+    /// Light wash, author at the head, title at the foot.
+    Wash,
+}
+
+impl CoverStyle {
+    pub(crate) fn for_title(title: &str) -> Self {
+        let hash = title.bytes().fold(2_166_136_261u32, |h, b| {
+            (h ^ b as u32).wrapping_mul(16_777_619)
+        });
+        match hash % 5 {
+            0 => Self::Cloth,
+            1 => Self::Framed,
+            2 => Self::Linen,
+            3 => Self::Banded,
+            _ => Self::Wash,
+        }
+    }
+}
+
+impl Shell {
+    /// Typographic bound cover with a spine strip on the left.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cover(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        title: &str,
+        author: &str,
+        style: CoverStyle,
+    ) {
+        let spine = (w * 0.05).max(m.px(6.0));
+        let pad_l = spine + w * 0.09;
+        let pad_r = w * 0.08;
+        let text_w = w - pad_l - pad_r;
+        let (bg, spine_c, fg, sub) = match style {
+            CoverStyle::Cloth => (ink::cloth(), ink::ink(), ink::paper(), ink::wash()),
+            CoverStyle::Framed => (ink::paper(), ink::ink(), ink::ink(), ink::muted()),
+            CoverStyle::Linen => (
+                ink::linen(),
+                Color::from_rgba8(58, 58, 58, 255),
+                ink::ink(),
+                ink::ink(),
+            ),
+            CoverStyle::Banded => (ink::paper(), ink::ink(), ink::ink(), ink::muted()),
+            CoverStyle::Wash => (ink::wash(), ink::linen(), ink::ink(), ink::ink()),
+        };
+        fill_rect(pixmap, x, y, w, h, bg);
+        if matches!(style, CoverStyle::Framed | CoverStyle::Banded) {
+            stroke_rect(pixmap, x, y, w, h, ink::ink(), m.px(2.0));
+        }
+        fill_rect(pixmap, x, y, spine, h, spine_c);
+
+        let ts = (w * 0.15).clamp(m.sp(20.0), m.sp(44.0));
+        let as_ = (w * 0.062).clamp(m.sp(12.0), m.sp(20.0));
+        let italic = matches!(style, CoverStyle::Cloth | CoverStyle::Linen);
+        let font = if italic {
+            self.fonts.serif_italic.clone()
+        } else {
+            self.fonts.serif.clone()
+        };
+        let lines = crate::draw::wrap_clamped(&font, title, ts, text_w, 3);
+        let line_h = ts * 1.08;
+        let block_h = line_h * lines.len() as f32;
+        let author_caps = truncate_to_width(
+            &self.fonts.sans_bold,
+            &author.to_uppercase(),
+            as_,
+            text_w / 1.16,
+        );
+
+        match style {
+            CoverStyle::Cloth | CoverStyle::Framed => {
+                if matches!(style, CoverStyle::Cloth) {
+                    stroke_rect(
+                        pixmap,
+                        x + spine + w * 0.05,
+                        y + h * 0.04,
+                        w - spine - w * 0.10,
+                        h * 0.92,
+                        ink::linen(),
+                        m.px(2.0),
+                    );
+                } else {
+                    stroke_rect(
+                        pixmap,
+                        x + spine + w * 0.05,
+                        y + h * 0.04,
+                        w - spine - w * 0.10,
+                        h * 0.92,
+                        ink::ink(),
+                        m.px(2.0),
+                    );
+                }
+                let cx = x + spine + (w - spine) / 2.0;
+                let mut by = y + (h - block_h) / 2.0 - h * 0.04 + ts * 0.8;
+                for line in &lines {
+                    draw_text_centered(pixmap, &font, line, ts, cx, by, fg);
+                    by += line_h;
+                }
+                let rule_y = by - line_h + ts * 0.55;
+                draw_hline(pixmap, cx - w * 0.08, rule_y, cx + w * 0.08, fg, m.px(2.0));
+                let aw = self.caps_width(&author_caps, as_);
+                self.caps(
+                    pixmap,
+                    &author_caps,
+                    as_,
+                    cx - aw / 2.0,
+                    rule_y + as_ * 1.9,
+                    sub,
+                );
+            }
+            CoverStyle::Linen => {
+                draw_hline(
+                    pixmap,
+                    x + pad_l,
+                    y + h * 0.10,
+                    x + w - pad_r,
+                    ink::ink(),
+                    m.px(2.0),
+                );
+                let mut by = y + h - h * 0.10 - as_ * 1.8 - block_h + ts * 0.8;
+                for line in &lines {
+                    draw_text(pixmap, &font, line, ts, x + pad_l, by, fg);
+                    by += line_h;
+                }
+                self.caps(pixmap, &author_caps, as_, x + pad_l, y + h - h * 0.08, sub);
+            }
+            CoverStyle::Banded => {
+                fill_rect(pixmap, x + spine, y, w - spine, h * 0.34, ink::ink());
+                let mut by = y + h * 0.34 + h * 0.08 + ts * 0.8;
+                for line in &lines {
+                    draw_text(pixmap, &font, line, ts, x + pad_l, by, fg);
+                    by += line_h;
+                }
+                self.caps(
+                    pixmap,
+                    &author_caps,
+                    as_,
+                    x + pad_l,
+                    by - line_h + ts * 0.3 + as_ * 1.8,
+                    sub,
+                );
+            }
+            CoverStyle::Wash => {
+                self.caps(
+                    pixmap,
+                    &author_caps,
+                    as_,
+                    x + pad_l,
+                    y + h * 0.08 + as_,
+                    sub,
+                );
+                let mut by = y + h - h * 0.08 - block_h + ts * 0.8;
+                for line in &lines {
+                    draw_text(pixmap, &font, line, ts, x + pad_l, by, fg);
+                    by += line_h;
+                }
+            }
+        }
+    }
+}

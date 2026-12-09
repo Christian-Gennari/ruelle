@@ -1,0 +1,3608 @@
+//! Every Ruelle screen, drawn with the page furniture from [`crate::ui`].
+
+use crate::draw::{
+    draw_chevron, draw_hline, draw_pen_mark, draw_ruelle_glyph, draw_ruelle_mark, draw_text,
+    draw_text_centered, fill_circle, fill_rect, ink, measure_text, stroke_rect, truncate_to_width,
+    wrap_clamped, wrap_text,
+};
+use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
+use crate::{Action, Metrics, Shell};
+use ruelle_core::reader::Typeface;
+use ruelle_core::{LibraryFilter, NotesFilter, Screen, WifiEditField};
+use ruelle_platform::Rect;
+use ruelle_protocol::{normalize_topic_name, HighlightColour};
+use tiny_skia::{Color, Pixmap};
+
+/// Bookcloth indigo from `brand/README.md` (colour panels only).
+fn brand_indigo() -> Color {
+    Color::from_rgba8(36, 57, 78, 255)
+}
+
+/// Brass full stop from `brand/README.md` (colour panels only).
+fn brand_amber() -> Color {
+    Color::from_rgba8(229, 169, 59, 255)
+}
+
+impl Shell {
+    /// The `r.` glyph centred on `cx` with its top at `y`.
+    fn brand_glyph(&self, pixmap: &mut Pixmap, cx: f32, y: f32, height: f32, is_color: bool) {
+        let width = height * 444.0 / 488.0;
+        if is_color {
+            let tile = height * 1024.0 / 488.0;
+            let scale = tile / 1024.0;
+            draw_ruelle_mark(
+                pixmap,
+                cx - width / 2.0 - 290.0 * scale,
+                y - 276.0 * scale,
+                tile,
+                brand_indigo(),
+                brand_amber(),
+                None,
+            );
+        } else {
+            draw_ruelle_glyph(pixmap, cx - width / 2.0, y, height, ink::ink());
+        }
+    }
+
+    /// Centred paragraph in `font`; returns the y below it.
+    #[allow(clippy::too_many_arguments)]
+    fn centered_paragraph(
+        &self,
+        pixmap: &mut Pixmap,
+        font: &ab_glyph::FontArc,
+        text: &str,
+        size: f32,
+        max_w: f32,
+        top_baseline: f32,
+        line_h: f32,
+        color: Color,
+    ) -> f32 {
+        let w = pixmap.width() as f32;
+        let mut y = top_baseline;
+        for line in wrap_text(font, text, size, max_w) {
+            draw_text_centered(pixmap, font, &line, size, w / 2.0, y, color);
+            y += line_h;
+        }
+        y
+    }
+
+    // =====================================================================
+    // First run
+    // =====================================================================
+    pub(crate) fn draw_first_run(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let side = margin * 2.0;
+
+        let gh = m.px(140.0);
+        let gy = h * 0.19;
+        self.brand_glyph(pixmap, w / 2.0, gy, gh, is_color);
+
+        let ty = gy + gh + m.px(130.0);
+        draw_text_centered(
+            pixmap,
+            &self.fonts.display,
+            "Ruelle",
+            m.sp(92.0),
+            w / 2.0,
+            ty,
+            ink::ink(),
+        );
+        draw_text_centered(
+            pixmap,
+            &self.fonts.serif_italic,
+            "A quiet room for reading.",
+            m.sp(38.0),
+            w / 2.0,
+            ty + m.px(72.0),
+            ink::muted(),
+        );
+        draw_hline(
+            pixmap,
+            w / 2.0 - m.px(48.0),
+            ty + m.px(124.0),
+            w / 2.0 + m.px(48.0),
+            ink::ink(),
+            m.px(2.0),
+        );
+        self.centered_paragraph(
+            pixmap,
+            &self.fonts.serif.clone(),
+            "Highlights, notes and your place in each book go to Nostos when you sync. Nothing leaves the Kobo before that.",
+            m.sp(32.0),
+            w - side * 2.0,
+            ty + m.px(204.0),
+            m.px(46.0),
+            ink::muted(),
+        );
+
+        let foot = "You can return to Kobo Nickel at any time";
+        let fs = m.sp(18.0);
+        let fw = self.caps_width(foot, fs);
+        self.caps(
+            pixmap,
+            foot,
+            fs,
+            w / 2.0 - fw / 2.0,
+            h - m.px(52.0),
+            ink::muted(),
+        );
+
+        let bh = m.px(BUTTON_H);
+        let bw = w - side * 2.0;
+        let sec_y = h - m.px(120.0) - bh;
+        let pri_y = sec_y - m.px(24.0) - bh;
+        self.button_primary(
+            pixmap,
+            m,
+            side,
+            pri_y,
+            bw,
+            bh,
+            "Connect to Nostos",
+            Action::OpenPair,
+        );
+        self.button_secondary(
+            pixmap,
+            m,
+            side,
+            sec_y,
+            bw,
+            bh,
+            "Use offline, add books over USB",
+            Some(Action::OpenLibrary),
+        );
+    }
+
+    // =====================================================================
+    // Pair with Nostos
+    // =====================================================================
+    pub(crate) fn draw_pair(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+
+        if self.state.pair_editing_url {
+            let top = self.running_head(
+                pixmap,
+                m,
+                Head::Back("Back", Action::TogglePairUrlEdit),
+                HeadRight::Link("Done", Action::TogglePairUrlEdit),
+            );
+            let mut y = self.title_block(
+                pixmap,
+                m,
+                top,
+                None,
+                "Nostos server",
+                false,
+                Some("Use 123 on the keyboard for : / . and -"),
+            );
+            y += m.px(24.0);
+            let url = self.state.nostos_server_url.clone();
+            self.input_line(pixmap, m, y, &url, "https://app.nostos.page", true);
+            let kbd_top = h - m.keyboard_h();
+            self.draw_eink_keyboard(pixmap, kbd_top, m, is_color, false);
+            return;
+        }
+
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Back", Action::OpenLibrary),
+            HeadRight::Link("Wi-Fi", Action::OpenWifi),
+        );
+        let bottom = self.content_bottom(m, h, false);
+
+        // Server row pinned to the foot of the page.
+        let server_top = bottom - m.px(TAP_H) - m.px(12.0);
+        draw_hline(
+            pixmap,
+            margin,
+            server_top,
+            w - margin,
+            ink::wash(),
+            m.px(2.0),
+        );
+        let ss = m.sp(22.0);
+        let edit_w = measure_text(&self.fonts.sans_bold, "Edit", m.sp(24.0));
+        let sbase = server_top + m.px(TAP_H) / 2.0 + ss * 0.36;
+        self.text_fit(
+            pixmap,
+            &self.fonts.sans.clone(),
+            &format!("Server · {}", self.state.nostos_server_url),
+            ss,
+            margin,
+            sbase,
+            max_w - edit_w - m.px(32.0),
+            ink::muted(),
+        );
+        self.text_link(pixmap, m, "Edit", w - margin - edit_w, sbase);
+        self.register_hit(
+            margin,
+            server_top,
+            max_w,
+            m.px(TAP_H),
+            Action::TogglePairUrlEdit,
+        );
+
+        let mut y = self.title_block(pixmap, m, top, None, "Pair with Nostos", false, None);
+        y = self.double_rule(pixmap, m, y);
+
+        let bs = m.sp(34.0);
+        let step = |shell: &Shell, pixmap: &mut Pixmap, y: f32, num: &str, text: &str| -> f32 {
+            let mut ly = y;
+            let lines = wrap_text(&shell.fonts.serif, text, bs, max_w - m.px(48.0));
+            draw_text(
+                pixmap,
+                &shell.fonts.serif_italic,
+                num,
+                bs,
+                margin,
+                ly,
+                ink::faint(),
+            );
+            for line in lines {
+                draw_text(
+                    pixmap,
+                    &shell.fonts.serif,
+                    &line,
+                    bs,
+                    margin + m.px(48.0),
+                    ly,
+                    ink::ink(),
+                );
+                ly += bs * 1.36;
+            }
+            ly
+        };
+
+        if let Some(code) = self.state.pair_code.clone() {
+            let host = self
+                .state
+                .nostos_server_url
+                .trim_end_matches('/')
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .to_string();
+            y += m.px(36.0) + bs;
+            y = step(
+                self,
+                pixmap,
+                y,
+                "i.",
+                &format!("On a phone or computer, open {host}/pair"),
+            );
+            y = step(self, pixmap, y + m.px(8.0), "ii.", "Type this code:");
+
+            // The code, one letter per ruled cell; '-' becomes a full stop.
+            let cell_w = m.px(104.0);
+            let cell_h = m.px(136.0);
+            let gap = m.px(12.0);
+            let chars: Vec<char> = code.chars().collect();
+            let total: f32 = chars
+                .iter()
+                .map(|c| if *c == '-' { m.px(44.0) } else { cell_w })
+                .sum::<f32>()
+                + gap * (chars.len().saturating_sub(1)) as f32;
+            let mut cx = (w - total) / 2.0;
+            let cy = y + m.px(8.0);
+            let cs = m.sp(92.0);
+            for c in chars {
+                if c == '-' {
+                    fill_circle(
+                        pixmap,
+                        cx + m.px(22.0),
+                        cy + cell_h * 0.6,
+                        m.px(8.0),
+                        ink::ink(),
+                    );
+                    cx += m.px(44.0) + gap;
+                    continue;
+                }
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.display,
+                    &c.to_string(),
+                    cs,
+                    cx + cell_w / 2.0,
+                    cy + cell_h * 0.74,
+                    ink::ink(),
+                );
+                fill_rect(
+                    pixmap,
+                    cx,
+                    cy + cell_h - m.px(4.0),
+                    cell_w,
+                    m.px(4.0),
+                    ink::ink(),
+                );
+                cx += cell_w + gap;
+            }
+            y = cy + cell_h + m.px(44.0) + bs;
+            y = step(
+                self,
+                pixmap,
+                y,
+                "iii.",
+                &format!("Approve “{}”, then tap Check now.", self.state.device_name),
+            );
+
+            if let Some(status) = self.state.pair_status.clone() {
+                let st = m.sp(30.0);
+                let sy = y + m.px(20.0);
+                self.ring(
+                    pixmap,
+                    m,
+                    margin + m.px(8.0),
+                    sy - st * 0.3,
+                    m.px(8.0),
+                    ink::ink(),
+                );
+                self.text_fit(
+                    pixmap,
+                    &self.fonts.serif_italic.clone(),
+                    &status,
+                    st,
+                    margin + m.px(32.0),
+                    sy,
+                    max_w - m.px(32.0),
+                    ink::muted(),
+                );
+            }
+
+            let bh = m.px(BUTTON_H);
+            let gap = m.px(24.0);
+            let half = (max_w - gap) / 2.0;
+            let by = server_top - m.px(32.0) - bh;
+            self.button_primary(
+                pixmap,
+                m,
+                margin,
+                by,
+                half,
+                bh,
+                "Check now",
+                Action::PollPair,
+            );
+            self.button_secondary(
+                pixmap,
+                m,
+                margin + half + gap,
+                by,
+                half,
+                bh,
+                "New code",
+                Some(Action::StartPair),
+            );
+        } else {
+            y += m.px(36.0) + bs;
+            let intro = "Pair this Kobo once with your Nostos account. Books, highlights, notes, topics and your place in each book then sync when you tap Sync.";
+            for line in wrap_text(&self.fonts.serif, intro, bs, max_w) {
+                draw_text(pixmap, &self.fonts.serif, &line, bs, margin, y, ink::ink());
+                y += bs * 1.4;
+            }
+            y += m.px(12.0);
+            let note = format!(
+                "This Kobo shows up as “{}”. Wi-Fi turns off again after each sync.",
+                self.state.device_name
+            );
+            for line in wrap_text(&self.fonts.serif_italic, &note, m.sp(30.0), max_w) {
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    &line,
+                    m.sp(30.0),
+                    margin,
+                    y,
+                    ink::muted(),
+                );
+                y += m.px(42.0);
+            }
+            if let Some(status) = self.state.pair_status.clone() {
+                y += m.px(12.0);
+                self.text_fit(
+                    pixmap,
+                    &self.fonts.serif_italic.clone(),
+                    &status,
+                    m.sp(30.0),
+                    margin,
+                    y,
+                    max_w,
+                    ink::ink(),
+                );
+            }
+
+            let bh = m.px(BUTTON_H);
+            let sec_y = server_top - m.px(32.0) - bh;
+            let pri_y = sec_y - m.px(24.0) - bh;
+            self.button_primary(
+                pixmap,
+                m,
+                margin,
+                pri_y,
+                max_w,
+                bh,
+                "Get a pairing code",
+                Action::StartPair,
+            );
+            self.button_secondary(
+                pixmap,
+                m,
+                margin,
+                sec_y,
+                max_w,
+                bh,
+                "Continue offline",
+                Some(Action::OpenLibrary),
+            );
+        }
+    }
+
+    /// Underlined single-line input with a caret while active.
+    fn input_line(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        value: &str,
+        placeholder: &str,
+        active: bool,
+    ) -> f32 {
+        let w = pixmap.width() as f32;
+        let margin = m.margin(w);
+        let size = m.sp(38.0);
+        let row_h = m.px(TAP_H);
+        let base = top + row_h * 0.62;
+        let max_w = w - margin * 2.0;
+        if value.is_empty() && !active {
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                placeholder,
+                size,
+                margin,
+                base,
+                ink::faint(),
+            );
+        } else {
+            // Keep the end of long values (and the caret) visible.
+            let mut shown = value.to_string();
+            while measure_text(&self.fonts.serif, &shown, size) > max_w - m.px(24.0)
+                && !shown.is_empty()
+            {
+                shown.remove(0);
+            }
+            draw_text(
+                pixmap,
+                &self.fonts.serif,
+                &shown,
+                size,
+                margin,
+                base,
+                ink::ink(),
+            );
+            if active {
+                let cx = margin + measure_text(&self.fonts.serif, &shown, size) + m.px(4.0);
+                fill_rect(
+                    pixmap,
+                    cx,
+                    base - size * 0.78,
+                    m.px(3.0),
+                    size * 0.96,
+                    ink::ink(),
+                );
+            }
+        }
+        fill_rect(
+            pixmap,
+            margin,
+            top + row_h - m.px(4.0),
+            max_w,
+            if active { m.px(4.0) } else { m.px(2.0) },
+            ink::ink(),
+        );
+        top + row_h
+    }
+
+    // =====================================================================
+    // Library
+    // =====================================================================
+    pub(crate) fn draw_library(&mut self, pixmap: &mut Pixmap, m: Metrics, _is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+
+        let mut y = self.running_head(pixmap, m, Head::Section("Library"), HeadRight::Full);
+        let bottom = self.content_bottom(m, h, true);
+        self.bottom_nav(pixmap, m, Screen::Library);
+
+        if self.state.books.is_empty() {
+            self.draw_library_empty(pixmap, m, y, bottom, _is_color);
+            return;
+        }
+
+        // Continue reading: the open book, else the first one in progress.
+        let continue_idx =
+            if self.state.library_filter == LibraryFilter::All && self.state.library_page == 0 {
+                let active = self.state.active_book_index;
+                match self.state.books.get(active) {
+                    Some(b) if b.percent > 0 && b.percent < 100 => Some(active),
+                    _ => self
+                        .state
+                        .books
+                        .iter()
+                        .position(|b| b.percent > 0 && b.percent < 100),
+                }
+            } else {
+                None
+            };
+
+        if let Some(idx) = continue_idx {
+            let book = self.state.books[idx].clone();
+            let hl = self.state.highlights_for_book(&book.id);
+            let cw = m.px(196.0);
+            let ch = m.px(284.0);
+            let top = y + m.px(36.0);
+            self.cover(
+                pixmap,
+                m,
+                margin,
+                top,
+                cw,
+                ch,
+                &book.title,
+                &book.author,
+                CoverStyle::for_title(&book.title),
+            );
+            let tx = margin + cw + m.px(44.0);
+            let tw = w - margin - tx;
+            let mut ty = top + m.px(20.0);
+            self.caps(pixmap, "Continue reading", m.sp(20.0), tx, ty, ink::muted());
+            let ts = m.sp(60.0);
+            ty += m.px(16.0);
+            for line in wrap_clamped(&self.fonts.display, &book.title, ts, tw, 2) {
+                ty += ts;
+                draw_text(pixmap, &self.fonts.display, &line, ts, tx, ty, ink::ink());
+            }
+            ty += m.px(44.0);
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif_italic.clone(),
+                &book.author,
+                m.sp(32.0),
+                tx,
+                ty,
+                tw,
+                ink::muted(),
+            );
+            if !book.chapter_title.is_empty() {
+                self.text_fit(
+                    pixmap,
+                    &self.fonts.sans.clone(),
+                    &book.chapter_title,
+                    m.sp(24.0),
+                    tx,
+                    ty + m.px(48.0),
+                    tw,
+                    ink::muted(),
+                );
+            }
+            let py = top + ch - m.px(46.0);
+            self.progress_rule(pixmap, m, tx, py, tw, book.percent, ink::ink(), ink::rule());
+            let ms = m.sp(22.0);
+            let left = format!("p. {} of {}", book.current_page + 1, book.total_pages);
+            let right = if hl == 1 {
+                format!("{}% · 1 highlight", book.percent)
+            } else {
+                format!("{}% · {hl} highlights", book.percent)
+            };
+            draw_text(
+                pixmap,
+                &self.fonts.sans,
+                &left,
+                ms,
+                tx,
+                py + m.px(44.0),
+                ink::muted(),
+            );
+            let rw = measure_text(&self.fonts.sans, &right, ms);
+            draw_text(
+                pixmap,
+                &self.fonts.sans,
+                &right,
+                ms,
+                w - margin - rw,
+                py + m.px(44.0),
+                ink::muted(),
+            );
+            self.register_hit(margin, top, max_w, ch, Action::OpenBook(idx));
+            y = top + ch + m.px(32.0);
+            y = self.double_rule(pixmap, m, y);
+        } else {
+            y += m.px(8.0);
+        }
+
+        let filtered: Vec<(usize, String, String, u8)> = self
+            .state
+            .filtered_books()
+            .into_iter()
+            .map(|(i, b)| (i, b.title.clone(), b.author.clone(), b.percent))
+            .collect();
+        let count = match self.state.books.len() {
+            1 => "1 book".to_string(),
+            n => format!("{n} books"),
+        };
+        let current = self.state.library_filter;
+        let tabs: Vec<(String, bool, Action)> = [
+            (LibraryFilter::All, "All"),
+            (LibraryFilter::Reading, "Reading"),
+            (LibraryFilter::Unread, "Unread"),
+            (LibraryFilter::Highlights, "Highlights"),
+        ]
+        .into_iter()
+        .map(|(f, l)| (l.to_string(), current == f, Action::SetLibraryFilter(f)))
+        .collect();
+        y = self.tabs(pixmap, m, y, &tabs, Some(&count));
+
+        if filtered.is_empty() {
+            let cy = (y + bottom) / 2.0 - m.px(60.0);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif_italic,
+                "No books match this filter.",
+                m.sp(36.0),
+                w / 2.0,
+                cy,
+                ink::muted(),
+            );
+            let bw = m.px(380.0);
+            self.button_secondary(
+                pixmap,
+                m,
+                (w - bw) / 2.0,
+                cy + m.px(44.0),
+                bw,
+                m.px(BUTTON_H),
+                "Show all books",
+                Some(Action::SetLibraryFilter(LibraryFilter::All)),
+            );
+            return;
+        }
+
+        // Shelf grid of bound covers.
+        let gap = m.px(32.0);
+        let min_cover = m.px(200.0);
+        let cols = (((max_w + gap) / (min_cover + gap)).floor() as usize).max(2);
+        let cover_w = (max_w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let cover_h = (cover_w * 1.36).round();
+        let ts = m.sp(26.0);
+        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0);
+        let row_h = cell_h + m.px(28.0);
+        let grid_top = y + m.px(16.0);
+        let pager_h = m.px(TAP_H);
+        let rows = (((bottom - grid_top - pager_h + m.px(28.0)) / row_h).floor() as usize).max(1);
+        let per_page = rows * cols;
+        let total_pages = filtered.len().div_ceil(per_page).max(1);
+        if self.state.library_page >= total_pages {
+            self.state.library_page = total_pages - 1;
+        }
+        let page = self.state.library_page;
+        let start = page * per_page;
+        let end = (start + per_page).min(filtered.len());
+
+        for (n, (idx, title, author, percent)) in filtered[start..end].iter().enumerate() {
+            let col = n % cols;
+            let row = n / cols;
+            let x = margin + col as f32 * (cover_w + gap);
+            let cy = grid_top + row as f32 * row_h;
+            self.cover(
+                pixmap,
+                m,
+                x,
+                cy,
+                cover_w,
+                cover_h,
+                title,
+                author,
+                CoverStyle::for_title(title),
+            );
+            let tb = cy + cover_h + m.px(12.0) + ts;
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif.clone(),
+                title,
+                ts,
+                x,
+                tb,
+                cover_w,
+                ink::ink(),
+            );
+            let py = tb + m.px(16.0);
+            if *percent >= 100 {
+                let fw = self.caps(
+                    pixmap,
+                    "Finished",
+                    m.sp(14.0),
+                    x,
+                    py + m.px(8.0),
+                    ink::muted(),
+                );
+                fill_circle(
+                    pixmap,
+                    x + fw + m.px(10.0),
+                    py + m.px(3.0),
+                    m.px(4.0),
+                    ink::ink(),
+                );
+            } else {
+                draw_hline(pixmap, x, py, x + cover_w, ink::wash(), m.px(4.0));
+                if *percent > 0 {
+                    draw_hline(
+                        pixmap,
+                        x,
+                        py,
+                        x + cover_w * (*percent as f32 / 100.0),
+                        ink::ink(),
+                        m.px(4.0),
+                    );
+                }
+            }
+            self.register_hit(x, cy, cover_w, cell_h, Action::OpenBook(*idx));
+        }
+
+        self.pager(
+            pixmap,
+            m,
+            bottom - pager_h,
+            page,
+            total_pages,
+            Action::LibraryPrevPage,
+            Action::LibraryNextPage,
+        );
+    }
+
+    fn draw_library_empty(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        bottom: f32,
+        is_color: bool,
+    ) {
+        let w = pixmap.width() as f32;
+        let margin = m.margin(w);
+        let cy = top + (bottom - top) * 0.30;
+        let gh = m.px(96.0);
+        self.brand_glyph(pixmap, w / 2.0, cy - gh, gh, is_color);
+        draw_text_centered(
+            pixmap,
+            &self.fonts.display,
+            "Your shelf is empty",
+            m.sp(60.0),
+            w / 2.0,
+            cy + m.px(110.0),
+            ink::ink(),
+        );
+        let y = self.centered_paragraph(
+            pixmap,
+            &self.fonts.serif_italic.clone(),
+            "Sync your books from Nostos, or connect this Kobo to a computer and copy EPUB or PDF files into Books.",
+            m.sp(32.0),
+            w - margin * 4.0,
+            cy + m.px(176.0),
+            m.px(46.0),
+            ink::muted(),
+        );
+        let bw = w - margin * 4.0;
+        let bx = margin * 2.0;
+        let bh = m.px(BUTTON_H);
+        let (label, action) = if self.state.nostos_connected {
+            ("Sync with Nostos", Action::OpenSync)
+        } else {
+            ("Connect to Nostos", Action::OpenPair)
+        };
+        let py = y + m.px(36.0);
+        self.button_primary(pixmap, m, bx, py, bw, bh, label, action);
+        self.button_secondary(
+            pixmap,
+            m,
+            bx,
+            py + bh + m.px(24.0),
+            bw,
+            bh,
+            "Connect to computer",
+            Some(Action::ConnectUsb),
+        );
+    }
+
+    // =====================================================================
+    // Topics: the index at the back of the book
+    // =====================================================================
+    pub(crate) fn draw_topics(&mut self, pixmap: &mut Pixmap, m: Metrics, _is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+
+        let mut y = self.running_head(pixmap, m, Head::Section("Topics"), HeadRight::Full);
+        let bottom = self.content_bottom(m, h, true);
+        self.bottom_nav(pixmap, m, Screen::Topics);
+
+        let mut tabs: Vec<(String, bool, Action)> = vec![(
+            "All".into(),
+            self.state.active_kind_filter.is_none(),
+            Action::FilterKind(None),
+        )];
+        for (i, k) in self.state.topic_kinds.iter().enumerate() {
+            tabs.push((
+                k.name.clone(),
+                self.state.active_kind_filter.as_deref() == Some(k.kind_id.as_str()),
+                Action::FilterKind(Some(i)),
+            ));
+        }
+        y = self.tabs(pixmap, m, y + m.px(8.0), &tabs, None);
+        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+
+        let topics: Vec<TopicRow> = self
+            .state
+            .filtered_topics("")
+            .into_iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.name.clone(),
+                    self.state
+                        .kind_name(t.kind_id.as_deref())
+                        .map(str::to_string),
+                    t.description.clone(),
+                    self.state.highlights_for_topic(&t.id),
+                )
+            })
+            .collect();
+
+        if topics.is_empty() {
+            let cy = (y + bottom) / 2.0 - m.px(40.0);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.display,
+                "No topics yet",
+                m.sp(52.0),
+                w / 2.0,
+                cy,
+                ink::ink(),
+            );
+            self.centered_paragraph(
+                pixmap,
+                &self.fonts.serif_italic.clone(),
+                "Your Nostos topics appear here after a sync. You can also make one while you highlight a passage.",
+                m.sp(30.0),
+                w - margin * 4.0,
+                cy + m.px(64.0),
+                m.px(44.0),
+                ink::muted(),
+            );
+            return;
+        }
+
+        let gutter = m.px(84.0);
+        let row_h = m.px(132.0);
+        let list_top = y + m.px(8.0);
+        let pager_h = m.px(TAP_H);
+        let per_page = (((bottom - list_top - pager_h) / row_h).floor() as usize).max(1);
+        let total_pages = topics.len().div_ceil(per_page).max(1);
+        if self.state.topics_page >= total_pages {
+            self.state.topics_page = total_pages - 1;
+        }
+        let page = self.state.topics_page;
+        let start = page * per_page;
+        let end = (start + per_page).min(topics.len());
+
+        let mut last_letter: Option<char> = None;
+        let mut ry = list_top;
+        for (tid, name, kind, desc, count) in &topics[start..end] {
+            let letter = name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().next().unwrap_or(c));
+            if letter != last_letter {
+                if let Some(l) = letter {
+                    draw_text(
+                        pixmap,
+                        &self.fonts.serif_italic,
+                        &l.to_string(),
+                        m.sp(60.0),
+                        margin,
+                        ry + m.px(66.0),
+                        ink::faint(),
+                    );
+                }
+                last_letter = letter;
+            }
+            let x = margin + gutter;
+            let rw = w - margin - x;
+            let ns = m.sp(40.0);
+            let has_desc = desc.as_deref().is_some_and(|d| !d.trim().is_empty());
+            let nb = if has_desc {
+                ry + m.px(58.0)
+            } else {
+                ry + row_h / 2.0 + ns * 0.32
+            };
+            let cs = m.sp(24.0);
+            let count_txt = count.to_string();
+            let cw = measure_text(&self.fonts.sans, &count_txt, cs);
+            let kw = kind
+                .as_deref()
+                .map(|k| self.caps_width(k, m.sp(16.0)) + m.px(20.0))
+                .unwrap_or(0.0);
+            let nw = self.text_fit(
+                pixmap,
+                &self.fonts.serif.clone(),
+                name,
+                ns,
+                x,
+                nb,
+                rw - cw - kw - m.px(24.0),
+                ink::ink(),
+            );
+            if let Some(k) = kind {
+                self.caps(pixmap, k, m.sp(16.0), x + nw + m.px(20.0), nb, ink::muted());
+            }
+            draw_text(
+                pixmap,
+                &self.fonts.sans,
+                &count_txt,
+                cs,
+                w - margin - cw,
+                nb,
+                ink::muted(),
+            );
+            if let Some(d) = desc.as_deref().filter(|d| !d.trim().is_empty()) {
+                self.text_fit(
+                    pixmap,
+                    &self.fonts.serif_italic.clone(),
+                    d,
+                    m.sp(28.0),
+                    x,
+                    ry + m.px(102.0),
+                    rw,
+                    ink::muted(),
+                );
+            }
+            draw_hline(
+                pixmap,
+                x,
+                ry + row_h - m.px(2.0),
+                w - margin,
+                ink::wash(),
+                m.px(2.0),
+            );
+            self.register_hit(
+                margin,
+                ry,
+                w - margin * 2.0,
+                row_h,
+                Action::OpenTopicDetail(tid.clone()),
+            );
+            ry += row_h;
+        }
+
+        self.pager(
+            pixmap,
+            m,
+            bottom - pager_h,
+            page,
+            total_pages,
+            Action::TopicsPrevPage,
+            Action::TopicsNextPage,
+        );
+    }
+
+    // =====================================================================
+    // Topic detail
+    // =====================================================================
+    pub(crate) fn draw_topic_detail(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Topics", Action::OpenTopics),
+            HeadRight::Battery,
+        );
+        let bottom = self.content_bottom(m, h, true);
+        self.bottom_nav(pixmap, m, Screen::TopicDetail);
+
+        let topic_id = self.state.selected_topic_id.clone().unwrap_or_default();
+        let topic = self.state.topics.iter().find(|t| t.id == topic_id).cloned();
+        let title = topic
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "Topic".into());
+        let kind = topic
+            .as_ref()
+            .and_then(|t| self.state.kind_name(t.kind_id.as_deref()))
+            .map(str::to_string);
+        let desc = topic.as_ref().and_then(|t| t.description.clone());
+
+        let entries: Vec<(usize, String, String, String, HighlightColour)> = self
+            .state
+            .highlights
+            .iter()
+            .enumerate()
+            .filter(|(_, hl)| hl.topic_ids.iter().any(|id| id == &topic_id))
+            .map(|(i, hl)| {
+                (
+                    i,
+                    self.state.book_title(&hl.book_id).to_string(),
+                    hl.selected_text.clone(),
+                    hl.note.clone(),
+                    hl.colour,
+                )
+            })
+            .collect();
+
+        let mut y = self.title_block(
+            pixmap,
+            m,
+            top,
+            kind.as_deref(),
+            &title,
+            true,
+            desc.as_deref().filter(|d| !d.trim().is_empty()),
+        );
+        let books: std::collections::BTreeSet<&str> =
+            entries.iter().map(|e| e.1.as_str()).collect();
+        let notes = entries.iter().filter(|e| !e.3.trim().is_empty()).count();
+        let plural = |n: usize, one: &str, many: &str| {
+            if n == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{n} {many}")
+            }
+        };
+        let meta = format!(
+            "{} · {} · {}",
+            plural(entries.len(), "passage", "passages"),
+            plural(books.len(), "book", "books"),
+            plural(notes, "margin note", "margin notes")
+        );
+        y += m.px(14.0) + m.sp(24.0);
+        draw_text(
+            pixmap,
+            &self.fonts.sans,
+            &meta,
+            m.sp(24.0),
+            margin,
+            y,
+            ink::muted(),
+        );
+        y += m.px(20.0);
+        y = self.double_rule(pixmap, m, y);
+
+        if entries.is_empty() {
+            let cy = (y + bottom) / 2.0;
+            self.centered_paragraph(
+                pixmap,
+                &self.fonts.serif_italic.clone(),
+                &format!(
+                    "No passages yet. Attach “{title}” to a highlight, or write [[{title}]] in a margin note."
+                ),
+                m.sp(32.0),
+                w - margin * 4.0,
+                cy - m.px(40.0),
+                m.px(46.0),
+                ink::muted(),
+            );
+            return;
+        }
+
+        let pager_h = m.px(TAP_H);
+        let est = m.px(400.0);
+        let per_page = (((bottom - y - pager_h) / est).floor() as usize).max(1);
+        let total_pages = entries.len().div_ceil(per_page).max(1);
+        if self.state.topic_detail_page >= total_pages {
+            self.state.topic_detail_page = total_pages - 1;
+        }
+        let page = self.state.topic_detail_page;
+        let start = page * per_page;
+        let end = (start + per_page).min(entries.len());
+        let limit = bottom - pager_h;
+        let count = end - start;
+        for (n, (idx, book, quote, note, pen)) in entries[start..end].iter().enumerate() {
+            let last = n + 1 == count;
+            y = self.passage(
+                pixmap,
+                m,
+                y,
+                limit,
+                book,
+                quote,
+                note,
+                &[],
+                *pen,
+                None,
+                Some("Open"),
+                is_color,
+                !last,
+                Action::OpenHighlight(*idx),
+            );
+            if y >= limit {
+                break;
+            }
+        }
+        let _ = max_w;
+        self.pager(
+            pixmap,
+            m,
+            bottom - pager_h,
+            page,
+            total_pages,
+            Action::TopicDetailPrevPage,
+            Action::TopicDetailNextPage,
+        );
+    }
+
+    /// One kept passage: small-caps source, quotation with its pen mark,
+    /// italic note and topic names. Returns the y below it.
+    #[allow(clippy::too_many_arguments)]
+    fn passage(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        limit: f32,
+        source: &str,
+        quote: &str,
+        note: &str,
+        topics: &[String],
+        pen: HighlightColour,
+        unsynced: Option<bool>,
+        link: Option<&str>,
+        is_color: bool,
+        divider: bool,
+        action: Action,
+    ) -> f32 {
+        let w = pixmap.width() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+        let mut y = top + m.px(36.0);
+        let ls = m.sp(20.0);
+        let link_w = link
+            .map(|l| measure_text(&self.fonts.sans_bold, l, m.sp(24.0)) + m.px(24.0))
+            .unwrap_or(0.0);
+        let src = truncate_to_width(
+            &self.fonts.sans_bold,
+            &source.to_uppercase(),
+            ls,
+            (max_w - link_w - m.px(40.0)) / 1.16,
+        );
+        y += ls;
+        self.caps(pixmap, &src, ls, margin, y, ink::ink());
+        if let Some(l) = link {
+            let lw = measure_text(&self.fonts.sans_bold, l, m.sp(24.0));
+            self.text_link(pixmap, m, l, w - margin - lw, y);
+        } else if unsynced == Some(true) {
+            fill_circle(
+                pixmap,
+                w - margin - m.px(6.0),
+                y - ls * 0.36,
+                m.px(6.0),
+                ink::ink(),
+            );
+        }
+
+        let qs = m.sp(34.0);
+        let line_h = qs * 1.42;
+        y += m.px(18.0);
+        for line in wrap_clamped(&self.fonts.serif, quote, qs, max_w, 4) {
+            if y + line_h > limit {
+                break;
+            }
+            y += line_h;
+            let lw = measure_text(&self.fonts.serif, &line, qs);
+            draw_pen_mark(pixmap, margin, y, lw, qs, pen, is_color, m.px(2.0));
+            draw_text(pixmap, &self.fonts.serif, &line, qs, margin, y, ink::ink());
+        }
+        if !note.trim().is_empty() {
+            let ns = m.sp(30.0);
+            y += m.px(10.0);
+            for line in wrap_clamped(&self.fonts.serif_italic, note, ns, max_w, 2) {
+                if y + ns * 1.4 > limit {
+                    break;
+                }
+                y += ns * 1.4;
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    &line,
+                    ns,
+                    margin,
+                    y,
+                    ink::muted(),
+                );
+            }
+        }
+        if !topics.is_empty() {
+            let ts = m.sp(22.0);
+            y += m.px(14.0) + ts;
+            self.text_fit(
+                pixmap,
+                &self.fonts.sans.clone(),
+                &topics.join(" · "),
+                ts,
+                margin,
+                y,
+                max_w,
+                ink::muted(),
+            );
+        }
+        y += m.px(32.0);
+        if divider {
+            draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+        }
+        self.register_hit(margin, top, max_w, y - top, action);
+        y
+    }
+
+    // =====================================================================
+    // Notes: a commonplace book of everything kept
+    // =====================================================================
+    pub(crate) fn draw_notes(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+
+        let mut y = self.running_head(pixmap, m, Head::Section("Notes"), HeadRight::Full);
+        let bottom = self.content_bottom(m, h, true);
+        self.bottom_nav(pixmap, m, Screen::Notes);
+
+        let current = self.state.notes_filter;
+        let tabs: Vec<(String, bool, Action)> = [
+            (NotesFilter::All, "All"),
+            (NotesFilter::WithNotes, "With notes"),
+            (NotesFilter::Unsynced, "Not synced"),
+        ]
+        .into_iter()
+        .map(|(f, l)| (l.to_string(), current == f, Action::SetNotesFilter(f)))
+        .collect();
+        let indices = self.state.filtered_notes();
+        let count = match indices.len() {
+            1 => "1 passage".to_string(),
+            n => format!("{n} passages"),
+        };
+        y = self.tabs(pixmap, m, y + m.px(8.0), &tabs, Some(&count));
+        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+
+        if indices.is_empty() {
+            let cy = (y + bottom) / 2.0 - m.px(40.0);
+            let (title, body) = match current {
+                NotesFilter::Unsynced => (
+                    "All synced",
+                    "Every highlight and note on this Kobo is already in Nostos.",
+                ),
+                NotesFilter::WithNotes => (
+                    "No margin notes yet",
+                    "Tap a highlight while reading and choose Add a note.",
+                ),
+                NotesFilter::All => (
+                    "Nothing kept yet",
+                    "Press and hold a paragraph while reading to highlight it. It appears here.",
+                ),
+            };
+            draw_text_centered(
+                pixmap,
+                &self.fonts.display,
+                title,
+                m.sp(52.0),
+                w / 2.0,
+                cy,
+                ink::ink(),
+            );
+            self.centered_paragraph(
+                pixmap,
+                &self.fonts.serif_italic.clone(),
+                body,
+                m.sp(30.0),
+                w - margin * 4.0,
+                cy + m.px(64.0),
+                m.px(44.0),
+                ink::muted(),
+            );
+            return;
+        }
+
+        let pager_h = m.px(TAP_H);
+        let est = m.px(330.0);
+        let per_page = (((bottom - y - pager_h) / est).floor() as usize).max(1);
+        let total_pages = indices.len().div_ceil(per_page).max(1);
+        if self.state.notes_page >= total_pages {
+            self.state.notes_page = total_pages - 1;
+        }
+        let page = self.state.notes_page;
+        let start = page * per_page;
+        let end = (start + per_page).min(indices.len());
+        let limit = bottom - pager_h;
+        let entries: Vec<_> = indices[start..end]
+            .iter()
+            .filter_map(|&i| self.state.highlights.get(i).map(|hl| (i, hl.clone())))
+            .collect();
+        let count = entries.len();
+        for (n, (idx, hl)) in entries.into_iter().enumerate() {
+            let topics: Vec<String> = hl
+                .topic_ids
+                .iter()
+                .filter_map(|t| self.state.topic_name(t).map(str::to_string))
+                .collect();
+            let source = self.state.book_title(&hl.book_id).to_string();
+            y = self.passage(
+                pixmap,
+                m,
+                y,
+                limit,
+                &source,
+                &hl.selected_text,
+                &hl.note,
+                &topics,
+                hl.colour,
+                Some(!hl.synced),
+                None,
+                is_color,
+                n + 1 < count,
+                Action::OpenHighlight(idx),
+            );
+            if y >= limit {
+                break;
+            }
+        }
+        self.pager(
+            pixmap,
+            m,
+            bottom - pager_h,
+            page,
+            total_pages,
+            Action::NotesPrevPage,
+            Action::NotesNextPage,
+        );
+    }
+
+    // =====================================================================
+    // Reader
+    // =====================================================================
+    pub(crate) fn draw_reader(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        dpi: u16,
+        is_color: bool,
+    ) {
+        let Some(book) = self.state.active_book().cloned() else {
+            self.draw_library(pixmap, m, is_color);
+            return;
+        };
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let scaled_typo = self.state.typography.scaled_for_dpi(dpi);
+        let margin = scaled_typo.margin_px as f32;
+        let max_w = w - margin * 2.0;
+
+        let active_hl = self
+            .state
+            .active_highlight_index
+            .and_then(|i| self.state.highlights.get(i))
+            .cloned();
+
+        // Quiet running head: book left, chapter right.
+        let hs = m.sp(18.0);
+        let head_base = m.px(60.0);
+        let half = max_w * 0.46 / 1.16;
+        let title_caps =
+            truncate_to_width(&self.fonts.sans_bold, &book.title.to_uppercase(), hs, half);
+        self.caps(pixmap, &title_caps, hs, margin, head_base, ink::faint());
+        let chap_caps = truncate_to_width(
+            &self.fonts.sans_bold,
+            &book.chapter_title.to_uppercase(),
+            hs,
+            half,
+        );
+        let chw = self.caps_width(&chap_caps, hs);
+        self.caps(
+            pixmap,
+            &chap_caps,
+            hs,
+            w - margin - chw,
+            head_base,
+            ink::faint(),
+        );
+
+        let sheet_h = m.px(620.0);
+
+        // Tap zones: top 10% overlay, left 22% back, right 78% forward.
+        self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
+        if self.state.annotation_sheet_open {
+            self.register_hit(
+                0.0,
+                h * 0.10,
+                w,
+                (h - sheet_h - h * 0.10).max(m.px(80.0)),
+                Action::CloseAnnotationSheet,
+            );
+        } else {
+            self.register_hit(0.0, h * 0.10, w * 0.22, h * 0.72, Action::PrevPage);
+            self.register_hit(w * 0.22, h * 0.10, w * 0.78, h * 0.72, Action::NextPage);
+        }
+
+        let body_font = match scaled_typo.typeface {
+            Typeface::Serif => self.fonts.serif.clone(),
+            Typeface::Sans => self.fonts.sans.clone(),
+        };
+        let font_size = scaled_typo.font_size_px;
+        let line_h = font_size * scaled_typo.line_height;
+        let remote_banner_pct = if !self.state.annotation_sheet_open {
+            self.state.should_show_remote_progress_banner()
+        } else {
+            None
+        };
+        let footer_top = h - m.px(112.0);
+        let bottom_limit = if self.state.annotation_sheet_open {
+            h - sheet_h - m.px(32.0)
+        } else if remote_banner_pct.is_some() {
+            footer_top - m.px(136.0)
+        } else {
+            footer_top - m.px(8.0)
+        };
+
+        let mut y = m.px(150.0);
+        let page_paragraphs = book
+            .active_page()
+            .map(|p| p.paragraphs.clone())
+            .unwrap_or_default();
+
+        for pp in &page_paragraphs {
+            if y > bottom_limit {
+                break;
+            }
+            let para_start_y = y - font_size * 0.85;
+            let lines = wrap_text(&body_font, &pp.text, font_size, max_w);
+            let hl_match = self
+                .state
+                .highlights
+                .iter()
+                .enumerate()
+                .find(|(_, hl)| hl.book_id == book.id && hl.paragraph_index == pp.paragraph_index)
+                .map(|(i, hl)| (i, hl.colour));
+
+            for line in &lines {
+                if y > bottom_limit {
+                    break;
+                }
+                if let Some((_, pen)) = hl_match {
+                    let lw = measure_text(&body_font, line, font_size);
+                    draw_pen_mark(pixmap, margin, y, lw, font_size, pen, is_color, m.px(2.0));
+                }
+                draw_text(pixmap, &body_font, line, font_size, margin, y, ink::ink());
+                y += line_h;
+            }
+
+            let para_h = (y - para_start_y).max(line_h);
+            self.paragraph_zones.push((
+                Rect {
+                    x: margin.max(0.0) as u32,
+                    y: para_start_y.max(0.0) as u32,
+                    width: max_w.max(1.0) as u32,
+                    height: para_h as u32,
+                },
+                pp.paragraph_index,
+            ));
+
+            if let Some((hl_idx, _)) = hl_match {
+                if !self.reader_has_modal() {
+                    self.register_hit(
+                        margin,
+                        para_start_y,
+                        max_w,
+                        para_h,
+                        Action::OpenHighlight(hl_idx),
+                    );
+                }
+            }
+            y += font_size * 0.52;
+        }
+
+        if let Some(remote_pct) = remote_banner_pct {
+            let bh = m.px(104.0);
+            let by = footer_top - m.px(120.0);
+            fill_rect(pixmap, margin, by, max_w, bh, ink::paper());
+            stroke_rect(pixmap, margin, by, max_w, bh, ink::ink(), m.px(2.0));
+            let ts = m.sp(30.0);
+            let base = by + bh / 2.0 + ts * 0.32;
+            let dismiss = "Dismiss";
+            let jump = "Jump there";
+            let dw = measure_text(&self.fonts.sans_bold, dismiss, m.sp(24.0));
+            let jw = measure_text(&self.fonts.sans_bold, jump, m.sp(24.0));
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif_italic.clone(),
+                &format!("Nostos has you at {remote_pct}%."),
+                ts,
+                margin + m.px(24.0),
+                base,
+                max_w - dw - jw - m.px(112.0),
+                ink::ink(),
+            );
+            let dx = margin + max_w - m.px(24.0) - dw;
+            let jx = dx - m.px(36.0) - jw;
+            self.text_link(pixmap, m, jump, jx, base);
+            draw_text(
+                pixmap,
+                &self.fonts.sans_bold,
+                dismiss,
+                m.sp(24.0),
+                dx,
+                base,
+                ink::muted(),
+            );
+            self.register_hit(
+                margin,
+                by,
+                dx - margin - m.px(18.0),
+                bh,
+                Action::JumpToRemoteProgress,
+            );
+            self.register_hit(
+                dx - m.px(18.0),
+                by,
+                margin + max_w - dx + m.px(18.0),
+                bh,
+                Action::DismissRemoteProgress,
+            );
+        }
+
+        // Footer: progress rule with your place, page and percent.
+        if !self.state.annotation_sheet_open {
+            let fy = footer_top + m.px(40.0);
+            self.progress_rule(
+                pixmap,
+                m,
+                margin,
+                fy,
+                max_w,
+                book.percent,
+                ink::ink(),
+                ink::wash(),
+            );
+            let fs = m.sp(18.0);
+            let fb = fy + m.px(46.0);
+            let page = format!("p. {} of {}", book.current_page + 1, book.total_pages);
+            self.caps(pixmap, &page, fs, margin, fb, ink::faint());
+            let pct = format!("{}%", book.percent);
+            let pw = self.caps_width(&pct, fs);
+            self.caps(pixmap, &pct, fs, w - margin - pw, fb, ink::faint());
+        }
+
+        if self.state.reader_overlay_open {
+            self.draw_reader_overlay(pixmap, m, &book, is_color);
+        }
+
+        if self.state.annotation_sheet_open {
+            if let Some(hl) = active_hl {
+                self.draw_annotation_sheet(pixmap, m, &book.id, &hl, sheet_h, is_color);
+            }
+        }
+    }
+
+    fn draw_reader_overlay(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        book: &ruelle_core::Book,
+        is_color: bool,
+    ) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let bar_h = m.px(HEAD_BAR);
+        fill_rect(pixmap, 0.0, 0.0, w, bar_h, ink::paper());
+        draw_hline(pixmap, 0.0, bar_h - m.px(4.0), w, ink::ink(), m.px(4.0));
+
+        let ls = m.sp(22.0);
+        let base = bar_h / 2.0 + ls * 0.36;
+        draw_chevron(
+            pixmap,
+            margin + m.px(8.0),
+            bar_h / 2.0,
+            m.px(22.0),
+            true,
+            ink::ink(),
+            m.px(4.0),
+        );
+        let lw = self.caps(pixmap, "Library", ls, margin + m.px(32.0), base, ink::ink());
+        self.register_hit(
+            0.0,
+            0.0,
+            margin + m.px(72.0) + lw,
+            bar_h,
+            Action::OpenLibrary,
+        );
+
+        let items = [
+            (
+                "Type & light",
+                Action::ToggleTypography,
+                self.state.typography_sheet_open,
+            ),
+            (
+                "Highlights",
+                Action::ToggleHighlightsPanel,
+                self.state.highlights_panel_open,
+            ),
+            ("Contents", Action::ToggleToc, self.state.toc_open),
+        ];
+        let mut rx = w - margin;
+        let gap = m.px(40.0);
+        for (label, action, active) in items {
+            let tw = self.caps_width(label, ls);
+            let x = rx - tw;
+            self.caps(
+                pixmap,
+                label,
+                ls,
+                x,
+                base,
+                if active { ink::ink() } else { ink::muted() },
+            );
+            if active {
+                fill_rect(pixmap, x, base + m.px(12.0), tw, m.px(4.0), ink::ink());
+            }
+            self.register_hit(x - gap / 2.0, 0.0, tw + gap, bar_h, action);
+            rx = x - gap;
+        }
+
+        let panel_top = bar_h + m.px(24.0);
+        let pw = w - margin * 2.0;
+        if self.state.highlights_panel_open || self.state.toc_open {
+            fill_rect(pixmap, 0.0, bar_h, w, panel_top - bar_h, ink::paper());
+        }
+
+        if self.state.highlights_panel_open {
+            let count = self
+                .state
+                .highlights
+                .iter()
+                .filter(|hl| hl.book_id == book.id)
+                .count();
+            let rows_h = if count == 0 {
+                m.px(260.0)
+            } else {
+                count as f32 * m.px(140.0)
+            };
+            let ph = (m.px(156.0) + rows_h).min((h * 0.66).round());
+            fill_rect(pixmap, margin, panel_top, pw, ph, ink::paper());
+            stroke_rect(pixmap, margin, panel_top, pw, ph, ink::ink(), m.px(4.0));
+            let inner = margin + m.px(36.0);
+            let iw = pw - m.px(72.0);
+            let ts = m.sp(52.0);
+            draw_text(
+                pixmap,
+                &self.fonts.display,
+                "Highlights",
+                ts,
+                inner,
+                panel_top + m.px(92.0),
+                ink::ink(),
+            );
+            let mut y = panel_top + m.px(122.0);
+            draw_hline(pixmap, inner, y, inner + iw, ink::ink(), m.px(4.0));
+            draw_hline(
+                pixmap,
+                inner,
+                y + m.px(8.0),
+                inner + iw,
+                ink::ink(),
+                m.px(2.0),
+            );
+            y += m.px(10.0);
+
+            let items: Vec<(usize, HighlightColour, String, String)> = self
+                .state
+                .highlights
+                .iter()
+                .enumerate()
+                .filter(|(_, hl)| hl.book_id == book.id)
+                .map(|(i, hl)| (i, hl.colour, hl.selected_text.clone(), hl.note.clone()))
+                .collect();
+            if items.is_empty() {
+                let cy = panel_top + ph * 0.5;
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    "No highlights in this book yet.",
+                    m.sp(34.0),
+                    w / 2.0,
+                    cy,
+                    ink::muted(),
+                );
+                for (i, line) in wrap_text(
+                    &self.fonts.serif,
+                    "Press and hold a paragraph to highlight it.",
+                    m.sp(30.0),
+                    iw,
+                )
+                .iter()
+                .enumerate()
+                {
+                    draw_text_centered(
+                        pixmap,
+                        &self.fonts.serif,
+                        line,
+                        m.sp(30.0),
+                        w / 2.0,
+                        cy + m.px(56.0) + i as f32 * m.px(42.0),
+                        ink::muted(),
+                    );
+                }
+            } else {
+                let row_h = m.px(140.0);
+                for (idx, pen, quote, note) in items {
+                    if y + row_h > panel_top + ph - m.px(16.0) {
+                        break;
+                    }
+                    let qs = m.sp(32.0);
+                    let q = truncate_to_width(&self.fonts.serif, &quote, qs, iw);
+                    let qb = y + m.px(58.0);
+                    let qw = measure_text(&self.fonts.serif, &q, qs);
+                    draw_pen_mark(pixmap, inner, qb, qw, qs, pen, is_color, m.px(2.0));
+                    draw_text(pixmap, &self.fonts.serif, &q, qs, inner, qb, ink::ink());
+                    let meta = if note.trim().is_empty() {
+                        "Tap to add a note or topic".to_string()
+                    } else {
+                        note
+                    };
+                    self.text_fit(
+                        pixmap,
+                        &self.fonts.serif_italic.clone(),
+                        &meta,
+                        m.sp(28.0),
+                        inner,
+                        y + m.px(108.0),
+                        iw,
+                        ink::muted(),
+                    );
+                    draw_hline(
+                        pixmap,
+                        inner,
+                        y + row_h - m.px(2.0),
+                        inner + iw,
+                        ink::wash(),
+                        m.px(2.0),
+                    );
+                    self.register_hit(margin, y, pw, row_h, Action::OpenHighlight(idx));
+                    y += row_h;
+                }
+            }
+        }
+
+        if self.state.toc_open {
+            let rows_h = book.document.toc.len().max(1) as f32 * m.px(96.0);
+            let ph = (m.px(156.0) + rows_h).min((h * 0.62).round());
+            fill_rect(pixmap, margin, panel_top, pw, ph, ink::paper());
+            stroke_rect(pixmap, margin, panel_top, pw, ph, ink::ink(), m.px(4.0));
+            let inner = margin + m.px(36.0);
+            let iw = pw - m.px(72.0);
+            draw_text(
+                pixmap,
+                &self.fonts.display,
+                "Contents",
+                m.sp(52.0),
+                inner,
+                panel_top + m.px(92.0),
+                ink::ink(),
+            );
+            let mut y = panel_top + m.px(122.0);
+            draw_hline(pixmap, inner, y, inner + iw, ink::ink(), m.px(4.0));
+            draw_hline(
+                pixmap,
+                inner,
+                y + m.px(8.0),
+                inner + iw,
+                ink::ink(),
+                m.px(2.0),
+            );
+            y += m.px(10.0);
+            let row_h = m.px(96.0);
+            for (n, entry) in book.document.toc.iter().enumerate() {
+                if y + row_h > panel_top + ph - m.px(16.0) {
+                    break;
+                }
+                let base = y + row_h / 2.0 + m.sp(34.0) * 0.32;
+                let current = entry.title == book.chapter_title;
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    &roman(n + 1),
+                    m.sp(28.0),
+                    inner,
+                    base,
+                    ink::faint(),
+                );
+                let font = if current {
+                    self.fonts.display.clone()
+                } else {
+                    self.fonts.serif.clone()
+                };
+                let tw = self.text_fit(
+                    pixmap,
+                    &font,
+                    &entry.title,
+                    m.sp(34.0),
+                    inner + m.px(72.0),
+                    base,
+                    iw - m.px(110.0),
+                    ink::ink(),
+                );
+                if current {
+                    fill_circle(
+                        pixmap,
+                        inner + m.px(72.0) + tw + m.px(14.0),
+                        base - m.px(6.0),
+                        m.px(6.0),
+                        ink::ink(),
+                    );
+                }
+                draw_hline(
+                    pixmap,
+                    inner,
+                    y + row_h - m.px(2.0),
+                    inner + iw,
+                    ink::wash(),
+                    m.px(2.0),
+                );
+                self.register_hit(
+                    margin,
+                    y,
+                    pw,
+                    row_h,
+                    Action::JumpToChapter(entry.chapter_index),
+                );
+                y += row_h;
+            }
+        }
+
+        if self.state.typography_sheet_open {
+            let sh = m.px(470.0);
+            let sy = h - sh;
+            fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
+            draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+            draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+            let mut y = sy + m.px(60.0);
+            self.caps(pixmap, "Type & light", m.sp(20.0), margin, y, ink::ink());
+            y += m.px(28.0);
+            let typo = self.state.typography.clone();
+            let gap = m.px(32.0);
+            let col = (pw - gap) / 2.0;
+            self.stepper(
+                pixmap,
+                m,
+                margin,
+                y,
+                col,
+                &format!("{}", typo.font_size_px.round() as i32),
+                "Size",
+                Action::FontSmaller,
+                Action::FontLarger,
+            );
+            let face = match typo.typeface {
+                Typeface::Serif => "Newsreader",
+                Typeface::Sans => "Hanken",
+            };
+            self.button_secondary(
+                pixmap,
+                m,
+                margin + col + gap,
+                y,
+                col,
+                m.px(TAP_H),
+                face,
+                Some(Action::ToggleTypeface),
+            );
+            y += m.px(TAP_H) + m.px(24.0);
+            self.button_secondary(
+                pixmap,
+                m,
+                margin,
+                y,
+                col,
+                m.px(TAP_H),
+                "Margins",
+                Some(Action::CycleMargin),
+            );
+            self.button_secondary(
+                pixmap,
+                m,
+                margin + col + gap,
+                y,
+                col,
+                m.px(TAP_H),
+                "Line spacing",
+                Some(Action::CycleLineHeight),
+            );
+            y += m.px(TAP_H) + m.px(36.0);
+            let light = format!("{}%", self.state.frontlight_percent);
+            let warm = format!("{}%", self.state.warmth_percent);
+            self.stepper(
+                pixmap,
+                m,
+                margin,
+                y,
+                col,
+                &light,
+                "Light",
+                Action::FrontlightDelta(-10),
+                Action::FrontlightDelta(10),
+            );
+            self.stepper(
+                pixmap,
+                m,
+                margin + col + gap,
+                y,
+                col,
+                &warm,
+                "Warmth",
+                Action::WarmthDelta(-10),
+                Action::WarmthDelta(10),
+            );
+        }
+    }
+
+    fn draw_annotation_sheet(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        book_id: &str,
+        hl: &ruelle_core::Highlight,
+        sheet_h: f32,
+        is_color: bool,
+    ) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+        let sy = h - sheet_h;
+        fill_rect(pixmap, 0.0, sy, w, sheet_h, ink::paper());
+        draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+
+        // Header: label + sync state.
+        let mut y = sy + m.px(56.0);
+        self.caps(pixmap, "Highlight", m.sp(20.0), margin, y, ink::ink());
+        let status = if hl.synced {
+            "In Nostos"
+        } else {
+            "Saved on this Kobo · syncs next time"
+        };
+        let ss = m.sp(26.0);
+        let sw = measure_text(&self.fonts.serif_italic, status, ss);
+        let dot_w = if hl.synced { 0.0 } else { m.px(22.0) };
+        draw_text(
+            pixmap,
+            &self.fonts.serif_italic,
+            status,
+            ss,
+            w - margin - sw - dot_w,
+            y,
+            ink::muted(),
+        );
+        if !hl.synced {
+            fill_circle(
+                pixmap,
+                w - margin - m.px(5.0),
+                y - ss * 0.3,
+                m.px(5.0),
+                ink::ink(),
+            );
+        }
+
+        // Pens.
+        y += m.px(28.0);
+        let gap = m.px(16.0);
+        let pen_w = (max_w - gap * 3.0) / 4.0;
+        let pen_h = m.px(BUTTON_H);
+        for (i, pen) in HighlightColour::ALL.into_iter().enumerate() {
+            let x = margin + i as f32 * (pen_w + gap);
+            let selected = hl.colour == pen;
+            if selected {
+                stroke_rect(pixmap, x, y, pen_w, pen_h, ink::ink(), m.px(4.0));
+                fill_circle(
+                    pixmap,
+                    x + pen_w - m.px(16.0),
+                    y + m.px(16.0),
+                    m.px(6.0),
+                    ink::ink(),
+                );
+            } else {
+                stroke_rect(pixmap, x, y, pen_w, pen_h, ink::rule(), m.px(2.0));
+            }
+            let ls = m.sp(32.0);
+            let label = pen.label();
+            let lw = measure_text(&self.fonts.serif, label, ls);
+            let lx = x + (pen_w - lw) / 2.0;
+            let base = y + pen_h / 2.0 + ls * 0.28;
+            draw_pen_mark(pixmap, lx, base, lw, ls, pen, is_color, m.px(2.0));
+            draw_text(pixmap, &self.fonts.serif, label, ls, lx, base, ink::ink());
+            self.register_hit(x, y, pen_w, pen_h, Action::SelectPen(pen));
+        }
+        y += pen_h + m.px(24.0);
+
+        // Topics: attached chips, suggestions from this book, + Topic.
+        let tl = m.sp(20.0);
+        let chip_h = m.px(72.0);
+        let label_w = self.caps(
+            pixmap,
+            "Topics",
+            tl,
+            margin,
+            y + chip_h / 2.0 + tl * 0.36,
+            ink::muted(),
+        );
+        let add_label = "+ Topic";
+        let add_w = measure_text(&self.fonts.sans_bold, add_label, m.sp(26.0)) + m.px(24.0);
+        let mut cx = margin + label_w + m.px(20.0);
+        let limit = w - margin - add_w - m.px(12.0);
+        let attached: Vec<(String, String, Option<String>)> = hl
+            .topic_ids
+            .iter()
+            .filter_map(|tid| {
+                self.state.topics.iter().find(|t| &t.id == tid).map(|t| {
+                    (
+                        t.id.clone(),
+                        t.name.clone(),
+                        self.state
+                            .kind_name(t.kind_id.as_deref())
+                            .map(str::to_string),
+                    )
+                })
+            })
+            .collect();
+        let mut suggestions: Vec<(String, String)> = Vec::new();
+        for other in self
+            .state
+            .highlights
+            .iter()
+            .filter(|o| o.book_id == book_id && o.id != hl.id)
+        {
+            for tid in &other.topic_ids {
+                if !hl.topic_ids.contains(tid) && !suggestions.iter().any(|(id, _)| id == tid) {
+                    if let Some(name) = self.state.topic_name(tid) {
+                        suggestions.push((tid.clone(), name.to_string()));
+                    }
+                }
+            }
+        }
+        for (tid, name, kind) in attached {
+            let cw = self.chip_width(m, &name, kind.as_deref());
+            if cx + cw > limit {
+                break;
+            }
+            cx += self.chip(
+                pixmap,
+                m,
+                cx,
+                y,
+                &name,
+                kind.as_deref(),
+                true,
+                Action::ToggleTopicOnActive(tid),
+            ) + m.px(12.0);
+        }
+        for (tid, name) in suggestions.into_iter().take(3) {
+            let cw = self.chip_width(m, &name, None);
+            if cx + cw > limit {
+                break;
+            }
+            cx += self.chip(
+                pixmap,
+                m,
+                cx,
+                y,
+                &name,
+                None,
+                false,
+                Action::ToggleTopicOnActive(tid),
+            ) + m.px(12.0);
+        }
+        let ax = w - margin - add_w;
+        draw_text(
+            pixmap,
+            &self.fonts.sans_bold,
+            add_label,
+            m.sp(26.0),
+            ax + m.px(12.0),
+            y + chip_h / 2.0 + m.sp(26.0) * 0.36,
+            ink::ink(),
+        );
+        self.register_hit(
+            ax - m.px(12.0),
+            y,
+            add_w + m.px(12.0),
+            chip_h,
+            Action::OpenTopicPicker,
+        );
+        y += chip_h + m.px(24.0);
+
+        // Margin note preview.
+        let note_h = m.px(156.0);
+        fill_rect(pixmap, margin, y, max_w, note_h, ink::quiet());
+        let nx = margin + m.px(28.0);
+        self.caps(
+            pixmap,
+            "Margin note",
+            m.sp(18.0),
+            nx,
+            y + m.px(44.0),
+            ink::muted(),
+        );
+        let ns = m.sp(32.0);
+        if hl.note.trim().is_empty() {
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                "Add a note…",
+                ns,
+                nx,
+                y + m.px(100.0),
+                ink::faint(),
+            );
+        } else {
+            for (i, line) in wrap_clamped(
+                &self.fonts.serif_italic,
+                &hl.note,
+                ns,
+                max_w - m.px(56.0),
+                2,
+            )
+            .iter()
+            .enumerate()
+            {
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    line,
+                    ns,
+                    nx,
+                    y + m.px(96.0) + i as f32 * ns * 1.3,
+                    ink::ink(),
+                );
+            }
+        }
+        self.register_hit(margin, y, max_w, note_h, Action::OpenNoteComposer);
+        y += note_h + m.px(24.0);
+
+        // Actions.
+        let bh = m.px(TAP_H);
+        let done_w = m.px(220.0);
+        self.button_primary(
+            pixmap,
+            m,
+            w - margin - done_w,
+            y,
+            done_w,
+            bh,
+            "Done",
+            Action::CloseAnnotationSheet,
+        );
+        let del = "Delete highlight";
+        let base = y + bh / 2.0 + m.sp(24.0) * 0.36;
+        let dw = self.text_link(pixmap, m, del, margin, base);
+        self.register_hit(
+            margin,
+            y,
+            dw + m.px(24.0),
+            bh,
+            Action::DeleteActiveHighlight,
+        );
+    }
+
+    // =====================================================================
+    // Topic picker
+    // =====================================================================
+    pub(crate) fn draw_topic_picker(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Back to book", Action::CloseTopicPicker),
+            HeadRight::Link("Done", Action::CloseTopicPicker),
+        );
+        let mut y = top + m.px(48.0);
+        self.caps(pixmap, "Attach topics", m.sp(20.0), margin, y, ink::muted());
+        y += m.px(8.0);
+        let query = self.state.topic_search_query.clone();
+        y = self.input_line(pixmap, m, y, &query, "Find or create a topic…", true);
+
+        let attached: Vec<String> = self
+            .state
+            .active_highlight_index
+            .and_then(|i| self.state.highlights.get(i))
+            .map(|h| h.topic_ids.clone())
+            .unwrap_or_default();
+        let matches: Vec<(String, String, Option<String>)> = self
+            .state
+            .filtered_topics(&query)
+            .into_iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.name.clone(),
+                    self.state
+                        .kind_name(t.kind_id.as_deref())
+                        .map(str::to_string),
+                )
+            })
+            .collect();
+        let kbd_top = h - m.keyboard_h();
+
+        let exact_exists = !query.trim().is_empty()
+            && self
+                .state
+                .topics
+                .iter()
+                .any(|t| t.normalized_name == normalize_topic_name(&query));
+        if !query.trim().is_empty() && !exact_exists {
+            y += m.px(20.0);
+            let row_h = m.px(TAP_H);
+            let cs = m.sp(34.0);
+            let label = format!("+ Create “{}”", query.trim());
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif.clone(),
+                &label,
+                cs,
+                margin,
+                y + row_h / 2.0 + cs * 0.32,
+                max_w,
+                ink::ink(),
+            );
+            self.register_hit(margin, y, max_w, row_h, Action::CreateSearchedTopic(None));
+            y += row_h;
+            let kinds: Vec<(String, String)> = self
+                .state
+                .topic_kinds
+                .iter()
+                .map(|k| (k.kind_id.clone(), k.name.clone()))
+                .collect();
+            let mut kx = margin;
+            for (kid, name) in kinds {
+                let cw = self.chip_width(m, &name, None);
+                if kx + cw > w - margin {
+                    break;
+                }
+                kx += self.chip(
+                    pixmap,
+                    m,
+                    kx,
+                    y,
+                    &name,
+                    None,
+                    false,
+                    Action::CreateSearchedTopic(Some(kid)),
+                ) + m.px(12.0);
+            }
+            y += m.px(72.0) + m.px(20.0);
+            draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+        }
+
+        let row_h = m.px(96.0);
+        for (tid, name, kind) in matches {
+            if y + row_h > kbd_top - m.px(8.0) {
+                break;
+            }
+            let checked = attached.iter().any(|id| id == &tid);
+            let bx = m.px(40.0);
+            let by = y + (row_h - bx) / 2.0;
+            if checked {
+                fill_rect(pixmap, margin, by, bx, bx, ink::ink());
+                fill_circle(
+                    pixmap,
+                    margin + bx / 2.0,
+                    by + bx / 2.0,
+                    m.px(6.0),
+                    ink::paper(),
+                );
+            } else {
+                stroke_rect(pixmap, margin, by, bx, bx, ink::ink(), m.px(2.0));
+            }
+            let ns = m.sp(36.0);
+            let kw = kind
+                .as_deref()
+                .map(|k| self.caps_width(k, m.sp(16.0)))
+                .unwrap_or(0.0);
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif.clone(),
+                &name,
+                ns,
+                margin + bx + m.px(24.0),
+                y + row_h / 2.0 + ns * 0.32,
+                max_w - bx - kw - m.px(56.0),
+                ink::ink(),
+            );
+            if let Some(k) = kind {
+                self.caps(
+                    pixmap,
+                    &k,
+                    m.sp(16.0),
+                    w - margin - kw,
+                    y + row_h / 2.0 + m.px(6.0),
+                    ink::muted(),
+                );
+            }
+            draw_hline(
+                pixmap,
+                margin,
+                y + row_h - m.px(2.0),
+                w - margin,
+                ink::wash(),
+                m.px(2.0),
+            );
+            self.register_hit(margin, y, max_w, row_h, Action::ToggleTopicOnActive(tid));
+            y += row_h;
+        }
+
+        self.draw_eink_keyboard(pixmap, kbd_top, m, is_color, false);
+    }
+
+    // =====================================================================
+    // Margin note composer
+    // =====================================================================
+    pub(crate) fn draw_note_composer(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+
+        // Head: Cancel · MARGIN NOTE · Save
+        let head_h = m.px(112.0);
+        let mid = m.px(56.0);
+        let cs = m.sp(26.0);
+        draw_text(
+            pixmap,
+            &self.fonts.sans_bold,
+            "Cancel",
+            cs,
+            margin,
+            mid + cs * 0.36,
+            ink::muted(),
+        );
+        let cw = measure_text(&self.fonts.sans_bold, "Cancel", cs);
+        self.register_hit(
+            0.0,
+            0.0,
+            margin + cw + m.px(40.0),
+            head_h,
+            Action::CancelNote,
+        );
+        let lw = self.caps_width("Margin note", m.sp(22.0));
+        self.caps(
+            pixmap,
+            "Margin note",
+            m.sp(22.0),
+            w / 2.0 - lw / 2.0,
+            mid + m.sp(22.0) * 0.36,
+            ink::ink(),
+        );
+        let save_w = m.px(176.0);
+        self.button_primary(
+            pixmap,
+            m,
+            w - margin - save_w,
+            mid - m.px(38.0),
+            save_w,
+            m.px(76.0),
+            "Save",
+            Action::CommitNote,
+        );
+        draw_hline(pixmap, 0.0, head_h - m.px(2.0), w, ink::ink(), m.px(2.0));
+
+        let mut y = head_h + m.px(28.0);
+        if let Some(hl) = self
+            .state
+            .active_highlight_index
+            .and_then(|i| self.state.highlights.get(i))
+            .cloned()
+        {
+            let src = self.state.book_title(&hl.book_id).to_uppercase();
+            y += m.sp(18.0);
+            let src = truncate_to_width(&self.fonts.sans_bold, &src, m.sp(18.0), max_w / 1.16);
+            self.caps(pixmap, &src, m.sp(18.0), margin, y, ink::muted());
+            let qs = m.sp(30.0);
+            for line in wrap_clamped(&self.fonts.serif, &hl.selected_text, qs, max_w, 2) {
+                y += qs * 1.4;
+                let lw = measure_text(&self.fonts.serif, &line, qs);
+                draw_pen_mark(pixmap, margin, y, lw, qs, hl.colour, is_color, m.px(2.0));
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif,
+                    &line,
+                    qs,
+                    margin,
+                    y,
+                    ink::muted(),
+                );
+            }
+            y += m.px(32.0);
+        }
+        draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(4.0));
+        y += m.px(4.0);
+
+        let kbd_top = h - m.keyboard_h();
+        let autocomplete = self.state.wikilink_autocomplete().map(|(prefix, topics)| {
+            (
+                prefix,
+                topics
+                    .into_iter()
+                    .map(|t| t.name.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let strip_h = if autocomplete.is_some() {
+            m.px(104.0)
+        } else {
+            0.0
+        };
+
+        let es = m.sp(40.0);
+        let line_h = es * 1.45;
+        let mut ly = y + m.px(28.0) + es;
+        let lines = wrap_text(&self.fonts.serif_italic, &self.state.note_draft, es, max_w);
+        let max_lines = (((kbd_top - strip_h - y - m.px(28.0)) / line_h).floor() as usize).max(1);
+        let skip = lines.len().saturating_sub(max_lines);
+        let mut caret = (margin, ly);
+        if lines.is_empty() {
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                "Write in the margin… type [[ to link a topic",
+                es * 0.8,
+                margin + m.px(12.0),
+                ly,
+                ink::faint(),
+            );
+        }
+        for line in lines.iter().skip(skip) {
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                line,
+                es,
+                margin,
+                ly,
+                ink::ink(),
+            );
+            caret = (
+                margin + measure_text(&self.fonts.serif_italic, line, es),
+                ly,
+            );
+            ly += line_h;
+        }
+        if self.state.note_draft.ends_with(' ') {
+            caret.0 += measure_text(&self.fonts.serif_italic, " ", es);
+        }
+        fill_rect(
+            pixmap,
+            caret.0 + m.px(4.0),
+            caret.1 - es * 0.8,
+            m.px(3.0),
+            es,
+            ink::ink(),
+        );
+
+        if let Some((_, suggestions)) = autocomplete {
+            let sy = kbd_top - strip_h;
+            fill_rect(pixmap, 0.0, sy, w, strip_h, ink::paper());
+            draw_hline(pixmap, margin, sy, w - margin, ink::wash(), m.px(2.0));
+            let chip_y = sy + (strip_h - m.px(72.0)) / 2.0;
+            let lwid = self.caps(
+                pixmap,
+                "Link",
+                m.sp(20.0),
+                margin,
+                chip_y + m.px(36.0) + m.sp(20.0) * 0.36,
+                ink::muted(),
+            );
+            let mut sx = margin + lwid + m.px(24.0);
+            for (i, name) in suggestions.into_iter().enumerate() {
+                let cw = self.chip_width(m, &name, None);
+                if sx + cw > w - margin {
+                    break;
+                }
+                sx += self.chip(
+                    pixmap,
+                    m,
+                    sx,
+                    chip_y,
+                    &name,
+                    None,
+                    i == 0,
+                    Action::InsertWikilink(name.clone()),
+                ) + m.px(12.0);
+            }
+        }
+
+        self.draw_eink_keyboard(pixmap, kbd_top, m, is_color, true);
+    }
+
+    // =====================================================================
+    // Sync
+    // =====================================================================
+    pub(crate) fn draw_sync(&mut self, pixmap: &mut Pixmap, m: Metrics, _is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Library", Action::OpenLibrary),
+            HeadRight::Battery,
+        );
+        let bottom = self.content_bottom(m, h, false);
+
+        if !self.state.nostos_connected {
+            let mut y = self.title_block(
+                pixmap,
+                m,
+                top,
+                None,
+                "Sync",
+                false,
+                Some("This Kobo is not paired with Nostos yet."),
+            );
+            y = self.double_rule(pixmap, m, y) + m.px(40.0);
+            for line in wrap_text(
+                &self.fonts.serif,
+                "Pair once, and Sync sends your highlights, notes and reading place to Nostos, and brings your books and topics here.",
+                m.sp(34.0),
+                max_w,
+            ) {
+                y += m.sp(34.0) * 1.4;
+                draw_text(pixmap, &self.fonts.serif, &line, m.sp(34.0), margin, y, ink::ink());
+            }
+            let bh = m.px(BUTTON_H);
+            let sec_y = bottom - m.px(48.0) - bh;
+            let pri_y = sec_y - m.px(24.0) - bh;
+            self.button_primary(
+                pixmap,
+                m,
+                margin,
+                pri_y,
+                max_w,
+                bh,
+                "Connect to Nostos",
+                Action::OpenPair,
+            );
+            self.button_secondary(
+                pixmap,
+                m,
+                margin,
+                sec_y,
+                max_w,
+                bh,
+                "Wi-Fi networks",
+                Some(Action::OpenWifi),
+            );
+            return;
+        }
+
+        let host = self
+            .state
+            .nostos_server_url
+            .trim_end_matches('/')
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .to_string();
+        let pending = self.state.pending_sync_count();
+        let mut sub = format!("With {host} · last time {}", self.state.last_sync_label);
+        if pending > 0 {
+            sub.push_str(&format!(
+                " · {pending} {} waiting",
+                if pending == 1 { "change" } else { "changes" }
+            ));
+        }
+        let mut y = self.title_block(pixmap, m, top, None, "Sync", false, Some(&sub));
+        y = self.double_rule(pixmap, m, y) + m.px(24.0);
+
+        // Timeline of steps: done steps are full stops, planned ones rings.
+        let planned = [
+            "Wi-Fi on",
+            "Topics",
+            "Highlights & notes",
+            "Reading places",
+            "Library",
+            "Wi-Fi off",
+        ];
+        let done = !self.state.sync_steps.is_empty();
+        let steps: Vec<String> = if done {
+            self.state.sync_steps.clone()
+        } else {
+            planned.iter().map(|s| s.to_string()).collect()
+        };
+        let bh = m.px(BUTTON_H);
+        let actions_top = bottom - m.px(40.0) - m.px(TAP_H) - m.px(16.0) - bh;
+        let row_h = m.px(92.0);
+        let max_rows = (((actions_top - m.px(24.0) - y) / row_h).floor() as usize).max(1);
+        let skip = steps.len().saturating_sub(max_rows);
+        let shown: Vec<&String> = steps.iter().skip(skip).collect();
+        let dot_x = margin + m.px(12.0);
+        let ss = m.sp(34.0);
+        for (i, step) in shown.iter().enumerate() {
+            let cy = y + m.px(28.0);
+            let last = i + 1 == shown.len();
+            if !last {
+                draw_hline(
+                    pixmap,
+                    dot_x - m.px(1.0),
+                    cy,
+                    dot_x + m.px(1.0),
+                    ink::ink(),
+                    0.0,
+                );
+                fill_rect(
+                    pixmap,
+                    dot_x - m.px(1.0),
+                    cy,
+                    m.px(2.0),
+                    row_h,
+                    if done { ink::ink() } else { ink::rule() },
+                );
+            }
+            if done {
+                fill_circle(pixmap, dot_x, cy, m.px(12.0), ink::ink());
+            } else {
+                self.ring(pixmap, m, dot_x, cy, m.px(12.0), ink::rule());
+            }
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif.clone(),
+                step,
+                ss,
+                margin + m.px(52.0),
+                cy + ss * 0.32,
+                max_w - m.px(52.0),
+                if done { ink::ink() } else { ink::faint() },
+            );
+            y += row_h;
+        }
+
+        self.button_primary(
+            pixmap,
+            m,
+            margin,
+            actions_top,
+            max_w,
+            bh,
+            "Sync now",
+            Action::RunSyncNow,
+        );
+        let ly = actions_top + bh + m.px(16.0);
+        let base = ly + m.px(TAP_H) / 2.0 + m.sp(24.0) * 0.36;
+        let ww = self.text_link(pixmap, m, "Wi-Fi networks", margin, base);
+        self.register_hit(margin, ly, ww + m.px(24.0), m.px(TAP_H), Action::OpenWifi);
+        let dw = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
+        self.text_link(pixmap, m, "Done", w - margin - dw, base);
+        self.register_hit(
+            w - margin - dw - m.px(24.0),
+            ly,
+            dw + m.px(24.0),
+            m.px(TAP_H),
+            Action::OpenLibrary,
+        );
+        let cap = "Wi-Fi turns off again when sync ends";
+        let cw = self.caps_width(cap, m.sp(16.0));
+        self.caps(
+            pixmap,
+            cap,
+            m.sp(16.0),
+            w / 2.0 - cw / 2.0,
+            bottom - m.px(28.0),
+            ink::muted(),
+        );
+    }
+
+    // =====================================================================
+    // Settings: set out like a contents page
+    // =====================================================================
+    pub(crate) fn draw_settings(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+        let indent = m.px(48.0);
+
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Library", Action::OpenLibrary),
+            HeadRight::Battery,
+        );
+        let mut y = top + m.px(32.0);
+        let ts = m.sp(80.0);
+        y += ts * 0.78;
+        draw_text(
+            pixmap,
+            &self.fonts.display,
+            "Settings",
+            ts,
+            margin,
+            y,
+            ink::ink(),
+        );
+        y += m.px(24.0);
+        y = self.double_rule(pixmap, m, y);
+
+        // i. Nostos
+        y += m.px(52.0);
+        self.section_label(pixmap, m, margin, y, Some("i."), "Nostos");
+        y += m.px(4.0);
+        {
+            let row_h = m.px(BUTTON_H);
+            let x = margin + indent;
+            let (line, sub, link) = if self.state.nostos_connected {
+                let host = self
+                    .state
+                    .nostos_server_url
+                    .trim_end_matches('/')
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .to_string();
+                (
+                    format!("Paired with {host}"),
+                    format!(
+                        "{} · last sync {}",
+                        self.state.device_name, self.state.last_sync_label
+                    ),
+                    "Re-pair",
+                )
+            } else {
+                (
+                    "Not paired".to_string(),
+                    "Running offline · books over USB".to_string(),
+                    "Pair",
+                )
+            };
+            let lw = measure_text(&self.fonts.sans_bold, link, m.sp(24.0));
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif.clone(),
+                &line,
+                m.sp(36.0),
+                x,
+                y + m.px(50.0),
+                max_w - indent - lw - m.px(32.0),
+                ink::ink(),
+            );
+            self.text_fit(
+                pixmap,
+                &self.fonts.sans.clone(),
+                &sub,
+                m.sp(22.0),
+                x,
+                y + m.px(86.0),
+                max_w - indent - lw - m.px(32.0),
+                ink::muted(),
+            );
+            self.text_link(pixmap, m, link, w - margin - lw, y + m.px(62.0));
+            draw_hline(
+                pixmap,
+                x,
+                y + row_h - m.px(2.0),
+                w - margin,
+                ink::wash(),
+                m.px(2.0),
+            );
+            self.register_hit(margin, y, max_w, row_h, Action::OpenPair);
+            y += row_h;
+        }
+        let auto = if self.state.auto_sync_progress {
+            "On"
+        } else {
+            "Off"
+        };
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Sync reading place on close",
+            auto,
+            Some(Action::ToggleAutoSyncProgress),
+            false,
+        );
+
+        // ii. Wi-Fi
+        let saved = self.state.wifi_networks.iter().filter(|n| n.saved).count();
+        let wifi_value = if self.state.wifi_active {
+            "radio on".to_string()
+        } else if saved > 0 {
+            format!("{saved} saved · radio off")
+        } else {
+            "radio off".to_string()
+        };
+        y += m.px(8.0);
+        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            0.0,
+            Some("ii."),
+            "Wi-Fi networks",
+            &wifi_value,
+            Some(Action::OpenWifi),
+            true,
+        );
+
+        // iii. Light
+        y += m.px(52.0);
+        self.section_label(pixmap, m, margin, y, Some("iii."), "Light");
+        y += m.px(20.0);
+        {
+            let gap = m.px(48.0);
+            let col = (max_w - indent - gap) / 2.0;
+            let light = format!("{}%", self.state.frontlight_percent);
+            let warm = format!("{}%", self.state.warmth_percent);
+            self.stepper(
+                pixmap,
+                m,
+                margin + indent,
+                y,
+                col,
+                &light,
+                "Light",
+                Action::FrontlightDelta(-10),
+                Action::FrontlightDelta(10),
+            );
+            self.stepper(
+                pixmap,
+                m,
+                margin + indent + col + gap,
+                y,
+                col,
+                &warm,
+                "Warmth",
+                Action::WarmthDelta(-10),
+                Action::WarmthDelta(10),
+            );
+            y += m.px(TAP_H) + m.px(16.0);
+            draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+        }
+
+        // iv. Books & USB
+        y += m.px(52.0);
+        self.section_label(pixmap, m, margin, y, Some("iv."), "Books & USB");
+        y += m.px(4.0);
+        let books = match self.state.books.len() {
+            1 => "1 book".to_string(),
+            n => format!("{n} books"),
+        };
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Connect to computer",
+            &books,
+            Some(Action::ConnectUsb),
+            true,
+        );
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Export notes as Markdown",
+            "to USB",
+            Some(Action::ExportMarkdown),
+            true,
+        );
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Find new books",
+            "re-index",
+            Some(Action::ReindexBooks),
+            false,
+        );
+
+        // v. Return to Kobo Nickel (two taps).
+        y += m.px(8.0);
+        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+        if self.state.revert_confirmation_armed {
+            let bh = m.px(BUTTON_H);
+            y += m.px(16.0);
+            self.button_primary(
+                pixmap,
+                m,
+                margin,
+                y,
+                max_w,
+                bh,
+                "Tap again to return to Kobo Nickel",
+                Action::ConfirmRevertToNickel,
+            );
+            y += bh;
+        } else {
+            y = self.leader_row(
+                pixmap,
+                m,
+                y,
+                0.0,
+                Some("v."),
+                "Return to Kobo Nickel",
+                "reversible",
+                Some(Action::ArmRevertToNickel),
+                false,
+            );
+        }
+
+        // Colophon.
+        let bottom = self.content_bottom(m, h, false);
+        let cy = bottom - m.px(36.0);
+        if cy > y + m.px(40.0) {
+            let text = format!(
+                "Ruelle {} · Wi-Fi is off unless you sync",
+                env!("CARGO_PKG_VERSION")
+            );
+            let cs = m.sp(26.0);
+            let tw = measure_text(&self.fonts.serif_italic, &text, cs);
+            let gh = m.px(26.0);
+            let total = gh * 0.91 + m.px(16.0) + tw;
+            let sx = w / 2.0 - total / 2.0;
+            if is_color {
+                self.brand_glyph(pixmap, sx + gh * 0.455, cy - gh, gh, true);
+            } else {
+                draw_ruelle_glyph(pixmap, sx, cy - gh, gh, ink::muted());
+            }
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                &text,
+                cs,
+                sx + gh * 0.91 + m.px(16.0),
+                cy,
+                ink::muted(),
+            );
+        }
+    }
+
+    // =====================================================================
+    // Wi-Fi
+    // =====================================================================
+    pub(crate) fn draw_wifi(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Settings", Action::OpenSettings),
+            HeadRight::Link("Scan", Action::ScanWifi),
+        );
+        let status = self
+            .state
+            .wifi_status
+            .clone()
+            .unwrap_or_else(|| "Wi-Fi turns off again after a scan, test or sync.".into());
+        let mut y = self.title_block(pixmap, m, top, None, "Wi-Fi", false, Some(&status));
+        y += m.px(8.0);
+
+        let editing = self.state.wifi_editing;
+        for (label, field, value, placeholder) in [
+            (
+                "Network name",
+                WifiEditField::Ssid,
+                self.state.wifi_ssid_draft.clone(),
+                "Pick a network below, or type its name",
+            ),
+            (
+                "Password",
+                WifiEditField::Password,
+                if editing == WifiEditField::Password {
+                    self.state.wifi_password_draft.clone()
+                } else {
+                    "•".repeat(self.state.wifi_password_draft.chars().count())
+                },
+                "Blank for open or saved networks",
+            ),
+        ] {
+            let active = editing == field;
+            y += m.px(20.0);
+            self.caps(pixmap, label, m.sp(18.0), margin, y, ink::muted());
+            let link = if active { "Done" } else { "Edit" };
+            let lw = measure_text(&self.fonts.sans_bold, link, m.sp(24.0));
+            self.text_link(pixmap, m, link, w - margin - lw, y + m.px(56.0));
+            let field_top = y;
+            y = self.input_line(pixmap, m, y, &value, placeholder, active);
+            self.register_hit(
+                margin,
+                field_top - m.px(20.0),
+                max_w,
+                y - field_top + m.px(20.0),
+                Action::EditWifiField(if active { WifiEditField::None } else { field }),
+            );
+            y += m.px(12.0);
+        }
+
+        let bh = m.px(BUTTON_H);
+        y += m.px(20.0);
+        if editing != WifiEditField::None {
+            let gap = m.px(24.0);
+            let side = m.px(240.0);
+            self.button_primary(
+                pixmap,
+                m,
+                margin,
+                y,
+                max_w - side - gap,
+                bh,
+                "Save & test",
+                Action::ConnectWifi,
+            );
+            self.button_secondary(
+                pixmap,
+                m,
+                w - margin - side,
+                y,
+                side,
+                bh,
+                "Hide keys",
+                Some(Action::EditWifiField(WifiEditField::None)),
+            );
+            let kbd_top = h - m.keyboard_h();
+            self.draw_eink_keyboard(pixmap, kbd_top, m, is_color, false);
+            return;
+        }
+        self.button_primary(
+            pixmap,
+            m,
+            margin,
+            y,
+            max_w,
+            bh,
+            "Save & test",
+            Action::ConnectWifi,
+        );
+        y += bh + m.px(36.0);
+        y = self.double_rule(pixmap, m, y);
+        y += m.px(52.0);
+        self.caps(pixmap, "Networks", m.sp(20.0), margin, y, ink::ink());
+        y += m.px(12.0);
+
+        let bottom = self.content_bottom(m, h, false);
+        let networks = self.state.wifi_networks.clone();
+        if networks.is_empty() {
+            for line in wrap_text(
+                &self.fonts.serif_italic,
+                "No networks listed yet. Tap Scan to look for Wi-Fi nearby.",
+                m.sp(30.0),
+                max_w,
+            ) {
+                y += m.px(46.0);
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    &line,
+                    m.sp(30.0),
+                    margin,
+                    y,
+                    ink::muted(),
+                );
+            }
+            return;
+        }
+        let row_h = m.px(BUTTON_H);
+        for (idx, net) in networks.iter().enumerate() {
+            if y + row_h > bottom - m.px(16.0) {
+                break;
+            }
+            let selected = self.state.wifi_ssid_draft == net.ssid;
+            let mut meta = Vec::new();
+            if net.saved {
+                meta.push("saved".to_string());
+            }
+            meta.push(if net.secured { "WPA" } else { "open" }.to_string());
+            if net.signal != 0 {
+                meta.push(format!("{} dBm", net.signal));
+            }
+            let meta = meta.join(" · ");
+            let ms = m.sp(22.0);
+            let mw = measure_text(&self.fonts.sans, &meta, ms);
+            let ns = m.sp(36.0);
+            let base = y + row_h / 2.0 + ns * 0.32;
+            let x = margin + m.px(32.0);
+            if selected {
+                fill_circle(
+                    pixmap,
+                    margin + m.px(8.0),
+                    base - m.px(8.0),
+                    m.px(7.0),
+                    ink::ink(),
+                );
+            }
+            let font = if selected {
+                self.fonts.display.clone()
+            } else {
+                self.fonts.serif.clone()
+            };
+            self.text_fit(
+                pixmap,
+                &font,
+                &net.ssid,
+                ns,
+                x,
+                base,
+                max_w - m.px(32.0) - mw - m.px(24.0),
+                ink::ink(),
+            );
+            draw_text(
+                pixmap,
+                &self.fonts.sans,
+                &meta,
+                ms,
+                w - margin - mw,
+                base,
+                ink::muted(),
+            );
+            draw_hline(
+                pixmap,
+                margin,
+                y + row_h - m.px(2.0),
+                w - margin,
+                ink::wash(),
+                m.px(2.0),
+            );
+            self.register_hit(margin, y, max_w, row_h, Action::SelectWifiNetwork(idx));
+            y += row_h;
+        }
+    }
+
+    // =====================================================================
+    // Status banner, keyboard, sleep and USB screens
+    // =====================================================================
+    pub(crate) fn draw_status_banner(&mut self, pixmap: &mut Pixmap, m: Metrics, with_nav: bool) {
+        let Some(msg) = self.state.status_banner.clone() else {
+            return;
+        };
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let bh = m.px(BANNER_H);
+        let by = h - bh - if with_nav { m.px(NAV_H) } else { 0.0 };
+        fill_rect(pixmap, 0.0, by, w, bh, ink::ink());
+        let ts = m.sp(26.0);
+        let base = by + bh / 2.0 + ts * 0.36;
+        self.text_fit(
+            pixmap,
+            &self.fonts.sans_bold.clone(),
+            &msg,
+            ts,
+            margin,
+            base,
+            w - margin * 2.0 - m.px(72.0),
+            ink::paper(),
+        );
+        let xs = m.px(14.0);
+        let cx = w - margin - xs;
+        let cy = by + bh / 2.0;
+        for (dx, dy) in [(1.0f32, 1.0f32), (1.0, -1.0)] {
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(cx - xs * dx, cy - xs * dy);
+            pb.line_to(cx + xs * dx, cy + xs * dy);
+            if let Some(path) = pb.finish() {
+                let mut paint = tiny_skia::Paint::default();
+                paint.set_color(ink::paper());
+                paint.anti_alias = true;
+                let stroke = tiny_skia::Stroke {
+                    width: m.px(3.0),
+                    ..Default::default()
+                };
+                pixmap.stroke_path(
+                    &path,
+                    &paint,
+                    &stroke,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+        }
+        self.register_hit(0.0, by, w, bh, Action::DismissStatusBanner);
+    }
+
+    pub(crate) fn draw_eink_keyboard(
+        &mut self,
+        pixmap: &mut Pixmap,
+        top_y: f32,
+        m: Metrics,
+        _is_color: bool,
+        show_wikilink_key: bool,
+    ) {
+        let w = pixmap.width() as f32;
+        fill_rect(
+            pixmap,
+            0.0,
+            top_y,
+            w,
+            pixmap.height() as f32 - top_y,
+            ink::quiet(),
+        );
+        draw_hline(pixmap, 0.0, top_y, w, ink::ink(), m.px(2.0));
+
+        let rows: [&str; 3] = if self.state.kbd_symbols {
+            ["1234567890", "-/:;()\"'@", ".,?![]_+="]
+        } else if self.state.kbd_shift {
+            ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"]
+        } else {
+            ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+        };
+
+        let pad = m.px(14.0);
+        let gap = m.px(8.0);
+        let key_h = m.px(86.0);
+        let row_gap = m.px(12.0);
+        let top_pad = m.px(18.0);
+        let key_font = m.sp(36.0);
+        let util_font = m.sp(24.0);
+
+        let key = |pixmap: &mut Pixmap, x: f32, y: f32, kw: f32, filled: bool| {
+            if filled {
+                fill_rect(pixmap, x, y, kw, key_h, ink::ink());
+            } else {
+                fill_rect(pixmap, x, y, kw, key_h, ink::paper());
+                stroke_rect(pixmap, x, y, kw, key_h, ink::rule(), m.px(2.0));
+            }
+        };
+
+        for (r_idx, row) in rows.iter().enumerate() {
+            let count = row.chars().count() as f32;
+            let row_inset = pad
+                + if self.state.kbd_symbols {
+                    0.0
+                } else {
+                    (r_idx as f32) * m.px(24.0)
+                };
+            let avail = w - row_inset * 2.0;
+            let key_w = (avail - gap * (count - 1.0)) / count;
+            let y = top_y + top_pad + (r_idx as f32) * (key_h + row_gap);
+            for (c_idx, ch) in row.chars().enumerate() {
+                let x = row_inset + (c_idx as f32) * (key_w + gap);
+                key(pixmap, x, y, key_w, false);
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.sans,
+                    &ch.to_string(),
+                    key_font,
+                    x + key_w / 2.0,
+                    y + key_h / 2.0 + key_font * 0.34,
+                    ink::ink(),
+                );
+                self.register_hit(x, y, key_w, key_h, Action::KeyChar(ch));
+            }
+        }
+
+        let y = top_y + top_pad + 3.0 * (key_h + row_gap);
+        let mut x = pad;
+        let label_in =
+            |shell: &Shell, pixmap: &mut Pixmap, x: f32, kw: f32, text: &str, c: Color| {
+                draw_text_centered(
+                    pixmap,
+                    &shell.fonts.sans_bold,
+                    text,
+                    util_font,
+                    x + kw / 2.0,
+                    y + key_h / 2.0 + util_font * 0.36,
+                    c,
+                );
+            };
+
+        if !self.state.kbd_symbols {
+            let sw = m.px(126.0);
+            let on = self.state.kbd_shift;
+            key(pixmap, x, y, sw, on);
+            label_in(
+                self,
+                pixmap,
+                x,
+                sw,
+                "Shift",
+                if on { ink::paper() } else { ink::ink() },
+            );
+            self.register_hit(x, y, sw, key_h, Action::ToggleShift);
+            x += sw + gap;
+        }
+        let sym_w = m.px(116.0);
+        key(pixmap, x, y, sym_w, false);
+        label_in(
+            self,
+            pixmap,
+            x,
+            sym_w,
+            if self.state.kbd_symbols { "ABC" } else { "123" },
+            ink::ink(),
+        );
+        self.register_hit(x, y, sym_w, key_h, Action::ToggleSymbols);
+        x += sym_w + gap;
+
+        if show_wikilink_key {
+            let wk = m.px(150.0);
+            key(pixmap, x, y, wk, true);
+            label_in(self, pixmap, x, wk, "[[ Topic", ink::paper());
+            self.register_hit(x, y, wk, key_h, Action::KeyWikilinkPrefix);
+            x += wk + gap;
+        }
+
+        let bk_w = m.px(148.0);
+        let space_w = (w - pad - bk_w - gap - x).max(m.px(140.0));
+        key(pixmap, x, y, space_w, false);
+        draw_text_centered(
+            pixmap,
+            &self.fonts.sans,
+            "space",
+            util_font,
+            x + space_w / 2.0,
+            y + key_h / 2.0 + util_font * 0.36,
+            ink::muted(),
+        );
+        self.register_hit(x, y, space_w, key_h, Action::KeyChar(' '));
+
+        let bk_x = w - pad - bk_w;
+        key(pixmap, bk_x, y, bk_w, false);
+        label_in(self, pixmap, bk_x, bk_w, "Delete", ink::ink());
+        self.register_hit(bk_x, y, bk_w, key_h, Action::KeyBackspace);
+    }
+
+    /// Dark bookcloth sleep screen with the mark and the book in hand.
+    pub(crate) fn paint_sleep(&self, pixmap: &mut Pixmap, m: Metrics) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        pixmap.fill(ink::cloth());
+        let inset = m.px(32.0);
+        stroke_rect(
+            pixmap,
+            inset,
+            inset,
+            w - inset * 2.0,
+            h - inset * 2.0,
+            ink::linen(),
+            m.px(2.0),
+        );
+        let inset2 = inset + m.px(10.0);
+        stroke_rect(
+            pixmap,
+            inset2,
+            inset2,
+            w - inset2 * 2.0,
+            h - inset2 * 2.0,
+            Color::from_rgba8(90, 90, 90, 255),
+            m.px(2.0),
+        );
+
+        let gh = m.px(212.0);
+        let gy = h * 0.28;
+        let gw = gh * 444.0 / 488.0;
+        draw_ruelle_glyph(pixmap, w / 2.0 - gw / 2.0, gy, gh, ink::paper());
+
+        let mut y = gy + gh + m.px(128.0);
+        if let Some(book) = self.state.active_book() {
+            let ks = m.sp(20.0);
+            let kw = self.caps_width("Now reading", ks);
+            self.caps(
+                pixmap,
+                "Now reading",
+                ks,
+                w / 2.0 - kw / 2.0,
+                y,
+                ink::wash(),
+            );
+            y += m.px(24.0);
+            for line in wrap_clamped(
+                &self.fonts.serif_italic,
+                &book.title,
+                m.sp(60.0),
+                w * 0.7,
+                2,
+            ) {
+                y += m.sp(60.0) * 1.1;
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    &line,
+                    m.sp(60.0),
+                    w / 2.0,
+                    y,
+                    ink::paper(),
+                );
+            }
+            y += m.px(52.0);
+            let author = truncate_to_width(&self.fonts.serif, &book.author, m.sp(32.0), w * 0.7);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif,
+                &author,
+                m.sp(32.0),
+                w / 2.0,
+                y,
+                ink::wash(),
+            );
+            y += m.px(56.0);
+            let pw = m.px(360.0);
+            self.progress_rule(
+                pixmap,
+                m,
+                w / 2.0 - pw / 2.0,
+                y,
+                pw,
+                book.percent,
+                ink::paper(),
+                ink::linen(),
+            );
+            y += m.px(52.0);
+            let page = format!("p. {} of {}", book.current_page + 1, book.total_pages);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans,
+                &page,
+                m.sp(22.0),
+                w / 2.0,
+                y,
+                ink::wash(),
+            );
+        } else {
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif_italic,
+                "Ruelle",
+                m.sp(72.0),
+                w / 2.0,
+                y + m.px(40.0),
+                ink::paper(),
+            );
+        }
+
+        let cap = "Press power to wake";
+        let cs = m.sp(20.0);
+        let cw = self.caps_width(cap, cs);
+        self.caps(
+            pixmap,
+            cap,
+            cs,
+            w / 2.0 - cw / 2.0,
+            h - m.px(92.0),
+            Color::from_rgba8(189, 189, 189, 255),
+        );
+    }
+
+    /// Calm page shown while the Kobo's storage belongs to the computer.
+    pub(crate) fn paint_usb(&self, pixmap: &mut Pixmap, m: Metrics) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        pixmap.fill(ink::paper());
+        let gh = m.px(120.0);
+        let gy = h * 0.24;
+        let gw = gh * 444.0 / 488.0;
+        draw_ruelle_glyph(pixmap, w / 2.0 - gw / 2.0, gy, gh, ink::ink());
+        let mut y = gy + gh + m.px(120.0);
+        let ks = m.sp(20.0);
+        let kw = self.caps_width("USB storage", ks);
+        self.caps(
+            pixmap,
+            "USB storage",
+            ks,
+            w / 2.0 - kw / 2.0,
+            y,
+            ink::muted(),
+        );
+        y += m.px(88.0);
+        draw_text_centered(
+            pixmap,
+            &self.fonts.display,
+            "Connected to a computer",
+            m.sp(64.0),
+            w / 2.0,
+            y,
+            ink::ink(),
+        );
+        y += m.px(40.0);
+        draw_hline(
+            pixmap,
+            w / 2.0 - m.px(48.0),
+            y,
+            w / 2.0 + m.px(48.0),
+            ink::ink(),
+            m.px(2.0),
+        );
+        y += m.px(72.0);
+        self.centered_paragraph(
+            pixmap,
+            &self.fonts.serif.clone(),
+            "Copy EPUB or PDF files into the Books folder. Then eject the Kobo on your computer, and Ruelle opens again with your new books.",
+            m.sp(34.0),
+            w - margin * 4.0,
+            y,
+            m.px(50.0),
+            ink::muted(),
+        );
+        let cap = "Eject or unplug to return to reading";
+        let cs = m.sp(18.0);
+        let cw = self.caps_width(cap, cs);
+        self.caps(
+            pixmap,
+            cap,
+            cs,
+            w / 2.0 - cw / 2.0,
+            h - m.px(72.0),
+            ink::muted(),
+        );
+    }
+}
+
+/// Topics index row: id, name, kind, description, passage count.
+type TopicRow = (String, String, Option<String>, Option<String>, usize);
+
+/// Height of the reader's top overlay bar.
+const HEAD_BAR: f32 = 112.0;
+
+/// Lower-case roman numeral followed by a full stop (contents numbering).
+fn roman(mut n: usize) -> String {
+    const TABLE: [(usize, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut out = String::new();
+    for (v, s) in TABLE {
+        while n >= v {
+            out.push_str(s);
+            n -= v;
+        }
+    }
+    out.push('.');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::roman;
+
+    #[test]
+    fn roman_numerals_for_contents() {
+        assert_eq!(roman(1), "i.");
+        assert_eq!(roman(4), "iv.");
+        assert_eq!(roman(14), "xiv.");
+    }
+}

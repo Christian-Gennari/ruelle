@@ -50,6 +50,28 @@ impl HardwareControls for KoboControls {
         self.last_warmth = warmth_percent.min(100);
 
         match &self.frontlight {
+            FrontlightDriver::SysfsBrightnessAndMixer {
+                brightness_path,
+                brightness_max,
+                mixer_path,
+                mixer_min,
+                mixer_max,
+                mixer_inverted,
+            } => {
+                let b =
+                    ((self.last_brightness as u32 * *brightness_max) / 100).min(*brightness_max);
+                let _ = fs::write(brightness_path, format!("{b}\n"));
+
+                let span = mixer_max.saturating_sub(*mixer_min);
+                let pct = if *mixer_inverted {
+                    100u32.saturating_sub(self.last_warmth as u32)
+                } else {
+                    self.last_warmth as u32
+                };
+                let mixer_val =
+                    (*mixer_min + (pct * span + 50) / 100).clamp(*mixer_min, *mixer_max);
+                let _ = fs::write(mixer_path, format!("{mixer_val}\n"));
+            }
             FrontlightDriver::SysfsDualWhiteAmber {
                 white_path,
                 amber_path,
@@ -150,6 +172,51 @@ mod tests {
 
         ctrl.suspend();
         assert_eq!(fs::read_to_string(&pstate).unwrap().trim(), "mem");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn frontlight_brightness_and_inverted_mixer_writes_expected_values() {
+        let tmp = std::env::temp_dir().join("ruelle-kobo-controls-mixer-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("mnt/onboard/.kobo")).unwrap();
+        fs::create_dir_all(tmp.join("sys/class/backlight/mxc_msp430.0")).unwrap();
+        fs::create_dir_all(tmp.join("sys/class/backlight/lm3630a_led")).unwrap();
+
+        fs::write(
+            tmp.join("mnt/onboard/.kobo/version"),
+            "P365532003628,4.9.77,4.46.23836,4.9.77,4.9.77,00000000-0000-0000-0000-000000000395",
+        )
+        .unwrap();
+        fs::write(tmp.join("sys/class/backlight/mxc_msp430.0/brightness"), "0").unwrap();
+        fs::write(
+            tmp.join("sys/class/backlight/mxc_msp430.0/max_brightness"),
+            "100",
+        )
+        .unwrap();
+        fs::write(tmp.join("sys/class/backlight/lm3630a_led/color"), "10").unwrap();
+
+        let info = detect_from_root(&tmp).unwrap();
+        assert!(matches!(
+            info.frontlight,
+            FrontlightDriver::SysfsBrightnessAndMixer { .. }
+        ));
+        let mut ctrl = KoboControls::from_info(&info);
+        ctrl.set_frontlight(65, 80);
+
+        assert_eq!(
+            fs::read_to_string(tmp.join("sys/class/backlight/mxc_msp430.0/brightness"))
+                .unwrap()
+                .trim(),
+            "65"
+        );
+        // Inverted 0..10 mixer: 80% warmth -> (100-80)=20% -> 2
+        assert_eq!(
+            fs::read_to_string(tmp.join("sys/class/backlight/lm3630a_led/color"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

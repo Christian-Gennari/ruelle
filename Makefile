@@ -13,13 +13,13 @@ screenshots:
 	dev/run.sh dev/screenshot.sh out/screens
 
 arm-build:
-	dev/run.sh cargo build --release --target arm-unknown-linux-gnueabihf -p ruelle-shell -p ruelled -p ruelle-hil-tool
+	dev/run.sh cargo build --release --target armv7-unknown-linux-musleabihf -p ruelle-shell -p ruelled -p ruelle-hil-tool
 
 arm-smoke: arm-build
-	dev/run.sh qemu-arm -L /usr/arm-linux-gnueabihf target/arm-unknown-linux-gnueabihf/release/ruelle-shell --version
-	dev/run.sh qemu-arm -L /usr/arm-linux-gnueabihf target/arm-unknown-linux-gnueabihf/release/ruelle-shell --smoke
-	dev/run.sh qemu-arm -L /usr/arm-linux-gnueabihf target/arm-unknown-linux-gnueabihf/release/ruelled --version
-	dev/run.sh qemu-arm -L /usr/arm-linux-gnueabihf target/arm-unknown-linux-gnueabihf/release/ruelle-hil-tool --version
+	dev/run.sh qemu-arm target/armv7-unknown-linux-musleabihf/release/ruelle-shell --version
+	dev/run.sh qemu-arm target/armv7-unknown-linux-musleabihf/release/ruelle-shell --smoke
+	dev/run.sh qemu-arm target/armv7-unknown-linux-musleabihf/release/ruelled --version
+	dev/run.sh qemu-arm target/armv7-unknown-linux-musleabihf/release/ruelle-hil-tool --version
 
 dev-agent-pkg: arm-build
 	kobo/dev-agent/build-dev-agent.sh out/dev-agent

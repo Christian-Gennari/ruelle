@@ -29,6 +29,27 @@ impl RadioGate for ActiveRadio {
             Self::Noop(g) => g.power_off(),
         }
     }
+
+    fn saved_networks(&self) -> Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
+        match self {
+            Self::Kobo(g) => g.saved_networks(),
+            Self::Noop(g) => g.saved_networks(),
+        }
+    }
+
+    fn scan_networks(&mut self) -> Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
+        match self {
+            Self::Kobo(g) => g.scan_networks(),
+            Self::Noop(g) => g.scan_networks(),
+        }
+    }
+
+    fn connect_network(&mut self, ssid: &str, password: &str) -> Result<String, String> {
+        match self {
+            Self::Kobo(g) => g.connect_network(ssid, password),
+            Self::Noop(g) => g.connect_network(ssid, password),
+        }
+    }
 }
 
 fn main() -> Result<(), String> {
@@ -79,7 +100,7 @@ fn main() -> Result<(), String> {
         data_dir,
         books_dir,
     };
-    let store = RuelleStore::open(paths.db_path()).map_err(|e| e.to_string())?;
+    let mut store = RuelleStore::open(paths.db_path()).map_err(|e| e.to_string())?;
     let client = SyncClient::new(paths.clone());
 
     let mut radio = if !disable_wifi_gate && wifi_script.is_file() {
@@ -107,7 +128,7 @@ fn main() -> Result<(), String> {
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| format!("bind {}: {e}", socket_path.display()))?;
     loop {
-        if let Err(e) = serve_one(&listener, &client, &mut radio, &store, &paths) {
+        if let Err(e) = serve_one(&listener, &client, &mut radio, &mut store, &paths) {
             eprintln!("ruelled ipc error: {e}");
         }
     }

@@ -61,6 +61,24 @@ pub type Result<T> = std::result::Result<T, SyncError>;
 pub trait RadioGate {
     fn power_on(&mut self) -> std::result::Result<(), String>;
     fn power_off(&mut self) -> std::result::Result<(), String>;
+
+    fn saved_networks(&self) -> std::result::Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
+        Ok(Vec::new())
+    }
+
+    fn scan_networks(
+        &mut self,
+    ) -> std::result::Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
+        Ok(Vec::new())
+    }
+
+    fn connect_network(
+        &mut self,
+        _ssid: &str,
+        _password: &str,
+    ) -> std::result::Result<String, String> {
+        Err("Wi-Fi setup requires a Kobo wireless backend".into())
+    }
 }
 
 /// No-op radio gate used on desktop / tests / USBNet dev links.

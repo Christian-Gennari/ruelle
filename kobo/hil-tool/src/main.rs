@@ -267,6 +267,11 @@ fn capture_framebuffer(fb_path: &str, out_path: &Path) -> Result<(), String> {
     let line_len = (finfo.line_length as usize)
         .max(vinfo.xres as usize * (vinfo.bits_per_pixel.max(8) as usize / 8));
     let byte_len = line_len * vinfo.yres as usize;
+    let y_byte_off = (vinfo.yoffset as u64).saturating_mul(line_len as u64);
+    if y_byte_off > 0 {
+        use std::io::Seek;
+        let _ = file.seek(io::SeekFrom::Start(y_byte_off));
+    }
     let mut raw = vec![0u8; byte_len];
     file.read_exact(&mut raw)
         .map_err(|e| format!("read framebuffer {fb_path}: {e}"))?;

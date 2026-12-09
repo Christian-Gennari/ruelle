@@ -16,8 +16,11 @@ const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
 const MXCFB_SEND_UPDATE_V1: libc::c_ulong = 0x4044_462E;
 const MXCFB_SEND_UPDATE_V2: libc::c_ulong = 0x4048_462E;
 
-// MediaTek HWTCON EPDC update ioctl (Mark 9–11, grayscale & Kaleido 3)
-const HWTCON_SEND_UPDATE: libc::c_ulong = 0x4048_462E;
+// MediaTek HWTCON EPDC ioctls (Mark 9–11, grayscale & Kaleido 3)
+// _IOW('F', 0x2E, struct hwtcon_update_data) -> sizeof == 36 (0x24)
+const HWTCON_SEND_UPDATE: libc::c_ulong = 0x4024_462E;
+const HWTCON_WAIT_FOR_UPDATE_SUBMISSION: libc::c_ulong = 0x4004_4637;
+const HWTCON_WAIT_FOR_UPDATE_COMPLETE: libc::c_ulong = 0xC008_462F;
 
 // Allwinner sunxi disp2/eink2 update ioctl (Mark 8)
 const SUNXI_DISP_EINK_UPDATE: libc::c_ulong = 0x4020_6400;
@@ -109,6 +112,24 @@ pub struct MxcfbUpdateData {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct HwtconUpdateData {
+    pub update_region: EpdcRect,
+    pub waveform_mode: u32,
+    pub update_mode: u32,
+    pub update_marker: u32,
+    pub flags: u32,
+    pub dither_mode: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HwtconUpdateMarkerData {
+    pub update_marker: u32,
+    pub collision_test: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct SunxiEinkUpdate {
     pub left: u32,
     pub top: u32,
@@ -143,11 +164,11 @@ pub fn select_waveform(epdc: EpdcFamily, is_kaleido3: bool, mode: RefreshMode) -
             RefreshMode::Full => (0x04, 1),     // EINK_GC16_MODE full
         },
         EpdcFamily::MediatekHwtcon => match (is_kaleido3, mode) {
-            (_, RefreshMode::FastMono) => (6, 0), // HWTCON A2/DU fast mono
-            (true, RefreshMode::Partial) => (8, 0), // Kaleido 3 GCC16 partial color
-            (true, RefreshMode::Full) => (8, 1),  // Kaleido 3 GCC16 full color
-            (false, RefreshMode::Partial) => (2, 0),
-            (false, RefreshMode::Full) => (2, 1),
+            (_, RefreshMode::FastMono) => (1, 0), // HWTCON_WAVEFORM_MODE_DU (fast mono)
+            (true, RefreshMode::Partial) => (10, 0), // HWTCON_WAVEFORM_MODE_GCC16 partial color
+            (true, RefreshMode::Full) => (10, 1), // HWTCON_WAVEFORM_MODE_GCC16 full color
+            (false, RefreshMode::Partial) => (2, 0), // HWTCON_WAVEFORM_MODE_GC16 partial
+            (false, RefreshMode::Full) => (2, 1), // HWTCON_WAVEFORM_MODE_GC16 full flashing clear
         },
     }
 }
@@ -214,6 +235,7 @@ pub struct KoboDisplay {
     fb_file: File,
     mmap_ptr: *mut u8,
     mmap_len: usize,
+    fb_offset: usize,
     line_length: usize,
     pixel_format: PixelFormat,
     spec: DisplaySpec,
@@ -222,6 +244,23 @@ pub struct KoboDisplay {
     flipped_180: bool,
     marker: u32,
     staging: Vec<u8>,
+}
+
+/// Align an update rectangle outward to 16-pixel boundaries clamped to the
+/// screen dimensions (required by MediaTek HWTCON to avoid 1px edge clipping).
+pub fn align_rect_16(rect: Rect, max_w: u32, max_h: u32) -> Rect {
+    let x1 = (rect.x & !15).min(max_w);
+    let y1 = (rect.y & !15).min(max_h);
+    let right = rect.x.saturating_add(rect.width).min(max_w);
+    let bottom = rect.y.saturating_add(rect.height).min(max_h);
+    let x2 = right.div_ceil(16).saturating_mul(16).min(max_w);
+    let y2 = bottom.div_ceil(16).saturating_mul(16).min(max_h);
+    Rect {
+        x: x1,
+        y: y1,
+        width: x2.saturating_sub(x1),
+        height: y2.saturating_sub(y1),
+    }
 }
 
 impl KoboDisplay {
@@ -241,6 +280,28 @@ impl KoboDisplay {
                 return Err(io::Error::last_os_error());
             }
         }
+
+        // If kernel/boot animator left /dev/fb0 in landscape, switch to Kobo's
+        // canonical upright portrait rotation (3 = 270° CCW) and re-query info.
+        if vinfo.xres > vinfo.yres {
+            let mut next_vinfo = vinfo;
+            next_vinfo.rotate = 3;
+            unsafe {
+                if libc::ioctl(fd, 0x4601 as _, &mut next_vinfo) == 0 {
+                    let _ = libc::ioctl(fd, FBIOGET_VSCREENINFO as _, &mut vinfo);
+                    let _ = libc::ioctl(fd, FBIOGET_FSCREENINFO as _, &mut finfo);
+                }
+            }
+        }
+
+        let fb_id = String::from_utf8_lossy(
+            &finfo.id[..finfo
+                .id
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(finfo.id.len())],
+        )
+        .to_string();
 
         let width = if vinfo.xres > 0 {
             vinfo.xres
@@ -262,7 +323,21 @@ impl KoboDisplay {
         } else {
             width as usize * (vinfo.bits_per_pixel.max(8) as usize / 8)
         };
-        let mmap_len = (finfo.smem_len as usize).max(line_length * height as usize);
+        let fb_offset = (vinfo.yoffset as usize).saturating_mul(line_length);
+        let required_len = fb_offset.saturating_add(line_length * height as usize);
+        let mmap_len = (finfo.smem_len as usize).max(required_len);
+
+        eprintln!(
+            "ruelle-epdc: opened {fb_path} id={fb_id:?} res={width}x{height} virt={}x{} yoff={} bpp={} gray={} rot={} stride={} smem={}",
+            vinfo.xres_virtual,
+            vinfo.yres_virtual,
+            vinfo.yoffset,
+            vinfo.bits_per_pixel,
+            vinfo.grayscale,
+            vinfo.rotate,
+            line_length,
+            finfo.smem_len
+        );
 
         // SAFETY: mapping valid fd for read/write framebuffer access.
         let mmap_ptr = unsafe {
@@ -284,14 +359,22 @@ impl KoboDisplay {
         spec.width = width;
         spec.height = height;
 
+        // Runtime fb id overrides heuristic if kernel explicitly reports "hwtcon"
+        let epdc = if fb_id.eq_ignore_ascii_case("hwtcon") {
+            EpdcFamily::MediatekHwtcon
+        } else {
+            info.epdc
+        };
+
         Ok(Self {
             fb_file,
             mmap_ptr,
             mmap_len,
+            fb_offset: if fb_offset < mmap_len { fb_offset } else { 0 },
             line_length,
             pixel_format,
             spec,
-            epdc: info.epdc,
+            epdc,
             is_kaleido3: info.is_kaleido3,
             flipped_180: false,
             marker: 1,
@@ -304,6 +387,10 @@ impl KoboDisplay {
     }
 
     fn dispatch_epdc_update(&mut self, rect: Rect, mode: RefreshMode) {
+        if rect.width <= 1 || rect.height <= 1 {
+            return;
+        }
+
         let (waveform_mode, update_mode) = select_waveform(self.epdc, self.is_kaleido3, mode);
         self.marker = self.marker.wrapping_add(1).max(1);
         let fd = self.fb_file.as_raw_fd();
@@ -328,8 +415,13 @@ impl KoboDisplay {
                 };
                 // Try v2 first, fall back to v1 on Mark 6 kernels.
                 unsafe {
-                    if libc::ioctl(fd, MXCFB_SEND_UPDATE_V2 as _, &data) < 0 {
-                        let _ = libc::ioctl(fd, MXCFB_SEND_UPDATE_V1 as _, &data);
+                    if libc::ioctl(fd, MXCFB_SEND_UPDATE_V2 as _, &data) < 0
+                        && libc::ioctl(fd, MXCFB_SEND_UPDATE_V1 as _, &data) < 0
+                    {
+                        eprintln!(
+                            "ruelle-epdc: mxcfb send_update failed: {}",
+                            io::Error::last_os_error()
+                        );
                     }
                 }
             }
@@ -345,28 +437,55 @@ impl KoboDisplay {
                     reserved: 0,
                 };
                 unsafe {
-                    let _ = libc::ioctl(fd, SUNXI_DISP_EINK_UPDATE as _, &data);
+                    if libc::ioctl(fd, SUNXI_DISP_EINK_UPDATE as _, &data) < 0 {
+                        eprintln!(
+                            "ruelle-epdc: sunxi send_update failed: {}",
+                            io::Error::last_os_error()
+                        );
+                    }
                 }
             }
             EpdcFamily::MediatekHwtcon => {
-                let data = MxcfbUpdateData {
+                // Wake MediaTek EPDC power domain if proc hook is present
+                let _ = std::fs::write("/proc/hwtcon/cmd", "fiti_power 1");
+
+                let aligned = align_rect_16(rect, self.spec.width, self.spec.height);
+                if aligned.width <= 1 || aligned.height <= 1 {
+                    return;
+                }
+                let data = HwtconUpdateData {
                     update_region: EpdcRect {
-                        top: rect.y,
-                        left: rect.x,
-                        width: rect.width,
-                        height: rect.height,
+                        top: aligned.y,
+                        left: aligned.x,
+                        width: aligned.width,
+                        height: aligned.height,
                     },
                     waveform_mode,
                     update_mode,
                     update_marker: self.marker,
-                    temp: 0x1001,
                     flags: 0,
                     dither_mode: 0,
-                    quant_bit: 0,
-                    alt_buffer_data: [0; 7],
                 };
                 unsafe {
-                    let _ = libc::ioctl(fd, HWTCON_SEND_UPDATE as _, &data);
+                    if libc::ioctl(fd, HWTCON_SEND_UPDATE as _, &data) < 0 {
+                        eprintln!(
+                            "ruelle-epdc: HWTCON_SEND_UPDATE failed: {}",
+                            io::Error::last_os_error()
+                        );
+                    } else if mode == RefreshMode::Full {
+                        let mut wait = HwtconUpdateMarkerData {
+                            update_marker: self.marker,
+                            collision_test: 0,
+                        };
+                        let _ = libc::ioctl(fd, HWTCON_WAIT_FOR_UPDATE_COMPLETE as _, &mut wait);
+                    } else {
+                        let mut sub_marker = self.marker;
+                        let _ = libc::ioctl(
+                            fd,
+                            HWTCON_WAIT_FOR_UPDATE_SUBMISSION as _,
+                            &mut sub_marker,
+                        );
+                    }
                 }
             }
         }
@@ -393,8 +512,13 @@ impl Display for KoboDisplay {
     }
 
     fn flush(&mut self, rect: Rect, mode: RefreshMode) {
-        // SAFETY: `mmap_ptr` is valid for `mmap_len` bytes until Drop.
-        let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.mmap_ptr, self.mmap_len) };
+        // SAFETY: `mmap_ptr` is valid for `mmap_len` bytes until Drop and `fb_offset < mmap_len`.
+        let fb_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.mmap_ptr.add(self.fb_offset),
+                self.mmap_len - self.fb_offset,
+            )
+        };
         pack_rgba_to_fb(
             &self.staging,
             fb_slice,
@@ -413,6 +537,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hwtcon_struct_matches_kernel_ioctl_abi_size() {
+        // HWTCON_SEND_UPDATE = _IOW('F', 0x2E, struct hwtcon_update_data) -> size 0x24 (36 bytes)
+        assert_eq!(std::mem::size_of::<HwtconUpdateData>(), 36);
+        assert_eq!(std::mem::size_of::<HwtconUpdateMarkerData>(), 8);
+    }
+
+    #[test]
     fn waveform_selection_handles_all_three_soc_families_and_kaleido3() {
         assert_eq!(
             select_waveform(EpdcFamily::Imx6Mxcfb, false, RefreshMode::FastMono),
@@ -424,11 +555,38 @@ mod tests {
         );
         assert_eq!(
             select_waveform(EpdcFamily::MediatekHwtcon, true, RefreshMode::Partial),
-            (8, 0)
+            (10, 0)
         );
         assert_eq!(
             select_waveform(EpdcFamily::MediatekHwtcon, false, RefreshMode::Partial),
             (2, 0)
+        );
+        assert_eq!(
+            select_waveform(EpdcFamily::MediatekHwtcon, false, RefreshMode::FastMono),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn align_rect_16_expands_and_clamps_to_screen_bounds() {
+        let aligned = align_rect_16(
+            Rect {
+                x: 5,
+                y: 19,
+                width: 100,
+                height: 50,
+            },
+            1072,
+            1448,
+        );
+        assert_eq!(
+            aligned,
+            Rect {
+                x: 0,
+                y: 16,
+                width: 112,
+                height: 64,
+            }
         );
     }
 

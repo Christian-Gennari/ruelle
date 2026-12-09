@@ -174,26 +174,57 @@ pub struct NewAnnotation {
 
 pub struct RuelleStore {
     conn: Connection,
+    path: Option<std::path::PathBuf>,
 }
 
 impl RuelleStore {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent() {
+        let path_buf = path.as_ref().to_path_buf();
+        if let Some(parent) = path_buf.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let conn = Connection::open(&path_buf)?;
+        let store = Self {
+            conn,
+            path: Some(path_buf),
+        };
         store.configure_and_migrate()?;
         Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self { conn, path: None };
         store.configure_and_migrate()?;
         Ok(store)
+    }
+
+    /// Checkpoint WAL and close the on-disk SQLite file descriptor so `/mnt/onboard`
+    /// can be cleanly unmounted for USB Mass Storage without `EBUSY`.
+    pub fn detach_for_usb(&mut self) -> Result<()> {
+        if self.path.is_some() {
+            self.checkpoint_and_integrity_check()?;
+            let mem = Connection::open_in_memory()?;
+            let old = std::mem::replace(&mut self.conn, mem);
+            drop(old);
+        }
+        Ok(())
+    }
+
+    /// Reopen the on-disk SQLite database after USB Mass Storage remounts `/mnt/onboard`.
+    pub fn reattach_after_usb(&mut self) -> Result<()> {
+        if let Some(ref path_buf) = self.path {
+            if let Some(parent) = path_buf.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            self.conn = Connection::open(path_buf)?;
+            self.configure_and_migrate()?;
+        }
+        Ok(())
     }
 
     fn configure_and_migrate(&self) -> Result<()> {
@@ -1430,6 +1461,7 @@ fn anchor_kind_to_str(k: SourceAnchorKind) -> &'static str {
     match k {
         SourceAnchorKind::EpubCfi => "epub_cfi",
         SourceAnchorKind::PdfPage => "pdf_page",
+        SourceAnchorKind::ExternalAudioTimestamp => "external_audio_timestamp",
         SourceAnchorKind::Unknown => "unknown",
     }
 }
@@ -1438,6 +1470,7 @@ fn str_to_anchor_kind(s: &str) -> SourceAnchorKind {
     match s {
         "epub_cfi" => SourceAnchorKind::EpubCfi,
         "pdf_page" => SourceAnchorKind::PdfPage,
+        "external_audio_timestamp" => SourceAnchorKind::ExternalAudioTimestamp,
         _ => SourceAnchorKind::Unknown,
     }
 }
