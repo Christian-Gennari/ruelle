@@ -89,45 +89,6 @@ impl Shell {
             ty,
             ink::ink(),
         );
-        draw_text_centered(
-            pixmap,
-            &self.fonts.serif_italic,
-            "A quiet room for reading.",
-            m.sp(38.0),
-            w / 2.0,
-            ty + m.px(72.0),
-            ink::muted(),
-        );
-        draw_hline(
-            pixmap,
-            w / 2.0 - m.px(48.0),
-            ty + m.px(124.0),
-            w / 2.0 + m.px(48.0),
-            ink::ink(),
-            m.px(2.0),
-        );
-        self.centered_paragraph(
-            pixmap,
-            &self.fonts.serif.clone(),
-            "Highlights, notes and your place in each book go to Nostos when you sync. Nothing leaves the Kobo before that.",
-            m.sp(32.0),
-            w - side * 2.0,
-            ty + m.px(204.0),
-            m.px(46.0),
-            ink::muted(),
-        );
-
-        let foot = "You can return to Kobo Nickel at any time";
-        let fs = m.sp(18.0);
-        let fw = self.caps_width(foot, fs);
-        self.caps(
-            pixmap,
-            foot,
-            fs,
-            w / 2.0 - fw / 2.0,
-            h - m.px(52.0),
-            ink::muted(),
-        );
 
         let bh = m.px(BUTTON_H);
         let bw = w - side * 2.0;
@@ -150,7 +111,7 @@ impl Shell {
             sec_y,
             bw,
             bh,
-            "Use offline, add books over USB",
+            "Use offline",
             Some(Action::OpenLibrary),
         );
     }
@@ -171,15 +132,7 @@ impl Shell {
                 Head::Back("Back", Action::TogglePairUrlEdit),
                 HeadRight::Link("Done", Action::TogglePairUrlEdit),
             );
-            let mut y = self.title_block(
-                pixmap,
-                m,
-                top,
-                None,
-                "Nostos server",
-                false,
-                Some("Use 123 on the keyboard for : / . and -"),
-            );
+            let mut y = self.title_block(pixmap, m, top, None, "Nostos server", false, None);
             y += m.px(24.0);
             let url = self.state.nostos_server_url.clone();
             self.input_line(pixmap, m, y, &url, "https://app.nostos.page", true);
@@ -379,28 +332,9 @@ impl Shell {
             );
         } else {
             y += m.px(36.0) + bs;
-            let intro = "Pair this Kobo once with your Nostos account. Books, highlights, notes, topics and your place in each book then sync when you tap Sync.";
-            for line in wrap_text(&self.fonts.serif, intro, bs, max_w) {
-                draw_text(pixmap, &self.fonts.serif, &line, bs, margin, y, ink::ink());
-                y += bs * 1.4;
-            }
-            y += m.px(12.0);
-            let note = format!(
-                "This Kobo shows up as “{}”. Wi-Fi turns off again after each sync.",
-                self.state.device_name
-            );
-            for line in wrap_text(&self.fonts.serif_italic, &note, m.sp(30.0), max_w) {
-                draw_text(
-                    pixmap,
-                    &self.fonts.serif_italic,
-                    &line,
-                    m.sp(30.0),
-                    margin,
-                    y,
-                    ink::muted(),
-                );
-                y += m.px(42.0);
-            }
+            let intro = "Link this Kobo to your Nostos account.";
+            draw_text(pixmap, &self.fonts.serif, intro, bs, margin, y, ink::ink());
+            y += bs * 1.4;
             if let Some(status) = self.state.pair_status.clone() {
                 y += m.px(12.0);
                 self.text_fit(
@@ -787,16 +721,7 @@ impl Shell {
             cy + m.px(110.0),
             ink::ink(),
         );
-        let y = self.centered_paragraph(
-            pixmap,
-            &self.fonts.serif_italic.clone(),
-            "Sync your books from Nostos, or connect this Kobo to a computer and copy EPUB or PDF files into Books.",
-            m.sp(32.0),
-            w - margin * 4.0,
-            cy + m.px(176.0),
-            m.px(46.0),
-            ink::muted(),
-        );
+        let y = cy + m.px(130.0);
         let bw = w - margin * 4.0;
         let bx = margin * 2.0;
         let bh = m.px(BUTTON_H);
@@ -873,16 +798,6 @@ impl Shell {
                 w / 2.0,
                 cy,
                 ink::ink(),
-            );
-            self.centered_paragraph(
-                pixmap,
-                &self.fonts.serif_italic.clone(),
-                "Your Nostos topics appear here after a sync. You can also make one while you highlight a passage.",
-                m.sp(30.0),
-                w - margin * 4.0,
-                cy + m.px(64.0),
-                m.px(44.0),
-                ink::muted(),
             );
             return;
         }
@@ -1090,9 +1005,7 @@ impl Shell {
             self.centered_paragraph(
                 pixmap,
                 &self.fonts.serif_italic.clone(),
-                &format!(
-                    "No passages yet. Attach “{title}” to a highlight, or write [[{title}]] in a margin note."
-                ),
+                "No passages yet.",
                 m.sp(32.0),
                 w - margin * 4.0,
                 cy - m.px(40.0),
@@ -1281,19 +1194,10 @@ impl Shell {
 
         if indices.is_empty() {
             let cy = (y + bottom) / 2.0 - m.px(40.0);
-            let (title, body) = match current {
-                NotesFilter::Unsynced => (
-                    "All synced",
-                    "Every highlight and note on this Kobo is already in Nostos.",
-                ),
-                NotesFilter::WithNotes => (
-                    "No margin notes yet",
-                    "Tap a highlight while reading and choose Add a note.",
-                ),
-                NotesFilter::All => (
-                    "Nothing kept yet",
-                    "Press and hold a paragraph while reading to highlight it. It appears here.",
-                ),
+            let title = match current {
+                NotesFilter::Unsynced => "All synced",
+                NotesFilter::WithNotes => "No margin notes yet",
+                NotesFilter::All => "No highlights yet",
             };
             draw_text_centered(
                 pixmap,
@@ -1303,16 +1207,6 @@ impl Shell {
                 w / 2.0,
                 cy,
                 ink::ink(),
-            );
-            self.centered_paragraph(
-                pixmap,
-                &self.fonts.serif_italic.clone(),
-                body,
-                m.sp(30.0),
-                w - margin * 4.0,
-                cy + m.px(64.0),
-                m.px(44.0),
-                ink::muted(),
             );
             return;
         }
@@ -1721,31 +1615,12 @@ impl Shell {
                 draw_text_centered(
                     pixmap,
                     &self.fonts.serif_italic,
-                    "No highlights in this book yet.",
+                    "No highlights yet.",
                     m.sp(34.0),
                     w / 2.0,
                     cy,
                     ink::muted(),
                 );
-                for (i, line) in wrap_text(
-                    &self.fonts.serif,
-                    "Press and hold a paragraph to highlight it.",
-                    m.sp(30.0),
-                    iw,
-                )
-                .iter()
-                .enumerate()
-                {
-                    draw_text_centered(
-                        pixmap,
-                        &self.fonts.serif,
-                        line,
-                        m.sp(30.0),
-                        w / 2.0,
-                        cy + m.px(56.0) + i as f32 * m.px(42.0),
-                        ink::muted(),
-                    );
-                }
             } else {
                 let row_h = m.px(140.0);
                 for (idx, pen, quote, note) in items {
@@ -1758,11 +1633,7 @@ impl Shell {
                     let qw = measure_text(&self.fonts.serif, &q, qs);
                     draw_pen_mark(pixmap, inner, qb, qw, qs, pen, is_color, m.px(2.0));
                     draw_text(pixmap, &self.fonts.serif, &q, qs, inner, qb, ink::ink());
-                    let meta = if note.trim().is_empty() {
-                        "Tap to add a note or topic".to_string()
-                    } else {
-                        note
-                    };
+                    let meta = note;
                     self.text_fit(
                         pixmap,
                         &self.fonts.serif_italic.clone(),
@@ -1979,23 +1850,7 @@ impl Shell {
         // Header: label + sync state.
         let mut y = sy + m.px(56.0);
         self.caps(pixmap, "Highlight", m.sp(20.0), margin, y, ink::ink());
-        let status = if hl.synced {
-            "In Nostos"
-        } else {
-            "Saved on this Kobo · syncs next time"
-        };
-        let ss = m.sp(26.0);
-        let sw = measure_text(&self.fonts.serif_italic, status, ss);
-        let dot_w = if hl.synced { 0.0 } else { m.px(22.0) };
-        draw_text(
-            pixmap,
-            &self.fonts.serif_italic,
-            status,
-            ss,
-            w - margin - sw - dot_w,
-            y,
-            ink::muted(),
-        );
+        let ss = m.sp(20.0);
         if !hl.synced {
             fill_circle(
                 pixmap,
@@ -2469,7 +2324,7 @@ impl Shell {
             draw_text(
                 pixmap,
                 &self.fonts.serif_italic,
-                "Write in the margin… type [[ to link a topic",
+                "Write a note…",
                 es * 0.8,
                 margin + m.px(12.0),
                 ly,
@@ -2556,25 +2411,8 @@ impl Shell {
         let bottom = self.content_bottom(m, h, false);
 
         if !self.state.nostos_connected {
-            let mut y = self.title_block(
-                pixmap,
-                m,
-                top,
-                None,
-                "Sync",
-                false,
-                Some("This Kobo is not paired with Nostos yet."),
-            );
-            y = self.double_rule(pixmap, m, y) + m.px(40.0);
-            for line in wrap_text(
-                &self.fonts.serif,
-                "Pair once, and Sync sends your highlights, notes and reading place to Nostos, and brings your books and topics here.",
-                m.sp(34.0),
-                max_w,
-            ) {
-                y += m.sp(34.0) * 1.4;
-                draw_text(pixmap, &self.fonts.serif, &line, m.sp(34.0), margin, y, ink::ink());
-            }
+            let y = self.title_block(pixmap, m, top, None, "Sync", false, Some("Not paired"));
+            self.double_rule(pixmap, m, y);
             let bh = m.px(BUTTON_H);
             let sec_y = bottom - m.px(48.0) - bh;
             let pri_y = sec_y - m.px(24.0) - bh;
@@ -2704,16 +2542,6 @@ impl Shell {
             m.px(TAP_H),
             Action::OpenLibrary,
         );
-        let cap = "Wi-Fi turns off again when sync ends";
-        let cw = self.caps_width(cap, m.sp(16.0));
-        self.caps(
-            pixmap,
-            cap,
-            m.sp(16.0),
-            w / 2.0 - cw / 2.0,
-            bottom - m.px(28.0),
-            ink::muted(),
-        );
     }
 
     // =====================================================================
@@ -2771,11 +2599,7 @@ impl Shell {
                     "Re-pair",
                 )
             } else {
-                (
-                    "Not paired".to_string(),
-                    "Running offline · books over USB".to_string(),
-                    "Pair",
-                )
+                ("Not paired".to_string(), "Offline".to_string(), "Pair")
             };
             let lw = measure_text(&self.fonts.sans_bold, link, m.sp(24.0));
             self.text_fit(
@@ -2911,7 +2735,7 @@ impl Shell {
             indent,
             None,
             "Export notes as Markdown",
-            "to USB",
+            "",
             Some(Action::ExportMarkdown),
             true,
         );
@@ -2922,7 +2746,7 @@ impl Shell {
             indent,
             None,
             "Find new books",
-            "re-index",
+            "",
             Some(Action::ReindexBooks),
             false,
         );
@@ -2952,7 +2776,7 @@ impl Shell {
                 0.0,
                 Some("v."),
                 "Return to Kobo Nickel",
-                "reversible",
+                "",
                 Some(Action::ArmRevertToNickel),
                 false,
             );
@@ -2962,10 +2786,7 @@ impl Shell {
         let bottom = self.content_bottom(m, h, false);
         let cy = bottom - m.px(36.0);
         if cy > y + m.px(40.0) {
-            let text = format!(
-                "Ruelle {} · Wi-Fi is off unless you sync",
-                env!("CARGO_PKG_VERSION")
-            );
+            let text = format!("Ruelle {}", env!("CARGO_PKG_VERSION"));
             let cs = m.sp(26.0);
             let tw = measure_text(&self.fonts.serif_italic, &text, cs);
             let gh = m.px(26.0);
@@ -3003,12 +2824,8 @@ impl Shell {
             Head::Back("Settings", Action::OpenSettings),
             HeadRight::Link("Scan", Action::ScanWifi),
         );
-        let status = self
-            .state
-            .wifi_status
-            .clone()
-            .unwrap_or_else(|| "Wi-Fi turns off again after a scan, test or sync.".into());
-        let mut y = self.title_block(pixmap, m, top, None, "Wi-Fi", false, Some(&status));
+        let status = self.state.wifi_status.clone();
+        let mut y = self.title_block(pixmap, m, top, None, "Wi-Fi", false, status.as_deref());
         y += m.px(8.0);
 
         let editing = self.state.wifi_editing;
@@ -3017,7 +2834,7 @@ impl Shell {
                 "Network name",
                 WifiEditField::Ssid,
                 self.state.wifi_ssid_draft.clone(),
-                "Pick a network below, or type its name",
+                "",
             ),
             (
                 "Password",
@@ -3027,7 +2844,7 @@ impl Shell {
                 } else {
                     "•".repeat(self.state.wifi_password_draft.chars().count())
                 },
-                "Blank for open or saved networks",
+                "",
             ),
         ] {
             let active = editing == field;
@@ -3098,7 +2915,7 @@ impl Shell {
         if networks.is_empty() {
             for line in wrap_text(
                 &self.fonts.serif_italic,
-                "No networks listed yet. Tap Scan to look for Wi-Fi nearby.",
+                "No networks found.",
                 m.sp(30.0),
                 max_w,
             ) {
@@ -3408,17 +3225,6 @@ impl Shell {
 
         let mut y = gy + gh + m.px(128.0);
         if let Some(book) = self.state.active_book() {
-            let ks = m.sp(20.0);
-            let kw = self.caps_width("Now reading", ks);
-            self.caps(
-                pixmap,
-                "Now reading",
-                ks,
-                w / 2.0 - kw / 2.0,
-                y,
-                ink::wash(),
-            );
-            y += m.px(24.0);
             for line in wrap_clamped(
                 &self.fonts.serif_italic,
                 &book.title,
@@ -3482,18 +3288,6 @@ impl Shell {
                 ink::paper(),
             );
         }
-
-        let cap = "Press power to wake";
-        let cs = m.sp(20.0);
-        let cw = self.caps_width(cap, cs);
-        self.caps(
-            pixmap,
-            cap,
-            cs,
-            w / 2.0 - cw / 2.0,
-            h - m.px(92.0),
-            Color::from_rgba8(189, 189, 189, 255),
-        );
     }
 
     /// Calm page shown while the Kobo's storage belongs to the computer.
@@ -3507,16 +3301,6 @@ impl Shell {
         let gw = gh * 444.0 / 488.0;
         draw_ruelle_glyph(pixmap, w / 2.0 - gw / 2.0, gy, gh, ink::ink());
         let mut y = gy + gh + m.px(120.0);
-        let ks = m.sp(20.0);
-        let kw = self.caps_width("USB storage", ks);
-        self.caps(
-            pixmap,
-            "USB storage",
-            ks,
-            w / 2.0 - kw / 2.0,
-            y,
-            ink::muted(),
-        );
         y += m.px(88.0);
         draw_text_centered(
             pixmap,
@@ -3540,22 +3324,11 @@ impl Shell {
         self.centered_paragraph(
             pixmap,
             &self.fonts.serif.clone(),
-            "Copy EPUB or PDF files into the Books folder. Then eject the Kobo on your computer, and Ruelle opens again with your new books.",
+            "Copy books into the Books folder, then eject.",
             m.sp(34.0),
             w - margin * 4.0,
             y,
             m.px(50.0),
-            ink::muted(),
-        );
-        let cap = "Eject or unplug to return to reading";
-        let cs = m.sp(18.0);
-        let cw = self.caps_width(cap, cs);
-        self.caps(
-            pixmap,
-            cap,
-            cs,
-            w / 2.0 - cw / 2.0,
-            h - m.px(72.0),
             ink::muted(),
         );
     }

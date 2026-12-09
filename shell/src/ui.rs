@@ -536,14 +536,16 @@ impl Shell {
             base,
             ink::muted(),
         );
-        draw_dotted_hline(
-            pixmap,
-            x + lw + m.px(14.0),
-            base - m.px(2.0),
-            w - margin - vw - m.px(14.0),
-            ink::rule(),
-            m.px(2.0),
-        );
+        if !value.is_empty() {
+            draw_dotted_hline(
+                pixmap,
+                x + lw + m.px(14.0),
+                base - m.px(2.0),
+                w - margin - vw - m.px(14.0),
+                ink::rule(),
+                m.px(2.0),
+            );
+        }
         if divider {
             draw_hline(
                 pixmap,
