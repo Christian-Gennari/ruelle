@@ -212,6 +212,29 @@ fn changed_rect(old: &[u8], new: &[u8], width: u32, height: u32) -> Option<Rect>
     })
 }
 
+/// Wraps body text with the same fonts and algorithm as the reader screen,
+/// so pagination never puts more on a page than can be drawn.
+struct FontLineMeasure {
+    serif: ab_glyph::FontArc,
+    sans: ab_glyph::FontArc,
+}
+
+impl ruelle_core::reader::LineMeasure for FontLineMeasure {
+    fn wrap(
+        &self,
+        text: &str,
+        typeface: ruelle_core::reader::Typeface,
+        font_px: f32,
+        max_w: f32,
+    ) -> Vec<String> {
+        let font = match typeface {
+            ruelle_core::reader::Typeface::Serif => &self.serif,
+            ruelle_core::reader::Typeface::Sans => &self.sans,
+        };
+        draw::wrap_text(font, text, font_px, max_w)
+    }
+}
+
 pub struct Shell {
     pub state: AppState,
     fonts: FontPack,
@@ -232,7 +255,11 @@ impl Shell {
     const LONG_PRESS_JITTER_REF_PX: f32 = 36.0; // ~3.0 mm at 300 PPI
     const LONG_PRESS_MS: u64 = 450;
 
-    pub fn new(state: AppState, fonts: FontPack) -> Self {
+    pub fn new(mut state: AppState, fonts: FontPack) -> Self {
+        state.set_line_measure(std::sync::Arc::new(FontLineMeasure {
+            serif: fonts.serif.clone(),
+            sans: fonts.sans.clone(),
+        }));
         Self {
             state,
             fonts,
@@ -272,6 +299,12 @@ impl Shell {
         self.state
             .set_viewport_with_dpi(spec.width, spec.height, spec.dpi);
         let m = Metrics::for_dpi(spec.dpi);
+        let typo = self.state.scaled_typography();
+        self.state.set_page_frame(screens::reader_page_frame(
+            m,
+            spec.height as f32,
+            typo.font_size_px,
+        ));
 
         let mode = match requested_mode {
             RefreshMode::Partial if !count_partial => RefreshMode::Partial,
@@ -1244,7 +1277,7 @@ mod tests {
         let mut state = AppState::sample();
         // Give book 0 extra paragraphs so it spans multiple pages
         for i in 0..12 {
-            state.books[0].document.chapters[0].paragraphs.push(format!(
+            std::sync::Arc::make_mut(&mut state.books[0].document).chapters[0].paragraphs.push(format!(
                 "Paragraph {i}: Retire continually into the quiet back shop of the mind and examine what endures."
             ));
         }

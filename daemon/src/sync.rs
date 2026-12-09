@@ -18,17 +18,27 @@ use std::time::Duration;
 #[derive(Debug)]
 pub enum SyncError {
     Http(String),
+    /// Nostos rejected the device token (401): the Kobo was removed in
+    /// Nostos or its pairing expired.
+    Unauthorized,
     Io(std::io::Error),
     Store(ruelle_core::store::StoreError),
     Radio(String),
     NotPaired,
-    IntegrityMismatch { expected: String, actual: String },
+    IntegrityMismatch {
+        expected: String,
+        actual: String,
+    },
 }
 
 impl std::fmt::Display for SyncError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(e) => write!(f, "http error: {e}"),
+            Self::Unauthorized => write!(
+                f,
+                "Nostos no longer accepts this Kobo. Open Settings, unpair, and pair it again."
+            ),
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::Store(e) => write!(f, "store error: {e}"),
             Self::Radio(e) => write!(f, "radio error: {e}"),
@@ -41,6 +51,15 @@ impl std::fmt::Display for SyncError {
 }
 
 impl std::error::Error for SyncError {}
+
+impl From<ureq::Error> for SyncError {
+    fn from(value: ureq::Error) -> Self {
+        match value {
+            ureq::Error::Status(401, _) => Self::Unauthorized,
+            other => Self::Http(other.to_string()),
+        }
+    }
+}
 
 impl From<std::io::Error> for SyncError {
     fn from(value: std::io::Error) -> Self {
@@ -207,7 +226,7 @@ impl SyncClient {
             .agent
             .post(&url)
             .send_json(&req)
-            .map_err(|e| SyncError::Http(e.to_string()))?
+            .map_err(SyncError::from)?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
         Ok(resp)
@@ -229,7 +248,7 @@ impl SyncClient {
             .agent
             .get(&url)
             .call()
-            .map_err(|e| SyncError::Http(e.to_string()))?
+            .map_err(SyncError::from)?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
 
@@ -280,7 +299,7 @@ impl SyncClient {
             .get(&lib_url)
             .set("Authorization", &auth)
             .call()
-            .map_err(|e| SyncError::Http(e.to_string()))?
+            .map_err(SyncError::from)?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
         let books_updated = lib_resp.books.len();
@@ -316,7 +335,7 @@ impl SyncClient {
             .post(&Self::api_url(&server_url, "/topics/sync"))
             .set("Authorization", &auth)
             .send_json(&topics_req)
-            .map_err(|e| SyncError::Http(e.to_string()))?
+            .map_err(SyncError::from)?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
 
@@ -374,7 +393,7 @@ impl SyncClient {
             .post(&Self::api_url(&server_url, "/annotations/sync"))
             .set("Authorization", &auth)
             .send_json(&anns_req)
-            .map_err(|e| SyncError::Http(e.to_string()))?
+            .map_err(SyncError::from)?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
 
@@ -446,7 +465,7 @@ impl SyncClient {
             .post(&Self::api_url(&server_url, "/progress/sync"))
             .set("Authorization", &auth)
             .send_json(&prog_req)
-            .map_err(|e| SyncError::Http(e.to_string()))?
+            .map_err(SyncError::from)?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
 
@@ -476,6 +495,7 @@ impl SyncClient {
         // BookClosed / PreSleep auto-progress bursts). The catalog itself was
         // already pulled in step 0, so pick candidates from the local store.
         let mut books_downloaded = 0usize;
+        let mut books_failed: Vec<String> = Vec::new();
         if matches!(reason, SyncReason::Manual | SyncReason::DownloadBook) {
             for book in store.list_books()? {
                 let wanted = book.file_path.is_none()
@@ -500,13 +520,32 @@ impl SyncClient {
                     updated_at: book.updated_at.clone(),
                     deleted: false,
                 };
-                let saved = self.download_book_inner(&server_url, &auth, &dto)?;
-                let mut updated = book;
-                updated.file_path = Some(saved.to_string_lossy().into_owned());
-                store.upsert_book(&updated)?;
-                books_downloaded += 1;
+                // One bad file (404, checksum mismatch, dropped connection)
+                // must not block every other book on every later sync. A
+                // partial file is kept and resumed next time.
+                match self.download_book_inner(&server_url, &auth, &dto) {
+                    Ok(saved) => {
+                        let mut updated = book;
+                        updated.file_path = Some(saved.to_string_lossy().into_owned());
+                        store.upsert_book(&updated)?;
+                        books_downloaded += 1;
+                    }
+                    Err(SyncError::Unauthorized) => return Err(SyncError::Unauthorized),
+                    Err(e) => {
+                        eprintln!("ruelled: download of '{}' failed: {e}", book.title);
+                        books_failed.push(book.title.clone());
+                    }
+                }
             }
-            steps.push(format!("Downloaded {books_downloaded} books"));
+            if books_failed.is_empty() {
+                steps.push(format!("Downloaded {books_downloaded} books"));
+            } else {
+                steps.push(format!(
+                    "Downloaded {books_downloaded} books; {} will retry next sync: {}",
+                    books_failed.len(),
+                    books_failed.join(", ")
+                ));
+            }
         }
 
         store.set_kv("last_sync_at", &Utc::now().to_rfc3339())?;
