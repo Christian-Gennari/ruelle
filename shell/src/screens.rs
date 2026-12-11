@@ -1676,7 +1676,10 @@ impl Shell {
         };
         let font_size = scaled_typo.font_size_px;
         let line_h = font_size * scaled_typo.line_height;
-        let remote_banner_pct = if !self.state.annotation_sheet_open && !self.word_select_mode {
+        let remote_banner_pct = if !self.state.annotation_sheet_open
+            && !self.word_select_mode
+            && !self.state.reader_overlay_open
+        {
             self.state.should_show_remote_progress_banner()
         } else {
             None

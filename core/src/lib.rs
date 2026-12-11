@@ -1061,6 +1061,14 @@ impl AppState {
         let mut highlights = Vec::new();
         for (id, book_id, para, quote, note, colour, tids, dirty) in seed_anns {
             let topic_ids: Vec<String> = tids.into_iter().map(str::to_string).collect();
+            let (start_char, end_char) =
+                resolve_highlight_span(&books, book_id, 0, para, None, quote);
+            let cfi = format!(
+                "epubcfi(/6/2!/4/{},/1:{},/1:{})",
+                (para + 1) * 2,
+                start_char.unwrap_or(0),
+                end_char.unwrap_or_else(|| quote.chars().count())
+            );
             store
                 .upsert_annotation(&StoredAnnotation {
                     note_id: id.into(),
@@ -1069,11 +1077,7 @@ impl AppState {
                     selected_text: Some(quote.into()),
                     content: note.into(),
                     highlight_colour: colour,
-                    cfi_range: Some(format!(
-                        "epubcfi(/6/2!/4/{},/1:0,/1:{})",
-                        (para + 1) * 2,
-                        quote.len()
-                    )),
+                    cfi_range: Some(cfi.clone()),
                     source_anchor_kind: SourceAnchorKind::EpubCfi,
                     source_anchor_value: Some(format!("epubcfi(/6/2!/4/{})", (para + 1) * 2)),
                     context_before: None,
@@ -1088,13 +1092,6 @@ impl AppState {
                     dirty,
                 })
                 .expect("seed annotation");
-            let cfi = format!(
-                "epubcfi(/6/2!/4/{},/1:0,/1:{})",
-                (para + 1) * 2,
-                quote.chars().count()
-            );
-            let (start_char, end_char) =
-                resolve_highlight_span(&books, book_id, 0, para, Some(&cfi), quote);
             highlights.push(Highlight {
                 id: id.into(),
                 book_id: book_id.into(),
