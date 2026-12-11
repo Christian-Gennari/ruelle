@@ -1091,6 +1091,38 @@ impl RuelleStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_annotation_anchor(
+        &self,
+        note_id: &str,
+        selected_text: &str,
+        cfi_range: Option<&str>,
+        source_anchor_kind: SourceAnchorKind,
+        source_anchor_value: Option<&str>,
+        context_before: Option<&str>,
+        context_after: Option<&str>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE annotations
+             SET selected_text = ?2, cfi_range = ?3, source_anchor_kind = ?4,
+                 source_anchor_value = ?5, context_before = ?6, context_after = ?7,
+                 updated_at = ?8, dirty = 1
+             WHERE note_id = ?1",
+            params![
+                note_id,
+                selected_text,
+                cfi_range,
+                anchor_kind_to_str(source_anchor_kind),
+                source_anchor_value,
+                context_before,
+                context_after,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn update_annotation_note(&self, note_id: &str, content: &str) -> Result<Vec<String>> {
         let now = now_rfc3339();
         let tx = self.conn.unchecked_transaction()?;

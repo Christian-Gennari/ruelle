@@ -1423,7 +1423,7 @@ impl Shell {
                 (h - sheet_h - h * 0.10).max(m.px(80.0)),
                 Action::CloseAnnotationSheet,
             );
-        } else if !self.state.reader_overlay_open {
+        } else if !self.state.reader_overlay_open && !self.word_select_mode {
             self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
             self.register_hit(0.0, h * 0.10, w * 0.22, h * 0.72, Action::PrevPage);
             self.register_hit(w * 0.22, h * 0.10, w * 0.78, h * 0.72, Action::NextPage);
@@ -1435,7 +1435,7 @@ impl Shell {
         };
         let font_size = scaled_typo.font_size_px;
         let line_h = font_size * scaled_typo.line_height;
-        let remote_banner_pct = if !self.state.annotation_sheet_open {
+        let remote_banner_pct = if !self.state.annotation_sheet_open && !self.word_select_mode {
             self.state.should_show_remote_progress_banner()
         } else {
             None
@@ -1444,6 +1444,8 @@ impl Shell {
         let footer_top = h - m.px(112.0);
         let bottom_limit = if self.state.annotation_sheet_open {
             h - sheet_h - m.px(32.0)
+        } else if self.word_select_mode {
+            footer_top - m.px(140.0)
         } else if remote_banner_pct.is_some() {
             footer_top - m.px(136.0)
         } else {
@@ -1463,27 +1465,142 @@ impl Shell {
             }
             let para_start_y = y - font_size * 0.85;
             let lines = wrap_text(&body_font, &pp.text, font_size, max_w);
-            let hl_match = self
+            let full_para_chars: Option<Vec<char>> = book
+                .document
+                .chapters
+                .get(page_chapter)
+                .and_then(|c| c.paragraphs.get(pp.paragraph_index))
+                .map(|p| p.chars().collect());
+
+            // Collect all highlights matching this paragraph (supports multiple & sub-paragraph spans).
+            let para_highlights: Vec<(usize, HighlightColour, Option<(usize, usize)>)> = self
                 .state
                 .highlights
                 .iter()
                 .enumerate()
-                .find(|(_, hl)| {
+                .filter(|(_, hl)| {
                     hl.book_id == book.id
                         && hl.chapter_index == page_chapter
                         && hl.paragraph_index == pp.paragraph_index
                 })
-                .map(|(i, hl)| (i, hl.colour));
+                .map(|(i, hl)| (i, hl.colour, hl.start_char.zip(hl.end_char)))
+                .collect();
 
+            let live_span = self
+                .active_selection
+                .filter(|s| {
+                    s.chapter_index == page_chapter && s.paragraph_index == pp.paragraph_index
+                })
+                .map(|s| s.char_range());
+
+            let mut line_char_start = pp.start_char;
             for line in &lines {
                 if y > bottom_limit {
                     break;
                 }
-                if let Some((_, pen)) = hl_match {
-                    let lw = measure_text(&body_font, line, font_size);
-                    draw_pen_mark(pixmap, margin, y, lw, font_size, pen, is_color, m.px(2.0));
+                let line_chars: Vec<(usize, char)> = line.char_indices().collect();
+                let line_char_len = line_chars.len();
+                let line_char_end = line_char_start + line_char_len;
+                let line_top = (y - font_size * 0.85).max(0.0);
+
+                // Record each word's hit box for long-press+drag and tap-word selection (#76).
+                let mut wi = 0usize;
+                while wi < line_char_len {
+                    while wi < line_char_len && line_chars[wi].1.is_whitespace() {
+                        wi += 1;
+                    }
+                    if wi >= line_char_len {
+                        break;
+                    }
+                    let w_start = wi;
+                    while wi < line_char_len && !line_chars[wi].1.is_whitespace() {
+                        wi += 1;
+                    }
+                    let w_end = wi;
+                    let b0 = line_chars[w_start].0;
+                    let b1 = if w_end < line_char_len {
+                        line_chars[w_end].0
+                    } else {
+                        line.len()
+                    };
+                    let wx = margin + measure_text(&body_font, &line[..b0], font_size);
+                    let wx_end = margin + measure_text(&body_font, &line[..b1], font_size);
+                    let pad = m.px(4.0);
+                    self.word_boxes.push(crate::WordBox {
+                        rect: Rect {
+                            x: (wx - pad).max(0.0) as u32,
+                            y: line_top as u32,
+                            width: ((wx_end - wx) + pad * 2.0).max(m.px(12.0)) as u32,
+                            height: line_h.max(1.0) as u32,
+                        },
+                        chapter_index: page_chapter,
+                        paragraph_index: pp.paragraph_index,
+                        start_char: line_char_start + w_start,
+                        end_char: line_char_start + w_end,
+                    });
                 }
+
+                // Helper to map a paragraph-relative char span onto this line's [sx, width].
+                let span_rect = |span: Option<(usize, usize)>| -> Option<(f32, f32)> {
+                    match span {
+                        None => {
+                            let lw = measure_text(&body_font, line, font_size);
+                            (lw > 0.0).then_some((margin, lw))
+                        }
+                        Some((hs, he)) => {
+                            let lo = hs.max(line_char_start);
+                            let hi = he.min(line_char_end);
+                            if lo >= hi {
+                                return None;
+                            }
+                            let local_lo = lo - line_char_start;
+                            let local_hi = hi - line_char_start;
+                            let b0 = line_chars[local_lo].0;
+                            let b1 = if local_hi < line_char_len {
+                                line_chars[local_hi].0
+                            } else {
+                                line.len()
+                            };
+                            let sx = margin + measure_text(&body_font, &line[..b0], font_size);
+                            let ex = margin + measure_text(&body_font, &line[..b1], font_size);
+                            Some((sx, (ex - sx).max(m.px(8.0))))
+                        }
+                    }
+                };
+
+                for &(hl_idx, pen, span) in &para_highlights {
+                    if let Some((sx, sw)) = span_rect(span) {
+                        draw_pen_mark(pixmap, sx, y, sw, font_size, pen, is_color, m.px(2.0));
+                        if !self.reader_has_modal() {
+                            self.register_hit(
+                                sx,
+                                line_top,
+                                sw,
+                                line_h,
+                                Action::OpenHighlight(hl_idx),
+                            );
+                        }
+                    }
+                }
+                if let Some((sx, sw)) = live_span.and_then(|s| span_rect(Some(s))) {
+                    draw_pen_mark(
+                        pixmap,
+                        sx,
+                        y,
+                        sw,
+                        font_size,
+                        self.state.active_pen,
+                        is_color,
+                        m.px(2.0),
+                    );
+                }
+
                 draw_text(pixmap, &body_font, line, font_size, margin, y, ink::ink());
+                if let Some(ref chars) = full_para_chars {
+                    line_char_start = advance_line_char_offset(chars, line_char_start, line);
+                } else {
+                    line_char_start = line_char_end + 1;
+                }
                 y += line_h;
             }
 
@@ -1498,18 +1615,60 @@ impl Shell {
                 pp.paragraph_index,
             ));
 
-            if let Some((hl_idx, _)) = hl_match {
-                if !self.reader_has_modal() {
-                    self.register_hit(
-                        margin,
-                        para_start_y,
-                        max_w,
-                        para_h,
-                        Action::OpenHighlight(hl_idx),
-                    );
-                }
-            }
             y += frame.paragraph_gap;
+        }
+
+        // Bottom prompt bar during tap-start -> tap-end word selection (#76).
+        if self.word_select_mode {
+            let bh = m.px(128.0);
+            let by = footer_top - bh - m.px(12.0);
+            fill_rect(pixmap, margin, by, max_w, bh, ink::paper());
+            stroke_rect(pixmap, margin, by, max_w, bh, ink::ink(), m.px(3.0));
+            let prompt = if self.active_selection.is_some() {
+                "Tap the last word to finish"
+            } else {
+                "Tap a first word, then a last word"
+            };
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                prompt,
+                m.sp(28.0),
+                margin + m.px(24.0),
+                by + m.px(44.0),
+                ink::ink(),
+            );
+            let act_y = by + m.px(64.0);
+            let act_h = m.px(56.0);
+            let mut rx = margin + max_w - m.px(20.0);
+            let ls = m.sp(22.0);
+            let base = act_y + act_h / 2.0 + ls * 0.34;
+            let cancel_w = measure_text(&self.fonts.sans_bold, "Cancel", ls) + m.px(28.0);
+            rx -= cancel_w;
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans_bold,
+                "Cancel",
+                ls,
+                rx + cancel_w / 2.0,
+                base,
+                ink::muted(),
+            );
+            self.register_hit(rx, act_y, cancel_w, act_h, Action::CancelWordSelection);
+
+            let para_label = "Whole paragraph";
+            let para_w = measure_text(&self.fonts.sans_bold, para_label, ls) + m.px(28.0);
+            rx -= para_w + m.px(16.0);
+            self.text_link(pixmap, m, para_label, rx + m.px(14.0), base);
+            self.register_hit(rx, act_y, para_w, act_h, Action::SelectWholeParagraph);
+
+            if self.active_selection.is_some() {
+                let word_label = "This word";
+                let ww = measure_text(&self.fonts.sans_bold, word_label, ls) + m.px(28.0);
+                rx -= ww + m.px(16.0);
+                self.text_link(pixmap, m, word_label, rx + m.px(14.0), base);
+                self.register_hit(rx, act_y, ww, act_h, Action::CommitWordSelection);
+            }
         }
 
         if let Some(remote_pct) = remote_banner_pct {
@@ -2508,11 +2667,11 @@ impl Shell {
         fill_rect(pixmap, 0.0, sy, w, sheet_h, ink::paper());
         draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
 
-        // Header: label + sync state.
+        // Header: label + "Select words" refinement link + sync dot.
         let mut y = sy + m.px(56.0);
         self.caps(pixmap, "Highlight", m.sp(20.0), margin, y, ink::ink());
         let ss = m.sp(20.0);
-        if !hl.synced {
+        let right_edge = if !hl.synced {
             fill_circle(
                 pixmap,
                 w - margin - m.px(5.0),
@@ -2520,7 +2679,21 @@ impl Shell {
                 m.px(5.0),
                 ink::ink(),
             );
-        }
+            w - margin - m.px(28.0)
+        } else {
+            w - margin
+        };
+        let sw_label = "Select words";
+        let sw_w = measure_text(&self.fonts.sans_bold, sw_label, m.sp(24.0));
+        let sw_x = right_edge - sw_w;
+        self.text_link(pixmap, m, sw_label, sw_x, y);
+        self.register_hit(
+            sw_x - m.px(24.0),
+            sy,
+            sw_w + m.px(48.0),
+            m.px(80.0),
+            Action::StartWordSelection,
+        );
 
         // Pens.
         y += m.px(28.0);
@@ -4439,6 +4612,32 @@ fn roman(mut n: usize) -> String {
     }
     out.push('.');
     out
+}
+
+fn advance_line_char_offset(para_chars: &[char], from: usize, line: &str) -> usize {
+    let mut i = from;
+    let n = para_chars.len();
+    while i < n && para_chars[i].is_whitespace() {
+        i += 1;
+    }
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            while i < n && para_chars[i].is_whitespace() {
+                i += 1;
+            }
+        } else {
+            while i < n && para_chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i < n && para_chars[i] == ch {
+                i += 1;
+            }
+        }
+    }
+    while i < n && para_chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
 }
 
 /// Body text frame of the reader page; shared with the paginator so a page

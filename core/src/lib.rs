@@ -370,6 +370,10 @@ pub struct Highlight {
     /// paragraph numbers repeat in every chapter.
     pub chapter_index: usize,
     pub paragraph_index: usize,
+    /// Optional sub-paragraph character span `[start_char..end_char)` inside
+    /// `chapter.paragraphs[paragraph_index]`. `None` highlights the whole paragraph.
+    pub start_char: Option<usize>,
+    pub end_char: Option<usize>,
     pub selected_text: String,
     pub note: String,
     pub colour: HighlightColour,
@@ -508,11 +512,21 @@ impl AppState {
                     a.cfi_range.as_deref(),
                     &selected,
                 );
+                let (start_char, end_char) = resolve_highlight_span(
+                    &books,
+                    &a.book_id,
+                    chapter_idx,
+                    para_idx,
+                    a.cfi_range.as_deref(),
+                    &selected,
+                );
                 Highlight {
                     id: a.note_id,
                     book_id: a.book_id,
                     chapter_index: chapter_idx,
                     paragraph_index: para_idx,
+                    start_char,
+                    end_char,
                     selected_text: selected,
                     note: a.content,
                     colour: a.highlight_colour,
@@ -854,19 +868,24 @@ impl AppState {
                     dirty,
                 })
                 .expect("seed annotation");
+            let cfi = format!(
+                "epubcfi(/6/2!/4/{},/1:0,/1:{})",
+                (para + 1) * 2,
+                quote.chars().count()
+            );
+            let (start_char, end_char) =
+                resolve_highlight_span(&books, book_id, 0, para, Some(&cfi), quote);
             highlights.push(Highlight {
                 id: id.into(),
                 book_id: book_id.into(),
                 chapter_index: 0,
                 paragraph_index: para,
+                start_char,
+                end_char,
                 selected_text: quote.into(),
                 note: note.into(),
                 colour,
-                cfi_range: Some(format!(
-                    "epubcfi(/6/2!/4/{},/1:0,/1:{})",
-                    (para + 1) * 2,
-                    quote.len()
-                )),
+                cfi_range: Some(cfi),
                 topic_ids,
                 synced: !dirty,
             });
@@ -1145,11 +1164,21 @@ impl AppState {
                     a.cfi_range.as_deref(),
                     &selected,
                 );
+                let (start_char, end_char) = resolve_highlight_span(
+                    &self.books,
+                    &a.book_id,
+                    chapter_idx,
+                    para_idx,
+                    a.cfi_range.as_deref(),
+                    &selected,
+                );
                 Highlight {
                     id: a.note_id,
                     book_id: a.book_id,
                     chapter_index: chapter_idx,
                     paragraph_index: para_idx,
+                    start_char,
+                    end_char,
                     selected_text: selected,
                     note: a.content,
                     colour: a.highlight_colour,
@@ -1299,6 +1328,14 @@ impl AppState {
             (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position(
                 &self.books,
                 &hl.book_id,
+                hl.cfi_range.as_deref(),
+                &hl.selected_text,
+            );
+            (hl.start_char, hl.end_char) = resolve_highlight_span(
+                &self.books,
+                &hl.book_id,
+                hl.chapter_index,
+                hl.paragraph_index,
                 hl.cfi_range.as_deref(),
                 &hl.selected_text,
             );
@@ -1675,6 +1712,30 @@ impl AppState {
         selected_text: String,
         note: String,
         colour: HighlightColour,
+        topic_ids: Vec<String>,
+    ) -> usize {
+        self.add_highlight_span(
+            book_id,
+            (chapter_index, paragraph_index),
+            None,
+            selected_text,
+            note,
+            colour,
+            topic_ids,
+        )
+    }
+
+    /// Add a highlight covering either a sub-paragraph character span (`Some((start, end))`)
+    /// or the whole paragraph (`None`), generating an exact EPUB CFI anchor (#76).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_highlight_span(
+        &mut self,
+        book_id: String,
+        (chapter_index, paragraph_index): (usize, usize),
+        span: Option<(usize, usize)>,
+        selected_text: String,
+        note: String,
+        colour: HighlightColour,
         mut topic_ids: Vec<String>,
     ) -> usize {
         for linked_name in extract_wikilink_topics(&note) {
@@ -1684,21 +1745,41 @@ impl AppState {
             }
         }
 
-        let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
-            b.document.build_anchor(
-                chapter_index,
-                paragraph_index,
-                0,
-                selected_text.chars().count(),
-            )
-        });
+        let (start_char, end_char, anchor) = match span {
+            Some((s, e)) => {
+                let (s, e) = if s <= e { (s, e) } else { (e, s) };
+                let anchor = self
+                    .books
+                    .iter()
+                    .find(|b| b.id == book_id)
+                    .map(|b| b.document.build_anchor(chapter_index, paragraph_index, s, e));
+                (Some(s), Some(e), anchor)
+            }
+            None => {
+                let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
+                    b.document.build_anchor(
+                        chapter_index,
+                        paragraph_index,
+                        0,
+                        selected_text.chars().count(),
+                    )
+                });
+                (None, None, anchor)
+            }
+        };
+
+        let final_selected = anchor
+            .as_ref()
+            .map(|a| a.selected_text.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(selected_text);
 
         let stored = self
             .store
             .create_annotation(NewAnnotation {
                 book_id: book_id.clone(),
                 kind: NoteKind::Note,
-                selected_text: Some(selected_text.clone()),
+                selected_text: Some(final_selected.clone()),
                 content: note.clone(),
                 highlight_colour: colour,
                 cfi_range: anchor.as_ref().and_then(|a| a.cfi_range.clone()),
@@ -1720,7 +1801,9 @@ impl AppState {
             book_id,
             chapter_index,
             paragraph_index,
-            selected_text,
+            start_char,
+            end_char,
+            selected_text: final_selected,
             note,
             colour,
             cfi_range: stored.cfi_range,
@@ -1731,6 +1814,65 @@ impl AppState {
         self.active_highlight_index = Some(idx);
         self.annotation_sheet_open = true;
         idx
+    }
+
+    /// Update the active highlight to a refined sub-paragraph character span (#76).
+    pub fn update_active_highlight_span(
+        &mut self,
+        (chapter_index, paragraph_index): (usize, usize),
+        span: Option<(usize, usize)>,
+    ) -> bool {
+        let Some(idx) = self.active_highlight_index else {
+            return false;
+        };
+        let Some(book_id) = self.highlights.get(idx).map(|h| h.book_id.clone()) else {
+            return false;
+        };
+        let Some(book) = self.books.iter().find(|b| b.id == book_id) else {
+            return false;
+        };
+        let para_len = book
+            .document
+            .chapters
+            .get(chapter_index)
+            .and_then(|c| c.paragraphs.get(paragraph_index))
+            .map(|p| p.chars().count())
+            .unwrap_or(0);
+        let (s, e, stored_span) = match span {
+            Some((a, b)) => {
+                let lo = a.min(b).min(para_len);
+                let hi = a.max(b).min(para_len);
+                if lo >= hi {
+                    return false;
+                }
+                let whole = lo == 0 && hi == para_len;
+                (lo, hi, if whole { None } else { Some((lo, hi)) })
+            }
+            None => (0, para_len, None),
+        };
+        let anchor = book
+            .document
+            .build_anchor(chapter_index, paragraph_index, s, e);
+        if let Some(hl) = self.highlights.get_mut(idx) {
+            hl.chapter_index = chapter_index;
+            hl.paragraph_index = paragraph_index;
+            hl.start_char = stored_span.map(|(x, _)| x);
+            hl.end_char = stored_span.map(|(_, y)| y);
+            hl.selected_text = anchor.selected_text.clone();
+            hl.cfi_range = anchor.cfi_range.clone();
+            hl.synced = false;
+            let _ = self.store.update_annotation_anchor(
+                &hl.id,
+                &anchor.selected_text,
+                anchor.cfi_range.as_deref(),
+                anchor.source_anchor_kind,
+                anchor.source_anchor_value.as_deref(),
+                anchor.context_before.as_deref(),
+                anchor.context_after.as_deref(),
+            );
+            return true;
+        }
+        false
     }
 
     pub fn set_active_highlight_colour(&mut self, colour: HighlightColour) {
@@ -1975,6 +2117,79 @@ fn resolve_highlight_position(
         }
     }
     best.unwrap_or(fallback)
+}
+
+/// Resolve a highlight's sub-paragraph character range `(start_char, end_char)`
+/// inside `chapter.paragraphs[para_idx]`. Returns `(None, None)` when the
+/// highlight covers the entire paragraph (or the book text is not loaded yet).
+fn resolve_highlight_span(
+    books: &[Book],
+    book_id: &str,
+    chapter_idx: usize,
+    para_idx: usize,
+    cfi_range: Option<&str>,
+    selected_text: &str,
+) -> (Option<usize>, Option<usize>) {
+    let Some(book) = books
+        .iter()
+        .find(|b| b.id == book_id && (b.loaded || b.file_path.is_none()))
+    else {
+        return (None, None);
+    };
+    let Some(para) = book
+        .document
+        .chapters
+        .get(chapter_idx)
+        .and_then(|c| c.paragraphs.get(para_idx))
+    else {
+        return (None, None);
+    };
+    let para_chars = para.chars().count();
+    if para_chars == 0 {
+        return (None, None);
+    }
+
+    if let Some((s, e)) = cfi_range.and_then(parse_cfi_char_span) {
+        if s < e && e <= para_chars {
+            if s == 0 && e == para_chars {
+                return (None, None);
+            }
+            return (Some(s), Some(e));
+        }
+    }
+
+    let trimmed = selected_text.trim();
+    if !trimmed.is_empty() && trimmed.chars().count() < para_chars {
+        if let Some(byte_start) = para.find(trimmed) {
+            let start = para[..byte_start].chars().count();
+            let end = start + trimmed.chars().count();
+            if start < end && end <= para_chars {
+                return (Some(start), Some(end));
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Parse `, /1:{start}, /1:{end})` character offsets from an EPUB range CFI.
+fn parse_cfi_char_span(cfi: &str) -> Option<(usize, usize)> {
+    let mut parts = cfi.split(",/1:");
+    let _prefix = parts.next()?;
+    let start_str = parts.next()?;
+    let end_str = parts.next()?;
+    let start: usize = start_str
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let end: usize = end_str
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    Some((start, end))
 }
 
 /// Best guess from a stored locator alone: an EPUB CFI names the spine item

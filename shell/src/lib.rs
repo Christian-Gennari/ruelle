@@ -115,6 +115,16 @@ pub enum Action {
     BookSearchPrevPage,
     BookSearchNextPage,
     SelectBookSearchHit(usize),
+    HighlightSpan {
+        chapter_index: usize,
+        paragraph_index: usize,
+        start_char: usize,
+        end_char: usize,
+    },
+    StartWordSelection,
+    CancelWordSelection,
+    CommitWordSelection,
+    SelectWholeParagraph,
     /// Absorbs taps inside an open panel without dismissing it or turning pages.
     Noop,
 }
@@ -123,6 +133,36 @@ pub enum Action {
 struct HitZone {
     rect: Rect,
     action: Action,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WordBox {
+    pub rect: Rect,
+    pub chapter_index: usize,
+    pub paragraph_index: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WordSelection {
+    pub chapter_index: usize,
+    pub paragraph_index: usize,
+    pub anchor_start: usize,
+    pub anchor_end: usize,
+    pub focus_start: usize,
+    pub focus_end: usize,
+    /// True during long-press+drag; false during tap-start / tap-end selection.
+    pub dragged: bool,
+}
+
+impl WordSelection {
+    pub(crate) fn char_range(&self) -> (usize, usize) {
+        (
+            self.anchor_start.min(self.focus_start),
+            self.anchor_end.max(self.focus_end),
+        )
+    }
 }
 
 /// Side-effect signals emitted by `Shell` for the outer platform/daemon loop
@@ -273,6 +313,10 @@ pub struct Shell {
     fonts: FontPack,
     hit_zones: Vec<HitZone>,
     paragraph_zones: Vec<(Rect, usize)>,
+    pub(crate) word_boxes: Vec<WordBox>,
+    pub(crate) active_selection: Option<WordSelection>,
+    pub(crate) word_select_mode: bool,
+    word_select_editing_active: bool,
     /// Interactive progress scrubber bar rect when the reader overlay is open (#73).
     pub(crate) scrubber_track: Option<Rect>,
     pending_signals: Vec<ShellSignal>,
@@ -300,6 +344,10 @@ impl Shell {
             fonts,
             hit_zones: Vec::new(),
             paragraph_zones: Vec::new(),
+            word_boxes: Vec::new(),
+            active_selection: None,
+            word_select_mode: false,
+            word_select_editing_active: false,
             scrubber_track: None,
             pending_signals: Vec::new(),
             partial_count: 0,
@@ -369,6 +417,7 @@ impl Shell {
         pixmap.fill(draw::ink::paper());
         self.hit_zones.clear();
         self.paragraph_zones.clear();
+        self.word_boxes.clear();
         self.scrubber_track = None;
 
         match self.state.screen {
@@ -447,9 +496,121 @@ impl Shell {
                 self.touch_start = Some((x, y, Instant::now()));
                 false
             }
-            InputEvent::TouchMove { .. } => false,
+            InputEvent::TouchMove { x, y } => {
+                if self.state.screen == Screen::Reader
+                    && !self.reader_has_modal()
+                    && !self.word_select_mode
+                {
+                    if let Some((sx, sy, started)) = self.touch_start {
+                        if self.active_selection.is_none()
+                            && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                        {
+                            if let Some(start_word) = self.word_at(sx, sy) {
+                                self.active_selection = Some(WordSelection {
+                                    chapter_index: start_word.chapter_index,
+                                    paragraph_index: start_word.paragraph_index,
+                                    anchor_start: start_word.start_char,
+                                    anchor_end: start_word.end_char,
+                                    focus_start: start_word.start_char,
+                                    focus_end: start_word.end_char,
+                                    dragged: true,
+                                });
+                            }
+                        }
+                        if let Some(sel) = self.active_selection {
+                            if let Some(word) = self.word_in_paragraph_near(
+                                sel.chapter_index,
+                                sel.paragraph_index,
+                                x,
+                                y,
+                            ) {
+                                if word.start_char != sel.focus_start
+                                    || word.end_char != sel.focus_end
+                                {
+                                    if let Some(cur) = &mut self.active_selection {
+                                        cur.focus_start = word.start_char;
+                                        cur.focus_end = word.end_char;
+                                        cur.dragged = true;
+                                    }
+                                    self.render_typing(display);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
             InputEvent::TouchUp { x, y } => {
                 let start = self.touch_start.take();
+                // Commit a long-press+drag word-span highlight (#76).
+                if let Some(mut sel) = self.active_selection.filter(|s| s.dragged) {
+                    self.active_selection = None;
+                    if let Some(word) =
+                        self.word_in_paragraph_near(sel.chapter_index, sel.paragraph_index, x, y)
+                    {
+                        sel.focus_start = word.start_char;
+                        sel.focus_end = word.end_char;
+                    }
+                    let (start_char, end_char) = sel.char_range();
+                    self.apply_action(
+                        Action::HighlightSpan {
+                            chapter_index: sel.chapter_index,
+                            paragraph_index: sel.paragraph_index,
+                            start_char,
+                            end_char,
+                        },
+                        display,
+                    );
+                    return true;
+                }
+                // Tap-start -> tap-end word selection mode (#76).
+                if self.word_select_mode && self.state.screen == Screen::Reader {
+                    let hit = self
+                        .hit_zones
+                        .iter()
+                        .rev()
+                        .find(|z| z.rect.contains(x, y))
+                        .map(|z| z.action.clone());
+                    if let Some(action) = hit {
+                        self.apply_action(action, display);
+                        return true;
+                    }
+                    if let Some(word) = self.word_at(x, y) {
+                        if let Some(sel) = self.active_selection {
+                            if word.chapter_index == sel.chapter_index
+                                && word.paragraph_index == sel.paragraph_index
+                            {
+                                let start_char = sel.anchor_start.min(word.start_char);
+                                let end_char = sel.anchor_end.max(word.end_char);
+                                self.active_selection = None;
+                                self.word_select_mode = false;
+                                self.apply_action(
+                                    Action::HighlightSpan {
+                                        chapter_index: sel.chapter_index,
+                                        paragraph_index: sel.paragraph_index,
+                                        start_char,
+                                        end_char,
+                                    },
+                                    display,
+                                );
+                                return true;
+                            }
+                        }
+                        self.active_selection = Some(WordSelection {
+                            chapter_index: word.chapter_index,
+                            paragraph_index: word.paragraph_index,
+                            anchor_start: word.start_char,
+                            anchor_end: word.end_char,
+                            focus_start: word.start_char,
+                            focus_end: word.end_char,
+                            dragged: false,
+                        });
+                        self.render_typing(display);
+                        return true;
+                    }
+                    return false;
+                }
                 // Taps or drags on the interactive progress scrubber preview the
                 // target page without triggering a swipe-dismiss (#73).
                 if let Some(track) = self.scrubber_track {
@@ -468,6 +629,35 @@ impl Shell {
                 if let Some((sx, sy, started)) = start {
                     let dx = x - sx;
                     let dy = y - sy;
+                    // Long-press on a word then dragging straight to another word
+                    // (even if the touchscreen sent only TouchDown + TouchUp) creates a span (#76).
+                    if self.state.screen == Screen::Reader
+                        && !self.reader_has_modal()
+                        && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                        && (dx.abs() >= long_press_jitter || dy.abs() >= long_press_jitter)
+                    {
+                        if let Some(start_word) = self.word_at(sx, sy) {
+                            if let Some(end_word) = self.word_in_paragraph_near(
+                                start_word.chapter_index,
+                                start_word.paragraph_index,
+                                x,
+                                y,
+                            ) {
+                                let start_char = start_word.start_char.min(end_word.start_char);
+                                let end_char = start_word.end_char.max(end_word.end_char);
+                                self.apply_action(
+                                    Action::HighlightSpan {
+                                        chapter_index: start_word.chapter_index,
+                                        paragraph_index: start_word.paragraph_index,
+                                        start_char,
+                                        end_char,
+                                    },
+                                    display,
+                                );
+                                return true;
+                            }
+                        }
+                    }
                     // Horizontal swipe navigation
                     if dx.abs() >= swipe_threshold && dx.abs() > dy.abs() * 2 {
                         let swipe_left = dx < 0;
@@ -495,7 +685,7 @@ impl Shell {
                             }
                         }
                     }
-                    // Long-press on a reader paragraph creates/opens a highlight
+                    // Long-press without drag on a reader paragraph creates/opens a whole-paragraph highlight
                     if self.state.screen == Screen::Reader
                         && !self.reader_has_modal()
                         && dx.abs() < long_press_jitter
@@ -597,6 +787,7 @@ impl Shell {
             || self.state.typography_sheet_open
             || self.state.highlights_panel_open
             || self.state.annotation_sheet_open
+            || self.word_select_mode
     }
 
     fn swipe_action(&self, swipe_left: bool) -> Option<Action> {
@@ -641,6 +832,49 @@ impl Shell {
             .iter()
             .find(|(rect, _)| rect.contains(x, y))
             .map(|(_, idx)| *idx)
+    }
+
+    fn word_at(&self, x: i32, y: i32) -> Option<WordBox> {
+        if let Some(w) = self.word_boxes.iter().find(|w| w.rect.contains(x, y)) {
+            return Some(*w);
+        }
+        // Forgiving fallback: nearest word within the same paragraph band.
+        let para_idx = self.paragraph_at(x, y)?;
+        let ch_idx = self
+            .state
+            .active_book()
+            .and_then(|b| b.active_page())
+            .map(|p| p.chapter_index)?;
+        self.word_in_paragraph_near(ch_idx, para_idx, x, y)
+    }
+
+    fn word_in_paragraph_near(
+        &self,
+        chapter_index: usize,
+        paragraph_index: usize,
+        x: i32,
+        y: i32,
+    ) -> Option<WordBox> {
+        let mut best: Option<(i64, WordBox)> = None;
+        for w in self
+            .word_boxes
+            .iter()
+            .filter(|w| w.chapter_index == chapter_index && w.paragraph_index == paragraph_index)
+        {
+            if w.rect.contains(x, y) {
+                return Some(*w);
+            }
+            let cx = (w.rect.x + w.rect.width / 2) as i64;
+            let cy = (w.rect.y + w.rect.height / 2) as i64;
+            // Weight vertical distance more strongly so words on the target line win.
+            let dx = x as i64 - cx;
+            let dy = (y as i64 - cy) * 4;
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(bd, _)| d2 < bd) {
+                best = Some((d2, *w));
+            }
+        }
+        best.map(|(_, w)| w)
     }
 
     /// Expose a named target center for scripted simulator tests.
@@ -944,6 +1178,9 @@ impl Shell {
                 self.state.scrubber_preview_page = None;
                 self.state.goto_page_open = false;
                 self.state.goto_page_draft.clear();
+                self.word_select_mode = false;
+                self.word_select_editing_active = false;
+                self.active_selection = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleFooterProgress => {
@@ -1114,6 +1351,8 @@ impl Shell {
                     h.book_id == book.id
                         && h.chapter_index == chapter_idx
                         && h.paragraph_index == para_idx
+                        && h.start_char.is_none()
+                        && h.end_char.is_none()
                 }) {
                     self.state.active_highlight_index = Some(existing_idx);
                     self.state.annotation_sheet_open = true;
@@ -1445,6 +1684,108 @@ impl Shell {
             Action::SelectBookSearchHit(idx) => {
                 if self.state.select_book_search_hit(idx) {
                     self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::HighlightSpan {
+                chapter_index,
+                paragraph_index,
+                start_char,
+                end_char,
+            } => {
+                if self.state.active_book().is_some_and(|b| b.open_failed) {
+                    return;
+                }
+                let Some(book) = self.state.active_book().cloned() else {
+                    return;
+                };
+                self.word_select_mode = false;
+                self.active_selection = None;
+                let para_len = book
+                    .document
+                    .chapters
+                    .get(chapter_index)
+                    .and_then(|c| c.paragraphs.get(paragraph_index))
+                    .map(|p| p.chars().count())
+                    .unwrap_or(0);
+                let lo = start_char.min(end_char).min(para_len);
+                let hi = start_char.max(end_char).min(para_len);
+                if lo >= hi {
+                    return;
+                }
+                let span = if lo == 0 && hi == para_len {
+                    None
+                } else {
+                    Some((lo, hi))
+                };
+                if self.word_select_editing_active {
+                    self.word_select_editing_active = false;
+                    self.state
+                        .update_active_highlight_span((chapter_index, paragraph_index), span);
+                    self.state.annotation_sheet_open = true;
+                } else {
+                    self.state.add_highlight_span(
+                        book.id,
+                        (chapter_index, paragraph_index),
+                        span,
+                        String::new(),
+                        String::new(),
+                        self.state.active_pen,
+                        vec![],
+                    );
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::StartWordSelection => {
+                self.state.annotation_sheet_open = false;
+                self.word_select_mode = true;
+                self.word_select_editing_active = self.state.active_highlight_index.is_some();
+                self.active_selection = None;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CancelWordSelection => {
+                let reopen = self.word_select_editing_active;
+                self.word_select_mode = false;
+                self.word_select_editing_active = false;
+                self.active_selection = None;
+                if reopen && self.state.active_highlight_index.is_some() {
+                    self.state.annotation_sheet_open = true;
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CommitWordSelection => {
+                if let Some(sel) = self.active_selection.take() {
+                    let (start_char, end_char) = sel.char_range();
+                    self.apply_action(
+                        Action::HighlightSpan {
+                            chapter_index: sel.chapter_index,
+                            paragraph_index: sel.paragraph_index,
+                            start_char,
+                            end_char,
+                        },
+                        display,
+                    );
+                }
+            }
+            Action::SelectWholeParagraph => {
+                if self.word_select_editing_active {
+                    if let Some(idx) = self.state.active_highlight_index {
+                        if let Some((ch, para)) = self
+                            .state
+                            .highlights
+                            .get(idx)
+                            .map(|h| (h.chapter_index, h.paragraph_index))
+                        {
+                            self.state.update_active_highlight_span((ch, para), None);
+                        }
+                    }
+                    self.word_select_mode = false;
+                    self.word_select_editing_active = false;
+                    self.active_selection = None;
+                    self.state.annotation_sheet_open = true;
+                    self.render(display, RefreshMode::Partial);
+                } else if let Some(sel) = self.active_selection.take() {
+                    self.word_select_mode = false;
+                    self.apply_action(Action::HighlightParagraph(sel.paragraph_index), display);
                 }
             }
             Action::Noop => {}
@@ -2247,5 +2588,103 @@ mod tests {
         assert_eq!(shell.state.active_book().unwrap().current_page, hit_page);
         assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
         assert_eq!(display.log.last().map(|(_, m)| *m), Some(RefreshMode::Full));
+    }
+
+    #[test]
+    fn word_span_highlight_drag_and_tap_selection_anchor_exact_cfi() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+
+        // Find words in paragraph 0 ("You have power over your mind — not outside events...")
+        let p0_words: Vec<WordBox> = shell
+            .word_boxes
+            .iter()
+            .copied()
+            .filter(|w| w.chapter_index == 0 && w.paragraph_index == 0)
+            .collect();
+        assert!(p0_words.len() >= 6, "expected >= 6 words in paragraph 0");
+
+        let w1 = p0_words[1]; // "have"
+        let w4 = p0_words[4]; // "mind"
+        let (x1, y1) = (
+            (w1.rect.x + w1.rect.width / 2) as i32,
+            (w1.rect.y + w1.rect.height / 2) as i32,
+        );
+        let (x4, y4) = (
+            (w4.rect.x + w4.rect.width / 2) as i32,
+            (w4.rect.y + w4.rect.height / 2) as i32,
+        );
+
+        // Long-press word 1, drag to word 4, lift -> highlights exact word span + opens sheet.
+        shell.handle_input(InputEvent::TouchDown { x: x1, y: y1 }, &mut display);
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        assert!(shell.handle_input(InputEvent::TouchMove { x: x4, y: y4 }, &mut display));
+        assert!(shell.active_selection.is_some());
+        assert!(shell.handle_input(InputEvent::TouchUp { x: x4, y: y4 }, &mut display));
+        assert!(shell.state.annotation_sheet_open);
+        let hl_idx = shell.state.active_highlight_index.expect("active highlight");
+        let hl = &shell.state.highlights[hl_idx];
+        assert_eq!(hl.start_char, Some(w1.start_char));
+        assert_eq!(hl.end_char, Some(w4.end_char));
+        assert_eq!(hl.selected_text, "seek retreats for themselves,");
+        assert!(
+            hl.cfi_range
+                .as_deref()
+                .is_some_and(|c| c.contains(&format!(",/1:{},/1:{}", w1.start_char, w4.end_char))),
+            "expected exact sub-paragraph CFI, got {:?}",
+            hl.cfi_range
+        );
+
+        // Tap "Select words" in the Annotation Sheet -> tap word 2 then word 3 to refine the span.
+        let (swx, swy) = shell
+            .hit_center(&Action::StartWordSelection)
+            .expect("Select words link");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: swx, y: swy }, &mut display));
+        assert!(shell.word_select_mode);
+        let w2 = p0_words[2]; // "retreats"
+        let w3 = p0_words[3]; // "for"
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: (w2.rect.x + w2.rect.width / 2) as i32,
+                y: (w2.rect.y + w2.rect.height / 2) as i32,
+            },
+            &mut display
+        ));
+        assert!(shell.word_select_mode, "waiting for end word");
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: (w3.rect.x + w3.rect.width / 2) as i32,
+                y: (w3.rect.y + w3.rect.height / 2) as i32,
+            },
+            &mut display
+        ));
+        assert!(!shell.word_select_mode);
+        assert!(shell.state.annotation_sheet_open);
+        let hl = &shell.state.highlights[hl_idx];
+        assert_eq!(hl.selected_text, "retreats for");
+        assert_eq!(hl.start_char, Some(w2.start_char));
+        assert_eq!(hl.end_char, Some(w3.end_char));
+
+        // Close sheet and verify whole-paragraph long-press without drag still works on paragraph 1.
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        let p1_word = shell
+            .word_boxes
+            .iter()
+            .copied()
+            .find(|w| w.chapter_index == 0 && w.paragraph_index == 1)
+            .expect("word in paragraph 1");
+        let (px, py) = (
+            (p1_word.rect.x + p1_word.rect.width / 2) as i32,
+            (p1_word.rect.y + p1_word.rect.height / 2) as i32,
+        );
+        shell.handle_input(InputEvent::TouchDown { x: px, y: py }, &mut display);
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        assert!(shell.handle_input(InputEvent::TouchUp { x: px, y: py }, &mut display));
+        assert!(shell.state.annotation_sheet_open);
+        let p1_hl = &shell.state.highlights[shell.state.active_highlight_index.unwrap()];
+        assert_eq!(p1_hl.paragraph_index, 1);
+        assert_eq!(p1_hl.start_char, None, "long-press without drag highlights whole paragraph");
     }
 }
