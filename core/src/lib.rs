@@ -92,6 +92,8 @@ pub struct Book {
     /// resolved to. Repeated changes reuse it instead of rounding down to a
     /// page start each time; a page turn makes it stale.
     pub reflow_anchor: Option<((usize, usize, usize), usize)>,
+    /// Previous page to jump back to after a non-adjacent jump (in-memory only).
+    pub jump_back_page: Option<usize>,
     /// The file could not be opened and an error page is shown instead: never
     /// save progress or highlights against it.
     pub open_failed: bool,
@@ -146,6 +148,7 @@ fn lazy_book(
         loaded: !downloaded,
         saved_progress: prog,
         reflow_anchor: None,
+        jump_back_page: None,
         open_failed: false,
         needs_download: !downloaded,
     };
@@ -198,6 +201,9 @@ impl Book {
         self.reflow_anchor = anchor.map(|a| (a, self.current_page.min(self.total_pages - 1)));
         if self.current_page >= self.total_pages {
             self.current_page = self.total_pages - 1;
+        }
+        if let Some(back) = self.jump_back_page {
+            self.jump_back_page = Some(back.min(self.total_pages - 1));
         }
         if let Some(p) = self.pages.get(self.current_page) {
             self.chapter_title = p.chapter_title.clone();
@@ -391,6 +397,11 @@ pub struct AppState {
     pub typography_sheet_open: bool,
     pub highlights_panel_open: bool,
     pub annotation_sheet_open: bool,
+    /// Preview page chosen on the reader overlay progress bar before confirming (#73).
+    pub scrubber_preview_page: Option<usize>,
+    /// True while the "Go to page" number keypad is open inside the reader overlay (#73).
+    pub goto_page_open: bool,
+    pub goto_page_draft: String,
     pub typography: TypographySettings,
 
     // Topic picker & margin note composer buffers
@@ -544,6 +555,9 @@ impl AppState {
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: false,
+            scrubber_preview_page: None,
+            goto_page_open: false,
+            goto_page_draft: String::new(),
             typography,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
@@ -753,6 +767,7 @@ impl AppState {
                 loaded: true,
                 saved_progress: None,
                 reflow_anchor: None,
+                jump_back_page: None,
                 open_failed: false,
                 needs_download: false,
             };
@@ -875,6 +890,9 @@ impl AppState {
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: true,
+            scrubber_preview_page: None,
+            goto_page_open: false,
+            goto_page_draft: String::new(),
             typography: typo,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
@@ -969,6 +987,7 @@ impl AppState {
             loaded: true,
             saved_progress: None,
             reflow_anchor: None,
+            jump_back_page: None,
             open_failed: false,
             needs_download: false,
         };
@@ -1161,6 +1180,7 @@ impl AppState {
         let Some(book_idx) = self.books.iter().position(|b| b.id == hl.book_id) else {
             return false;
         };
+        let same_book = self.screen == Screen::Reader && self.active_book_index == book_idx;
         self.ensure_book_loaded(book_idx);
         self.active_book_index = book_idx;
         if let Some(book) = self.books.get_mut(book_idx) {
@@ -1170,6 +1190,10 @@ impl AppState {
                         .iter()
                         .any(|pp| pp.paragraph_index == hl.paragraph_index)
             }) {
+                let from = book.current_page;
+                if same_book && page_idx.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
+                    book.jump_back_page = Some(from);
+                }
                 book.current_page = page_idx;
                 book.chapter_title = book.pages[page_idx].chapter_title.clone();
             }
@@ -1180,6 +1204,9 @@ impl AppState {
         self.toc_open = false;
         self.typography_sheet_open = false;
         self.highlights_panel_open = false;
+        self.scrubber_preview_page = None;
+        self.goto_page_open = false;
+        self.goto_page_draft.clear();
         self.annotation_sheet_open = true;
         true
     }
@@ -1268,6 +1295,9 @@ impl AppState {
             self.typography_sheet_open = false;
             self.highlights_panel_open = false;
             self.annotation_sheet_open = false;
+            self.scrubber_preview_page = None;
+            self.goto_page_open = false;
+            self.goto_page_draft.clear();
         }
     }
 
@@ -1295,19 +1325,68 @@ impl AppState {
         true
     }
 
-    pub fn jump_to_chapter(&mut self, chapter_index: usize) {
+    /// Minimum page distance that triggers the "Back to p. N" chip (#74).
+    pub const JUMP_BACK_THRESHOLD: usize = 3;
+
+    /// Jump to `target_page` (0-indexed) in the active book, recording the
+    /// previous page for the "Back to p. N" chip when moving at least 3 pages.
+    pub fn jump_to_page(&mut self, target_page: usize) -> bool {
         let Some(book) = self.books.get_mut(self.active_book_index) else {
-            return;
+            return false;
         };
-        if let Some(pos) = book
-            .pages
-            .iter()
-            .position(|p| p.chapter_index == chapter_index)
-        {
-            book.current_page = pos;
-            self.toc_open = false;
-            self.reader_overlay_open = false;
-            self.persist_active_progress();
+        let target = target_page.min(book.total_pages.saturating_sub(1));
+        let from = book.current_page;
+        if target == from {
+            return false;
+        }
+        if target.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
+            book.jump_back_page = Some(from);
+        }
+        book.current_page = target;
+        self.reader_overlay_open = false;
+        self.toc_open = false;
+        self.typography_sheet_open = false;
+        self.highlights_panel_open = false;
+        self.scrubber_preview_page = None;
+        self.goto_page_open = false;
+        self.goto_page_draft.clear();
+        self.persist_active_progress();
+        true
+    }
+
+    /// Return to the saved pre-jump page and clear the chip (#74).
+    pub fn jump_back(&mut self) -> bool {
+        let Some(book) = self.books.get_mut(self.active_book_index) else {
+            return false;
+        };
+        let Some(target) = book.jump_back_page.take() else {
+            return false;
+        };
+        book.current_page = target.min(book.total_pages.saturating_sub(1));
+        self.persist_active_progress();
+        true
+    }
+
+    pub fn dismiss_jump_back(&mut self) {
+        if let Some(book) = self.books.get_mut(self.active_book_index) {
+            book.jump_back_page = None;
+        }
+    }
+
+    pub fn jump_to_chapter(&mut self, chapter_index: usize) {
+        let pos = self.books.get(self.active_book_index).and_then(|book| {
+            book.pages
+                .iter()
+                .position(|p| p.chapter_index == chapter_index)
+        });
+        if let Some(pos) = pos {
+            if !self.jump_to_page(pos) {
+                self.toc_open = false;
+                self.reader_overlay_open = false;
+                self.scrubber_preview_page = None;
+                self.goto_page_open = false;
+                self.goto_page_draft.clear();
+            }
         }
     }
 
@@ -1319,8 +1398,12 @@ impl AppState {
             return false;
         };
         book.remote_locator = None;
+        let from = book.current_page;
         let target_page = ((remote_pct as usize * book.total_pages.saturating_sub(1)) / 100)
             .min(book.total_pages.saturating_sub(1));
+        if target_page.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
+            book.jump_back_page = Some(from);
+        }
         book.current_page = target_page;
         book.percent = remote_pct;
         if let Some(page) = book.pages.get(book.current_page) {
@@ -1337,6 +1420,10 @@ impl AppState {
         // The running head follows the page even when nothing is saved.
         if let Some(p) = book.pages.get(book.current_page) {
             book.chapter_title = p.chapter_title.clone();
+        }
+        if book.loaded && !book.open_failed && !book.needs_download && book.total_pages > 1 {
+            let denom = book.total_pages.saturating_sub(1).max(1);
+            book.percent = ((book.current_page * 100) / denom).min(100) as u8;
         }
         // A book that is not on the Kobo shows a one-page placeholder; saving
         // "page 1 of 1" would push 0 % to Nostos over the real position.

@@ -2,8 +2,8 @@
 
 use crate::draw::{
     draw_chevron, draw_hline, draw_pen_mark, draw_ruelle_glyph, draw_ruelle_mark, draw_text,
-    draw_text_centered, fill_circle, fill_rect, ink, measure_text, stroke_rect, truncate_to_width,
-    wrap_clamped, wrap_text,
+    draw_text_centered, fill_circle, fill_rect, ink, measure_text, stroke_circle, stroke_rect,
+    truncate_to_width, wrap_clamped, wrap_text,
 };
 use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
 use crate::{Action, Metrics, Shell};
@@ -1561,6 +1561,79 @@ impl Shell {
             );
         }
 
+        // Jump-back chip (#74): shown after a jump of >= 3 pages until next jump or dismissed.
+        if !self.state.annotation_sheet_open && !self.state.reader_overlay_open {
+            if let Some(back_page) = book.jump_back_page {
+                let chip_h = m.px(72.0);
+                let chip_y = if remote_banner_pct.is_some() {
+                    footer_top - m.px(120.0) - chip_h - m.px(16.0)
+                } else {
+                    footer_top - chip_h - m.px(16.0)
+                };
+                let label = format!("Back to p. {}", back_page + 1);
+                let ls = m.sp(24.0);
+                let lw = measure_text(&self.fonts.sans_bold, &label, ls);
+                let pad_x = m.px(24.0);
+                let chev_w = m.px(24.0);
+                let close_w = m.px(68.0);
+                let chip_w = (pad_x + chev_w + lw + pad_x + close_w).min(max_w);
+                let chip_x = (w - chip_w) / 2.0;
+                fill_rect(pixmap, chip_x, chip_y, chip_w, chip_h, ink::paper());
+                stroke_rect(pixmap, chip_x, chip_y, chip_w, chip_h, ink::ink(), m.px(3.0));
+                let mid = chip_y + chip_h / 2.0;
+                draw_chevron(
+                    pixmap,
+                    chip_x + pad_x + m.px(4.0),
+                    mid,
+                    m.px(18.0),
+                    true,
+                    ink::ink(),
+                    m.px(3.0),
+                );
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &label,
+                    ls,
+                    chip_x + pad_x + chev_w,
+                    mid + ls * 0.34,
+                    ink::ink(),
+                );
+                let sep_x = chip_x + chip_w - close_w;
+                fill_rect(
+                    pixmap,
+                    sep_x,
+                    chip_y + m.px(14.0),
+                    m.px(2.0),
+                    chip_h - m.px(28.0),
+                    ink::wash(),
+                );
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    "×",
+                    m.sp(30.0),
+                    sep_x + close_w / 2.0,
+                    mid + m.sp(30.0) * 0.30,
+                    ink::muted(),
+                );
+                self.register_hit(
+                    chip_x,
+                    chip_y,
+                    chip_w - close_w,
+                    chip_h,
+                    Action::JumpBack,
+                );
+                self.register_hit(
+                    sep_x,
+                    chip_y,
+                    close_w,
+                    chip_h,
+                    Action::DismissJumpBack,
+                );
+            }
+        }
+
         // Footer: progress rule with your place — tap to toggle Book vs Chapter (#72).
         if !self.state.annotation_sheet_open {
             let fy = footer_top + m.px(40.0);
@@ -2133,6 +2206,287 @@ impl Shell {
                 );
                 self.register_hit(x, y, opt_w, opt_h, Action::SetFullRefreshInterval(pages));
             }
+        } else if self.state.goto_page_open {
+            // "Go to page" number keypad sheet (#73)
+            let sh = m.px(576.0);
+            let sy = h - sh;
+            fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
+            draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+            draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+            self.register_hit(0.0, sy, w, sh, Action::Noop);
+
+            let mut y = sy + m.px(54.0);
+            self.caps(pixmap, "Go to page", m.sp(20.0), margin, y, ink::ink());
+            let range_lbl = format!("1 – {}", book.total_pages);
+            let rw = self.caps_width(&range_lbl, m.sp(18.0));
+            self.caps(
+                pixmap,
+                &range_lbl,
+                m.sp(18.0),
+                w - margin - rw,
+                y,
+                ink::muted(),
+            );
+            y += m.px(24.0);
+
+            // Input field + Go button
+            let field_h = m.px(84.0);
+            let go_w = m.px(160.0);
+            let gap = m.px(16.0);
+            let field_w = pw - go_w - gap;
+            stroke_rect(pixmap, margin, y, field_w, field_h, ink::ink(), m.px(3.0));
+            let draft = self.state.goto_page_draft.clone();
+            let parsed = draft.parse::<usize>().ok();
+            let valid_page = parsed.filter(|&n| n >= 1 && n <= book.total_pages);
+            let fs = m.sp(38.0);
+            let base = y + field_h / 2.0 + fs * 0.34;
+            if draft.is_empty() {
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    "Enter page number",
+                    m.sp(30.0),
+                    margin + m.px(24.0),
+                    y + field_h / 2.0 + m.sp(30.0) * 0.32,
+                    ink::faint(),
+                );
+            } else {
+                let shown = format!("{draft}|");
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &shown,
+                    fs,
+                    margin + m.px(24.0),
+                    base,
+                    ink::ink(),
+                );
+                let dw = measure_text(&self.fonts.sans_bold, &shown, fs);
+                let preview = if let Some(n) = valid_page {
+                    book.pages
+                        .get(n - 1)
+                        .map(|p| p.chapter_title.as_str())
+                        .unwrap_or("")
+                } else {
+                    "Out of range"
+                };
+                if !preview.is_empty() {
+                    let px_start = margin + m.px(44.0) + dw;
+                    let avail = (margin + field_w - m.px(20.0) - px_start).max(0.0);
+                    if avail > m.px(40.0) {
+                        self.text_fit(
+                            pixmap,
+                            &self.fonts.serif_italic.clone(),
+                            preview,
+                            m.sp(26.0),
+                            px_start,
+                            y + field_h / 2.0 + m.sp(26.0) * 0.32,
+                            avail,
+                            ink::muted(),
+                        );
+                    }
+                }
+            }
+            if valid_page.is_some() {
+                self.button_primary(
+                    pixmap,
+                    m,
+                    margin + field_w + gap,
+                    y,
+                    go_w,
+                    field_h,
+                    "Go",
+                    Action::ConfirmGoToPage,
+                );
+            } else {
+                self.button_secondary(
+                    pixmap,
+                    m,
+                    margin + field_w + gap,
+                    y,
+                    go_w,
+                    field_h,
+                    "Go",
+                    None,
+                );
+            }
+            y += field_h + m.px(24.0);
+
+            // 4x3 numeric keypad
+            let key_gap = m.px(14.0);
+            let key_w = (pw - key_gap * 2.0) / 3.0;
+            let key_h = m.px(80.0);
+            let rows: [[(&str, Action); 3]; 4] = [
+                [
+                    ("1", Action::GoToPageDigit('1')),
+                    ("2", Action::GoToPageDigit('2')),
+                    ("3", Action::GoToPageDigit('3')),
+                ],
+                [
+                    ("4", Action::GoToPageDigit('4')),
+                    ("5", Action::GoToPageDigit('5')),
+                    ("6", Action::GoToPageDigit('6')),
+                ],
+                [
+                    ("7", Action::GoToPageDigit('7')),
+                    ("8", Action::GoToPageDigit('8')),
+                    ("9", Action::GoToPageDigit('9')),
+                ],
+                [
+                    ("Cancel", Action::CloseGoToPage),
+                    ("0", Action::GoToPageDigit('0')),
+                    ("Delete", Action::GoToPageBackspace),
+                ],
+            ];
+            for row in rows {
+                for (c, (label, act)) in row.into_iter().enumerate() {
+                    let kx = margin + c as f32 * (key_w + key_gap);
+                    stroke_rect(pixmap, kx, y, key_w, key_h, ink::rule(), m.px(2.0));
+                    let is_digit = label.len() == 1;
+                    let ks = if is_digit { m.sp(38.0) } else { m.sp(26.0) };
+                    let font = if is_digit {
+                        &self.fonts.sans_bold
+                    } else {
+                        &self.fonts.sans
+                    };
+                    draw_text_centered(
+                        pixmap,
+                        font,
+                        label,
+                        ks,
+                        kx + key_w / 2.0,
+                        y + key_h / 2.0 + ks * 0.34,
+                        if is_digit { ink::ink() } else { ink::muted() },
+                    );
+                    self.register_hit(kx, y, key_w, key_h, act);
+                }
+                y += key_h + key_gap;
+            }
+        } else {
+            // Interactive progress bar scrubber at bottom of reader overlay (#73)
+            let sh = m.px(228.0);
+            let sy = h - sh;
+            fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
+            draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+            draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+            self.register_hit(0.0, sy, w, sh, Action::Noop);
+
+            let preview_page = self
+                .state
+                .scrubber_preview_page
+                .unwrap_or(book.current_page)
+                .min(book.total_pages.saturating_sub(1));
+            let has_pending_jump = self
+                .state
+                .scrubber_preview_page
+                .is_some_and(|p| p != book.current_page);
+            let preview_chapter = book
+                .pages
+                .get(preview_page)
+                .map(|p| p.chapter_title.as_str())
+                .unwrap_or(&book.chapter_title);
+
+            // Top row: preview text left, Go (when scrubbing) + Go to page right.
+            let btn_h = m.px(64.0);
+            let row_y = sy + m.px(26.0);
+            let goto_lbl = "Go to page";
+            let goto_w = measure_text(&self.fonts.sans_bold, goto_lbl, m.sp(24.0)) + m.px(36.0);
+            let go_w = if has_pending_jump { m.px(104.0) } else { 0.0 };
+            let btn_gap = if has_pending_jump { m.px(14.0) } else { 0.0 };
+            let right_reserved = goto_w + go_w + btn_gap + m.px(20.0);
+
+            let goto_x = w - margin - goto_w;
+            stroke_rect(pixmap, goto_x, row_y, goto_w, btn_h, ink::rule(), m.px(2.0));
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans_bold,
+                goto_lbl,
+                m.sp(24.0),
+                goto_x + goto_w / 2.0,
+                row_y + btn_h / 2.0 + m.sp(24.0) * 0.34,
+                ink::ink(),
+            );
+            self.register_hit(goto_x, row_y, goto_w, btn_h, Action::OpenGoToPage);
+
+            if has_pending_jump {
+                let go_x = goto_x - btn_gap - go_w;
+                self.button_primary(
+                    pixmap,
+                    m,
+                    go_x,
+                    row_y,
+                    go_w,
+                    btn_h,
+                    "Go",
+                    Action::ConfirmScrubberJump,
+                );
+            }
+
+            let preview_line = if preview_chapter.is_empty() {
+                format!("p. {} of {}", preview_page + 1, book.total_pages)
+            } else {
+                format!(
+                    "p. {} of {} · {}",
+                    preview_page + 1,
+                    book.total_pages,
+                    preview_chapter
+                )
+            };
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif.clone(),
+                &preview_line,
+                m.sp(28.0),
+                margin,
+                row_y + btn_h / 2.0 + m.sp(28.0) * 0.32,
+                (pw - right_reserved).max(m.px(120.0)),
+                ink::ink(),
+            );
+
+            // Interactive progress track
+            let track_y = sy + m.px(144.0);
+            let frac = if book.total_pages <= 1 {
+                0.0
+            } else {
+                (preview_page as f32 / (book.total_pages - 1) as f32).clamp(0.0, 1.0)
+            };
+            fill_rect(
+                pixmap,
+                margin,
+                track_y - m.px(2.0),
+                pw,
+                m.px(4.0),
+                ink::wash(),
+            );
+            fill_rect(
+                pixmap,
+                margin,
+                track_y - m.px(3.0),
+                pw * frac,
+                m.px(6.0),
+                ink::ink(),
+            );
+            let knob_x = margin + pw * frac;
+            let knob_r = m.px(16.0);
+            fill_circle(pixmap, knob_x, track_y, knob_r, ink::paper());
+            stroke_circle(pixmap, knob_x, track_y, knob_r, ink::ink(), m.px(4.0));
+            if has_pending_jump {
+                fill_circle(pixmap, knob_x, track_y, m.px(6.0), ink::ink());
+            }
+            self.scrubber_track = Some(Rect {
+                x: margin.max(0.0) as u32,
+                y: (track_y - m.px(42.0)).max(0.0) as u32,
+                width: pw.max(1.0) as u32,
+                height: m.px(84.0) as u32,
+            });
+
+            // Endpoints
+            let es = m.sp(18.0);
+            let eb = sy + m.px(198.0);
+            self.caps(pixmap, "1", es, margin, eb, ink::faint());
+            let end_lbl = format!("{}", book.total_pages);
+            let ew = self.caps_width(&end_lbl, es);
+            self.caps(pixmap, &end_lbl, es, w - margin - ew, eb, ink::faint());
         }
     }
 

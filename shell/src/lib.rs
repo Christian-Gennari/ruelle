@@ -48,6 +48,15 @@ pub enum Action {
     CloseReaderOverlay,
     CloseReaderModal,
     ToggleFooterProgress,
+    ScrubberPreview(usize),
+    ConfirmScrubberJump,
+    OpenGoToPage,
+    CloseGoToPage,
+    GoToPageDigit(char),
+    GoToPageBackspace,
+    ConfirmGoToPage,
+    JumpBack,
+    DismissJumpBack,
     ToggleToc,
     TocPrevPage,
     TocNextPage,
@@ -257,6 +266,8 @@ pub struct Shell {
     fonts: FontPack,
     hit_zones: Vec<HitZone>,
     paragraph_zones: Vec<(Rect, usize)>,
+    /// Interactive progress scrubber bar rect when the reader overlay is open (#73).
+    pub(crate) scrubber_track: Option<Rect>,
     pending_signals: Vec<ShellSignal>,
     partial_count: u32,
     touch_start: Option<(i32, i32, Instant)>,
@@ -282,6 +293,7 @@ impl Shell {
             fonts,
             hit_zones: Vec::new(),
             paragraph_zones: Vec::new(),
+            scrubber_track: None,
             pending_signals: Vec::new(),
             partial_count: 0,
             touch_start: None,
@@ -350,6 +362,7 @@ impl Shell {
         pixmap.fill(draw::ink::paper());
         self.hit_zones.clear();
         self.paragraph_zones.clear();
+        self.scrubber_track = None;
 
         match self.state.screen {
             Screen::FirstRun => self.draw_first_run(&mut pixmap, m, spec.is_color),
@@ -429,6 +442,21 @@ impl Shell {
             InputEvent::TouchMove { .. } => false,
             InputEvent::TouchUp { x, y } => {
                 let start = self.touch_start.take();
+                // Taps or drags on the interactive progress scrubber preview the
+                // target page without triggering a swipe-dismiss (#73).
+                if let Some(track) = self.scrubber_track {
+                    let started_in_track = start.is_some_and(|(sx, sy, _)| track.contains(sx, sy));
+                    if track.contains(x, y) || started_in_track {
+                        if let Some(book) = self.state.active_book() {
+                            let last = book.total_pages.saturating_sub(1);
+                            let frac = ((x as f32 - track.x as f32) / track.width.max(1) as f32)
+                                .clamp(0.0, 1.0);
+                            let target = (frac * last as f32).round() as usize;
+                            self.apply_action(Action::ScrubberPreview(target), display);
+                            return true;
+                        }
+                    }
+                }
                 if let Some((sx, sy, started)) = start {
                     let dx = x - sx;
                     let dy = y - sy;
@@ -627,6 +655,9 @@ impl Shell {
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
                 self.state.annotation_sheet_open = false;
+                self.state.scrubber_preview_page = None;
+                self.state.goto_page_open = false;
+                self.state.goto_page_draft.clear();
                 self.state.pair_editing_url = false;
                 if was_reader && self.state.auto_sync_progress && self.state.nostos_connected {
                     self.pending_signals.push(ShellSignal::RequestSync {
@@ -867,6 +898,9 @@ impl Shell {
                     self.state.toc_open = false;
                     self.state.typography_sheet_open = false;
                     self.state.highlights_panel_open = false;
+                    self.state.scrubber_preview_page = None;
+                    self.state.goto_page_open = false;
+                    self.state.goto_page_draft.clear();
                 }
                 self.render(display, RefreshMode::Partial);
             }
@@ -875,6 +909,9 @@ impl Shell {
                 self.state.toc_open = false;
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
+                self.state.scrubber_preview_page = None;
+                self.state.goto_page_open = false;
+                self.state.goto_page_draft.clear();
                 self.render(display, RefreshMode::Partial);
             }
             Action::CloseReaderModal => {
@@ -883,17 +920,91 @@ impl Shell {
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
                 self.state.annotation_sheet_open = false;
+                self.state.scrubber_preview_page = None;
+                self.state.goto_page_open = false;
+                self.state.goto_page_draft.clear();
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleFooterProgress => {
                 self.state.toggle_footer_progress();
                 self.render_typing(display);
             }
+            Action::ScrubberPreview(page) => {
+                let last = self
+                    .state
+                    .active_book()
+                    .map(|b| b.total_pages.saturating_sub(1))
+                    .unwrap_or(0);
+                self.state.scrubber_preview_page = Some(page.min(last));
+                self.render_typing(display);
+            }
+            Action::ConfirmScrubberJump => {
+                if let Some(target) = self.state.scrubber_preview_page {
+                    if self.state.jump_to_page(target) {
+                        self.render(display, RefreshMode::Full);
+                    } else {
+                        self.apply_action(Action::CloseReaderOverlay, display);
+                    }
+                }
+            }
+            Action::OpenGoToPage => {
+                self.state.goto_page_open = true;
+                self.state.goto_page_draft.clear();
+                self.state.toc_open = false;
+                self.state.highlights_panel_open = false;
+                self.state.typography_sheet_open = false;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseGoToPage => {
+                self.state.goto_page_open = false;
+                self.state.goto_page_draft.clear();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::GoToPageDigit(ch) => {
+                if ch.is_ascii_digit() && self.state.goto_page_draft.len() < 6 {
+                    if self.state.goto_page_draft == "0" {
+                        self.state.goto_page_draft.clear();
+                    }
+                    self.state.goto_page_draft.push(ch);
+                    self.render_typing(display);
+                }
+            }
+            Action::GoToPageBackspace => {
+                if self.state.goto_page_draft.pop().is_some() {
+                    self.render_typing(display);
+                }
+            }
+            Action::ConfirmGoToPage => {
+                let total = self
+                    .state
+                    .active_book()
+                    .map(|b| b.total_pages)
+                    .unwrap_or(1);
+                if let Ok(page_1based) = self.state.goto_page_draft.parse::<usize>() {
+                    if page_1based >= 1 && page_1based <= total {
+                        if self.state.jump_to_page(page_1based - 1) {
+                            self.render(display, RefreshMode::Full);
+                        } else {
+                            self.apply_action(Action::CloseReaderOverlay, display);
+                        }
+                    }
+                }
+            }
+            Action::JumpBack => {
+                if self.state.jump_back() {
+                    self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::DismissJumpBack => {
+                self.state.dismiss_jump_back();
+                self.render(display, RefreshMode::Partial);
+            }
             Action::ToggleToc => {
                 self.state.toc_open = !self.state.toc_open;
                 self.state.toc_page = None;
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
+                self.state.goto_page_open = false;
                 self.render(display, RefreshMode::Partial);
             }
             Action::HighlightsPrevPage => {
@@ -924,6 +1035,7 @@ impl Shell {
                 self.state.typography_sheet_open = !self.state.typography_sheet_open;
                 self.state.toc_open = false;
                 self.state.highlights_panel_open = false;
+                self.state.goto_page_open = false;
                 self.render(display, RefreshMode::Partial);
             }
             Action::FontLarger => {
@@ -961,6 +1073,7 @@ impl Shell {
                 self.state.highlights_panel_open = !self.state.highlights_panel_open;
                 self.state.toc_open = false;
                 self.state.typography_sheet_open = false;
+                self.state.goto_page_open = false;
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenHighlight(idx) => {
@@ -1078,6 +1191,15 @@ impl Shell {
                     ch
                 };
                 match self.state.screen {
+                    Screen::Reader if self.state.goto_page_open => {
+                        if typed.is_ascii_digit() && self.state.goto_page_draft.len() < 6 {
+                            if self.state.goto_page_draft == "0" {
+                                self.state.goto_page_draft.clear();
+                            }
+                            self.state.goto_page_draft.push(typed);
+                            self.render_typing(display);
+                        }
+                    }
                     Screen::TopicPicker => {
                         self.state.topic_search_query.push(typed);
                         self.render_typing(display);
@@ -1105,6 +1227,11 @@ impl Shell {
                 }
             }
             Action::KeyBackspace => match self.state.screen {
+                Screen::Reader if self.state.goto_page_open => {
+                    if self.state.goto_page_draft.pop().is_some() {
+                        self.render_typing(display);
+                    }
+                }
                 Screen::TopicPicker => {
                     self.state.topic_search_query.pop();
                     self.render_typing(display);
@@ -1726,6 +1853,7 @@ mod tests {
             document: std::sync::Arc::new(doc),
             pages: std::sync::Arc::new(Vec::new()),
             chapter_page_ranges: std::sync::Arc::new(Vec::new()),
+            jump_back_page: None,
             loaded: true,
             saved_progress: None,
             reflow_anchor: None,
@@ -1805,6 +1933,7 @@ mod tests {
             document: std::sync::Arc::new(doc),
             pages: std::sync::Arc::new(Vec::new()),
             chapter_page_ranges: std::sync::Arc::new(Vec::new()),
+            jump_back_page: None,
             loaded: true,
             saved_progress: None,
             reflow_anchor: None,
@@ -1848,5 +1977,150 @@ mod tests {
         // Persists across restart.
         let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
         assert_eq!(reopened.typography.full_refresh_interval, 0);
+    }
+
+    #[test]
+    fn progress_scrubber_goto_page_and_jump_back_work_together() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        // Give book 0 plenty of pages (>= 10) across two chapters.
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..60 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Chapter one passage {i}: The universe is transformation; life is opinion. Keep walking steadily forward through every page."
+                ));
+            }
+            doc.chapters.push(ruelle_core::reader::Chapter {
+                index: 1,
+                spine_index: 1,
+                title: "Book II".into(),
+                href: "ch2.xhtml".into(),
+                paragraphs: (0..25)
+                    .map(|i| {
+                        format!(
+                            "Chapter two passage {i}: Begin each day by telling yourself today I shall meet interference and remain steady."
+                        )
+                    })
+                    .collect(),
+            });
+            doc.toc.push(ruelle_core::reader::TocEntry {
+                title: "Book II".into(),
+                chapter_index: 1,
+            });
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        let total = state.books[0].total_pages;
+        assert!(total >= 10, "expected >= 10 pages, got {total}");
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+
+        // Open overlay -> scrubber track is active.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        let track = shell.scrubber_track.expect("scrubber track registered");
+        let target_x = (track.x + track.width * 3 / 4) as i32;
+        let track_y = (track.y + track.height / 2) as i32;
+
+        // Dragging / tapping the scrubber updates preview without committing yet.
+        shell.handle_input(
+            InputEvent::TouchDown {
+                x: (track.x + 10) as i32,
+                y: track_y,
+            },
+            &mut display,
+        );
+        display.log.clear();
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: target_x,
+                y: track_y,
+            },
+            &mut display
+        ));
+        let preview = shell
+            .state
+            .scrubber_preview_page
+            .expect("scrubber preview set");
+        assert!(preview >= 4, "preview page should be well past p.1: {preview}");
+        assert_eq!(
+            shell.state.active_book().unwrap().current_page,
+            0,
+            "preview must not navigate until Go is tapped"
+        );
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial),
+            "scrubber preview must use partial refresh"
+        );
+
+        // Tap Go -> commits jump with Full refresh and offers Back to p. 1 chip.
+        let (gx, gy) = shell
+            .hit_center(&Action::ConfirmScrubberJump)
+            .expect("Go button on scrubber");
+        display.log.clear();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: gx, y: gy }, &mut display));
+        assert_eq!(shell.state.active_book().unwrap().current_page, preview);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+        assert!(!shell.state.reader_overlay_open);
+        assert_eq!(display.log.last().map(|(_, m)| *m), Some(RefreshMode::Full));
+        assert!(
+            shell.hit_center(&Action::JumpBack).is_some(),
+            "Back to p. 1 chip must appear on the reader page"
+        );
+
+        // Tap Back chip -> returns to page 0 and clears chip.
+        let (bx, by) = shell.hit_center(&Action::JumpBack).expect("Back chip");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: bx, y: by }, &mut display));
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+
+        // Open overlay -> Go to page keypad -> enter out-of-range page (rejected), backspace, enter valid page.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        let (opx, opy) = shell
+            .hit_center(&Action::OpenGoToPage)
+            .expect("Go to page button");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: opx, y: opy }, &mut display));
+        assert!(shell.state.goto_page_open);
+        // Enter 9999 -> out of range, ConfirmGoToPage is a no-op.
+        for d in ['9', '9', '9', '9'] {
+            shell.apply_action(Action::GoToPageDigit(d), &mut display);
+        }
+        shell.apply_action(Action::ConfirmGoToPage, &mut display);
+        assert!(shell.state.goto_page_open, "out-of-range must not jump");
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+
+        // Clear via backspace and type "8".
+        for _ in 0..4 {
+            shell.apply_action(Action::GoToPageBackspace, &mut display);
+        }
+        shell.apply_action(Action::GoToPageDigit('8'), &mut display);
+        shell.apply_action(Action::ConfirmGoToPage, &mut display);
+        assert!(!shell.state.goto_page_open);
+        assert!(!shell.state.reader_overlay_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, 7);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+
+        // Dismiss the Back chip with ×.
+        let (dx, dy) = shell
+            .hit_center(&Action::DismissJumpBack)
+            .expect("Dismiss Back chip button");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: dx, y: dy }, &mut display));
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+        assert!(shell.hit_center(&Action::JumpBack).is_none());
+
+        // Small jump (< 3 pages) does NOT show Back chip.
+        shell.state.jump_to_page(8);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+
+        // TOC jump to Book II (>= 3 pages away from p.1) DOES show Back chip.
+        shell.state.jump_to_page(0);
+        shell.state.dismiss_jump_back();
+        shell.apply_action(Action::JumpToChapter(1), &mut display);
+        assert!(shell.state.active_book().unwrap().current_page >= 3);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
     }
 }
