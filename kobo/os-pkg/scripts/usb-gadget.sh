@@ -59,8 +59,15 @@ find_existing_lun() {
 
 unmount_and_bind() {
   sync
+  # Never lazy-unmount (umount -l): the kernel would keep writing the FAT
+  # while the computer writes the same partition, which damages it, and a
+  # Kobo that finds damaged storage at boot formats it. Refuse instead.
   if mountpoint -q "$MOUNT_POINT" 2>/dev/null; then
-    umount "$MOUNT_POINT" || umount -l "$MOUNT_POINT"
+    if ! umount "$MOUNT_POINT"; then
+      echo "storage is busy; not sharing it with the computer" >&2
+      fuser -m "$MOUNT_POINT" >&2 2>/dev/null || true
+      return 1
+    fi
   fi
 
   # 1. Legacy i.MX6 / Sunxi Kobo USB mass storage module
@@ -189,7 +196,7 @@ case "$ACTION" in
   session)
     # Always remount /mnt/onboard, whatever fails in between.
     trap 'unbind_and_remount' EXIT
-    unmount_and_bind
+    unmount_and_bind || exit 1
     if wait_for_enumeration; then
       wait_for_disconnect
     else
