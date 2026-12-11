@@ -460,21 +460,26 @@ impl Shell {
         }
 
         // Continue reading: the open book, else the first one in progress.
-        let continue_idx =
-            if self.state.library_filter == LibraryFilter::All && self.state.library_page == 0 {
-                let active = self.state.active_book_index;
-                match self.state.books.get(active) {
-                    Some(b) if b.percent > 0 && b.percent < 100 => Some(active),
-                    _ => self
-                        .state
-                        .books
-                        .iter()
-                        .position(|b| b.percent > 0 && b.percent < 100),
-                }
-            } else {
-                None
-            };
+        // It is shown on the first page only, but every page's book count
+        // depends on it, so the page total stays the same on every page.
+        let hero_book = if self.state.library_filter == LibraryFilter::All {
+            let active = self.state.active_book_index;
+            match self.state.books.get(active) {
+                Some(b) if b.percent > 0 && b.percent < 100 => Some(active),
+                _ => self
+                    .state
+                    .books
+                    .iter()
+                    .position(|b| b.percent > 0 && b.percent < 100),
+            }
+        } else {
+            None
+        };
 
+        let continue_idx = hero_book.filter(|_| self.state.library_page == 0);
+        // Height the continue-reading block adds above the grid
+        // (36 + cover 284 + 32 + double rule 10, instead of 8).
+        let hero_extra = m.px(354.0);
         if let Some(idx) = continue_idx {
             let book = self.state.books[idx].clone();
             let hl = self.state.highlights_for_book(&book.id);
@@ -627,22 +632,43 @@ impl Shell {
         // gap below, use slightly shorter covers so a second row fits (8
         // books a page instead of 4).
         let natural_h = (cover_w * 1.36).round();
-        let mut rows = ((avail / (natural_h + below_cover)).floor() as usize).max(1);
-        let mut cover_h = natural_h;
-        let shorter = (avail / (rows + 1) as f32 - below_cover).floor();
-        if shorter >= natural_h * 0.85 {
-            rows += 1;
-            cover_h = shorter.min(natural_h);
-        }
-        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0);
-        let row_h = cell_h + m.px(28.0);
-        let per_page = rows * cols;
-        let total_pages = filtered.len().div_ceil(per_page).max(1);
+        let fit = |avail: f32| -> (usize, f32) {
+            let rows = ((avail / (natural_h + below_cover)).floor() as usize).max(1);
+            let shorter = (avail / (rows + 1) as f32 - below_cover).floor();
+            if shorter >= natural_h * 0.85 {
+                (rows + 1, shorter.min(natural_h))
+            } else {
+                (rows, natural_h)
+            }
+        };
+        // Grid space on the first page (below the continue-reading block)
+        // and on the pages after it.
+        let (avail_first, avail_rest) = match (hero_book.is_some(), continue_idx.is_some()) {
+            (false, _) => (avail, avail),
+            (true, true) => (avail, avail + hero_extra),
+            (true, false) => (avail - hero_extra, avail),
+        };
+        let per_first = fit(avail_first).0 * cols;
+        let per_rest = fit(avail_rest).0 * cols;
+        let total_pages = if filtered.len() <= per_first {
+            1
+        } else {
+            1 + (filtered.len() - per_first).div_ceil(per_rest)
+        };
         if self.state.library_page >= total_pages {
             self.state.library_page = total_pages - 1;
         }
         let page = self.state.library_page;
-        let start = page * per_page;
+        let (rows, cover_h) = fit(if page == 0 { avail_first } else { avail_rest });
+        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0);
+        let row_h = cell_h + m.px(28.0);
+        let per_page = rows * cols;
+        let start = if page == 0 {
+            0
+        } else {
+            per_first + (page - 1) * per_rest
+        }
+        .min(filtered.len());
         let end = (start + per_page).min(filtered.len());
 
         for (n, (idx, title, author, percent)) in filtered[start..end].iter().enumerate() {
