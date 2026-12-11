@@ -1175,6 +1175,174 @@ fn record_spine_item(e: &quick_xml::events::BytesStart<'_>, spine: &mut Vec<Stri
     }
 }
 
+/// Lazily extract the embedded cover image bytes (JPEG or PNG) from an EPUB file
+/// for the sleep screen (#78). Returns `None` if the book is not an EPUB, has no
+/// cover image, or the image exceeds the safety cap.
+pub fn extract_epub_cover<P: AsRef<Path>>(path: P) -> Option<Vec<u8>> {
+    const MAX_COVER_BYTES: u64 = 8 * 1024 * 1024;
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let container_xml = read_zip_string(&mut archive, "META-INF/container.xml").ok()?;
+    let opf_path = parse_container_rootfile(&container_xml)?;
+    let opf_xml = read_zip_string(&mut archive, &opf_path).ok()?;
+    let opf_dir = Path::new(&opf_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let cover_href = find_opf_cover_href(&opf_xml)?;
+    let candidates = [
+        join_zip_path(&opf_dir, &cover_href),
+        join_zip_path(&opf_dir, &percent_decode_href(&cover_href)),
+    ];
+    for candidate in candidates {
+        let normalized = candidate.trim_start_matches('/');
+        if let Ok(mut entry) = archive.by_name(normalized) {
+            if entry.size() == 0 || entry.size() > MAX_COVER_BYTES {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(entry.size() as usize);
+            if entry
+                .by_ref()
+                .take(MAX_COVER_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes.len() as u64 <= MAX_COVER_BYTES
+            {
+                return Some(bytes);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn find_opf_cover_href(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut cover_meta_id: Option<String> = None;
+    let mut epub3_cover_href: Option<String> = None;
+    let mut image_items: Vec<(String, String, String)> = Vec::new();
+
+    let mut inspect_item = |e: &quick_xml::events::BytesStart<'_>| {
+        let mut id = None;
+        let mut href = None;
+        let mut media_type = None;
+        let mut properties = None;
+        for attr in e.attributes().flatten() {
+            let Ok(v) = attr.unescape_value() else {
+                continue;
+            };
+            match attr.key.as_ref() {
+                b"id" => id = Some(v.into_owned()),
+                b"href" => href = Some(v.into_owned()),
+                b"media-type" => media_type = Some(v.into_owned()),
+                b"properties" => properties = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let Some(href) = href else {
+            return;
+        };
+        let mt = media_type.unwrap_or_default().to_ascii_lowercase();
+        let is_raster = mt == "image/jpeg" || mt == "image/jpg" || mt == "image/png";
+        if is_raster
+            && properties
+                .as_deref()
+                .is_some_and(|p| p.split_whitespace().any(|tok| tok == "cover-image"))
+        {
+            epub3_cover_href = Some(href.clone());
+        }
+        if is_raster {
+            image_items.push((id.unwrap_or_default(), href, mt));
+        }
+    };
+
+    let mut inspect_meta = |e: &quick_xml::events::BytesStart<'_>| {
+        let mut name = None;
+        let mut content = None;
+        for attr in e.attributes().flatten() {
+            let Ok(v) = attr.unescape_value() else {
+                continue;
+            };
+            match attr.key.as_ref() {
+                b"name" => name = Some(v.into_owned()),
+                b"content" => content = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        if name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("cover")) {
+            if let Some(c) = content {
+                if !c.is_empty() {
+                    cover_meta_id = Some(c);
+                }
+            }
+        }
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                if name == b"item" {
+                    inspect_item(&e);
+                } else if name == b"meta" {
+                    inspect_meta(&e);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if let Some(href) = epub3_cover_href {
+        return Some(href);
+    }
+    if let Some(ref meta_id) = cover_meta_id {
+        if let Some((_, href, _)) = image_items.iter().find(|(id, _, _)| id == meta_id) {
+            return Some(href.clone());
+        }
+    }
+    // Fallback: manifest image whose id or filename clearly denotes the cover.
+    image_items
+        .iter()
+        .find(|(id, href, _)| {
+            let id_l = id.to_ascii_lowercase();
+            let file_l = Path::new(href)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            id_l == "cover"
+                || id_l == "cover-image"
+                || id_l.contains("cover")
+                || file_l == "cover"
+                || file_l.contains("cover")
+        })
+        .map(|(_, href, _)| href.clone())
+}
+
+fn percent_decode_href(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_ncx_nav_points(xml: &str) -> Vec<(String, String)> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
@@ -2010,4 +2178,61 @@ mod pagination_fit_tests {
             elapsed
         );
     }
+
+    #[test]
+    fn extract_epub_cover_supports_epub3_and_epub2_metadata() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Minimal valid 1x1 PNG bytes
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let write_epub = |path: &Path, opf: &str, include_image: bool| {
+            let file = File::create(path).expect("create epub");
+            let mut z = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/content.opf", opts).unwrap();
+            z.write_all(opf.as_bytes()).unwrap();
+            if include_image {
+                z.start_file("OEBPS/images/cover.png", opts).unwrap();
+                z.write_all(&png_bytes).unwrap();
+            }
+            z.finish().unwrap();
+        };
+
+        // EPUB 3 properties="cover-image"
+        let epub3 = dir.path().join("epub3.epub");
+        write_epub(
+            &epub3,
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id="c1" href="images/cover.png" media-type="image/png" properties="cover-image"/></manifest><spine/></package>"#,
+            true,
+        );
+        assert_eq!(extract_epub_cover(&epub3).as_deref(), Some(png_bytes.as_slice()));
+
+        // EPUB 2 <meta name="cover" content="cover-id"/>
+        let epub2 = dir.path().join("epub2.epub");
+        write_epub(
+            &epub2,
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata><meta name="cover" content="img-main"/></metadata><manifest><item id="img-main" href="images/cover.png" media-type="image/png"/></manifest><spine/></package>"#,
+            true,
+        );
+        assert_eq!(extract_epub_cover(&epub2).as_deref(), Some(png_bytes.as_slice()));
+
+        // No cover image -> None
+        let nocover = dir.path().join("nocover.epub");
+        write_epub(
+            &nocover,
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest></manifest><spine/></package>"#,
+            false,
+        );
+        assert_eq!(extract_epub_cover(&nocover), None);
+    }
 }
+

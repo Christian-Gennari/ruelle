@@ -1,14 +1,15 @@
 //! Every Ruelle screen, drawn with the page furniture from [`crate::ui`].
 
 use crate::draw::{
-    draw_chevron, draw_hline, draw_pen_mark, draw_ruelle_glyph, draw_ruelle_mark, draw_search_icon,
-    draw_text, draw_text_centered, fill_circle, fill_rect, ink, measure_text, stroke_circle,
-    stroke_rect, truncate_to_width, wrap_clamped, wrap_text,
+    decode_image_to_pixmap, draw_chevron, draw_hline, draw_pen_mark, draw_pixmap_fit,
+    draw_ruelle_glyph, draw_ruelle_mark, draw_search_icon, draw_text, draw_text_centered,
+    fill_circle, fill_rect, ink, measure_text, stroke_circle, stroke_rect, truncate_to_width,
+    wrap_clamped, wrap_text,
 };
 use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
 use crate::{Action, Metrics, Shell};
-use ruelle_core::reader::{FooterProgressMode, Typeface};
-use ruelle_core::{LibraryFilter, NotesFilter, Screen, WifiEditField};
+use ruelle_core::reader::{BookFormat, FooterProgressMode, Typeface};
+use ruelle_core::{LibraryFilter, NotesFilter, Screen, SleepScreenMode, WifiEditField};
 use ruelle_platform::Rect;
 use ruelle_protocol::{normalize_topic_name, HighlightColour};
 use tiny_skia::{Color, Pixmap};
@@ -4106,10 +4107,10 @@ impl Shell {
             true,
         );
 
-        // iii. Light
-        y += m.px(52.0);
-        self.section_label(pixmap, m, margin, y, Some("iii."), "Light");
-        y += m.px(20.0);
+        // iii. Light & sleep
+        y += m.px(40.0);
+        self.section_label(pixmap, m, margin, y, Some("iii."), "Light & sleep");
+        y += m.px(16.0);
         {
             let gap = m.px(48.0);
             let col = (max_w - indent - gap) / 2.0;
@@ -4137,12 +4138,24 @@ impl Shell {
                 Action::WarmthDelta(-10),
                 Action::WarmthDelta(10),
             );
-            y += m.px(TAP_H) + m.px(16.0);
-            draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+            y += m.px(TAP_H) + m.px(8.0);
         }
+        let sleep_label = self.state.sleep_screen_mode.label();
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Sleep screen",
+            sleep_label,
+            Some(Action::ToggleSleepScreenMode),
+            false,
+        );
+        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
 
         // iv. Books & USB
-        y += m.px(52.0);
+        y += m.px(40.0);
         self.section_label(pixmap, m, margin, y, Some("iv."), "Books & USB");
         y += m.px(4.0);
         let books = match self.state.books.len() {
@@ -4679,8 +4692,169 @@ impl Shell {
         }
     }
 
+    /// Sleep screen (#78): shows the current/last-read book's cover (embedded
+    /// EPUB image when present, else the generated typographic cover), title,
+    /// author and progress by default, or the classic dark bookcloth Ruelle design.
+    pub(crate) fn paint_sleep(&self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        if self.state.sleep_screen_mode == SleepScreenMode::BookCover {
+            if let Some(book) = self.state.sleep_screen_book() {
+                self.paint_sleep_book_cover(pixmap, m, book, is_color);
+                return;
+            }
+        }
+        self.paint_sleep_ruelle_design(pixmap, m);
+    }
+
+    fn paint_sleep_book_cover(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        book: &ruelle_core::Book,
+        is_color: bool,
+    ) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        pixmap.fill(ink::paper());
+
+        let inset = m.px(32.0);
+        stroke_rect(
+            pixmap,
+            inset,
+            inset,
+            w - inset * 2.0,
+            h - inset * 2.0,
+            ink::wash(),
+            m.px(2.0),
+        );
+
+        let cover_top = m.px(108.0);
+        let max_cw = w * 0.66;
+        let max_ch = h * 0.54;
+
+        let embedded_cover = book
+            .file_path
+            .as_deref()
+            .filter(|_| book.format == BookFormat::Epub)
+            .and_then(ruelle_core::reader::extract_epub_cover)
+            .and_then(|bytes| decode_image_to_pixmap(&bytes));
+
+        let cover_bottom = if let Some(cover_pm) = embedded_cover {
+            let (dx, dy, dw, dh) = draw_pixmap_fit(
+                pixmap,
+                &cover_pm,
+                (w - max_cw) / 2.0,
+                cover_top,
+                max_cw,
+                max_ch,
+                !is_color,
+            );
+            stroke_rect(pixmap, dx, dy, dw, dh, ink::ink(), m.px(2.0));
+            dy + dh
+        } else {
+            let cw = (max_ch * 0.67).min(max_cw).round();
+            let ch = (cw / 0.67).min(max_ch).round();
+            let cx = ((w - cw) / 2.0).round();
+            let cy = (cover_top + (max_ch - ch) / 2.0).round();
+            self.cover(
+                pixmap,
+                m,
+                cx,
+                cy,
+                cw,
+                ch,
+                &book.title,
+                &book.author,
+                CoverStyle::for_title(&book.title),
+            );
+            cy + ch
+        };
+
+        let mut y = cover_bottom + m.px(52.0);
+        let ts = m.sp(52.0);
+        for line in wrap_clamped(&self.fonts.display, &book.title, ts, w * 0.78, 2) {
+            y += ts * 1.12;
+            draw_text_centered(
+                pixmap,
+                &self.fonts.display,
+                &line,
+                ts,
+                w / 2.0,
+                y,
+                ink::ink(),
+            );
+        }
+
+        y += m.px(44.0);
+        let author = truncate_to_width(&self.fonts.serif_italic, &book.author, m.sp(30.0), w * 0.78);
+        draw_text_centered(
+            pixmap,
+            &self.fonts.serif_italic,
+            &author,
+            m.sp(30.0),
+            w / 2.0,
+            y,
+            ink::muted(),
+        );
+
+        y += m.px(46.0);
+        let pw = m.px(380.0);
+        self.progress_rule(
+            pixmap,
+            m,
+            w / 2.0 - pw / 2.0,
+            y,
+            pw,
+            book.percent,
+            ink::ink(),
+            ink::rule(),
+        );
+
+        y += m.px(46.0);
+        let progress_caption = if book.percent >= 100 {
+            "Finished".to_string()
+        } else if book.loaded && book.total_pages > 1 {
+            format!(
+                "{}% · p. {} of {}",
+                book.percent,
+                book.current_page + 1,
+                book.total_pages
+            )
+        } else {
+            format!("{}%", book.percent)
+        };
+        draw_text_centered(
+            pixmap,
+            &self.fonts.sans,
+            &progress_caption,
+            m.sp(22.0),
+            w / 2.0,
+            y,
+            ink::muted(),
+        );
+
+        // Quiet Ruelle colophon at the foot when vertical space allows.
+        let foot_y = h - m.px(64.0);
+        if foot_y > y + m.px(48.0) {
+            let gh = m.px(24.0);
+            let label = "Asleep";
+            let ls = m.sp(20.0);
+            let lw = self.caps_width(label, ls);
+            let total = gh * 0.91 + m.px(16.0) + lw;
+            let sx = w / 2.0 - total / 2.0;
+            draw_ruelle_glyph(pixmap, sx, foot_y - gh * 0.85, gh, ink::muted());
+            self.caps(
+                pixmap,
+                label,
+                ls,
+                sx + gh * 0.91 + m.px(16.0),
+                foot_y,
+                ink::faint(),
+            );
+        }
+    }
+
     /// Dark bookcloth sleep screen with the mark and the book in hand.
-    pub(crate) fn paint_sleep(&self, pixmap: &mut Pixmap, m: Metrics) {
+    fn paint_sleep_ruelle_design(&self, pixmap: &mut Pixmap, m: Metrics) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         pixmap.fill(ink::cloth());
@@ -4711,7 +4885,7 @@ impl Shell {
         draw_ruelle_glyph(pixmap, w / 2.0 - gw / 2.0, gy, gh, ink::paper());
 
         let mut y = gy + gh + m.px(128.0);
-        if let Some(book) = self.state.active_book() {
+        if let Some(book) = self.state.sleep_screen_book() {
             for line in wrap_clamped(
                 &self.fonts.serif_italic,
                 &book.title,

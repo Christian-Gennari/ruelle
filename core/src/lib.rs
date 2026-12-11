@@ -97,6 +97,44 @@ impl LibrarySort {
     }
 }
 
+/// Sleep screen display mode (#78).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SleepScreenMode {
+    #[default]
+    BookCover,
+    RuelleDesign,
+}
+
+impl SleepScreenMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BookCover => "book_cover",
+            Self::RuelleDesign => "ruelle_design",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ruelle_design" | "ruelle" => Self::RuelleDesign,
+            _ => Self::BookCover,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BookCover => "Book cover",
+            Self::RuelleDesign => "Ruelle design",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::BookCover => Self::RuelleDesign,
+            Self::RuelleDesign => Self::BookCover,
+        }
+    }
+}
+
 /// Filter for the Notes view (every highlight and margin note across books).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotesFilter {
@@ -484,6 +522,7 @@ pub struct AppState {
     pub nostos_server_url: String,
     pub device_name: String,
     pub auto_sync_progress: bool,
+    pub sleep_screen_mode: SleepScreenMode,
     pub last_sync_label: String,
     pub sync_steps: Vec<String>,
     pub wifi_active: bool,
@@ -609,6 +648,11 @@ impl AppState {
             .as_deref()
             .map(LibrarySort::from_name)
             .unwrap_or_default();
+        let sleep_screen_mode = store
+            .get_kv("sleep_screen_mode")?
+            .as_deref()
+            .map(SleepScreenMode::from_name)
+            .unwrap_or_default();
 
         let screen = if books.is_empty() && !nostos_connected {
             Screen::FirstRun
@@ -659,6 +703,7 @@ impl AppState {
             nostos_server_url: server_url,
             device_name,
             auto_sync_progress,
+            sleep_screen_mode,
             last_sync_label,
             sync_steps: Vec::new(),
             wifi_active: false,
@@ -1030,6 +1075,7 @@ impl AppState {
             nostos_server_url: "https://app.nostos.page".into(),
             device_name: "Kobo Libra".into(),
             auto_sync_progress: true,
+            sleep_screen_mode: SleepScreenMode::BookCover,
             last_sync_label: "2h ago".into(),
             sync_steps: vec![
                 "Wi-Fi connected".into(),
@@ -1293,6 +1339,12 @@ impl AppState {
             .get_kv("library_sort")?
             .as_deref()
             .map(LibrarySort::from_name)
+            .unwrap_or_default();
+        self.sleep_screen_mode = self
+            .store
+            .get_kv("sleep_screen_mode")?
+            .as_deref()
+            .map(SleepScreenMode::from_name)
             .unwrap_or_default();
 
         let still_there = prev_book_id
@@ -2132,6 +2184,34 @@ impl AppState {
     pub fn set_full_refresh_interval(&mut self, pages: u32) {
         self.typography.set_full_refresh_interval(pages);
         self.persist_typography();
+    }
+
+    pub fn toggle_sleep_screen_mode(&mut self) {
+        self.sleep_screen_mode = self.sleep_screen_mode.toggle();
+        let _ = self
+            .store
+            .set_kv("sleep_screen_mode", self.sleep_screen_mode.as_str());
+    }
+
+    /// Book to feature on the sleep screen (#78): the open book when reading,
+    /// otherwise the most recently opened/read book in the library.
+    pub fn sleep_screen_book(&self) -> Option<&Book> {
+        if self.screen == Screen::Reader {
+            if let Some(book) = self.active_book() {
+                return Some(book);
+            }
+        }
+        self.books
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| {
+                a.last_opened_at
+                    .cmp(&b.last_opened_at)
+                    .then_with(|| (*ia == self.active_book_index).cmp(&(*ib == self.active_book_index)))
+                    .then_with(|| ib.cmp(ia))
+            })
+            .map(|(_, b)| b)
+            .or_else(|| self.active_book())
     }
 }
 

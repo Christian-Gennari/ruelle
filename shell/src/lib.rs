@@ -101,6 +101,7 @@ pub enum Action {
     JumpToRemoteProgress,
     DismissRemoteProgress,
     ToggleAutoSyncProgress,
+    ToggleSleepScreenMode,
     FrontlightDelta(i8),
     WarmthDelta(i8),
     ExportMarkdown,
@@ -475,7 +476,7 @@ impl Shell {
         let spec = display.spec();
         let m = Metrics::for_dpi(spec.dpi);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
-        self.paint_sleep(&mut pixmap, m);
+        self.paint_sleep(&mut pixmap, m, spec.is_color);
         self.last_frame.clear();
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
@@ -1604,6 +1605,10 @@ impl Shell {
             Action::ToggleAutoSyncProgress => {
                 self.state.toggle_auto_sync_progress();
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::ToggleSleepScreenMode => {
+                self.state.toggle_sleep_screen_mode();
+                self.render_typing(display);
             }
             Action::FrontlightDelta(delta) => {
                 let next =
@@ -2886,4 +2891,67 @@ mod tests {
         assert!(shell.handle_input(InputEvent::TouchUp { x: dx, y: dy }, &mut display));
         assert!(!shell.state.library_search_open);
     }
+
+    #[test]
+    fn sleep_screen_shows_book_cover_by_default_toggles_and_full_refreshes() {
+        use ruelle_core::SleepScreenMode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+
+        // Verify PNG decode helper produces a valid pixmap.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[200, 40, 40, 40, 200, 40, 40, 40, 200, 220, 220, 40])
+                .unwrap();
+        }
+        let decoded = draw::decode_image_to_pixmap(&png_bytes).expect("decode PNG cover");
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        assert_eq!(state.sleep_screen_mode, SleepScreenMode::BookCover);
+
+        // Seed a book in progress.
+        let mut sample_book = AppState::sample().books.remove(0);
+        sample_book.file_path = None;
+        sample_book.percent = 42;
+        state.books.push(sample_book);
+        state.active_book_index = 0;
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+
+        // Render sleep screen in BookCover mode -> RefreshMode::Full.
+        display.log.clear();
+        shell.render_sleep_screen(&mut display);
+        assert_eq!(display.log.len(), 1);
+        assert_eq!(display.log[0].1, RefreshMode::Full);
+
+        // Also render cleanly on a colour panel.
+        let mut colour = TestDisplay::new(DeviceProfile::LibraColour);
+        shell.render_sleep_screen(&mut colour);
+        assert_eq!(colour.log.len(), 1);
+        assert_eq!(colour.log[0].1, RefreshMode::Full);
+
+        // Toggle via Settings -> RuelleDesign and verify persistence.
+        shell.apply_action(Action::OpenSettings, &mut display);
+        let (tx, ty) = shell
+            .hit_center(&Action::ToggleSleepScreenMode)
+            .expect("Sleep screen toggle in Settings");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: tx, y: ty }, &mut display));
+        assert_eq!(shell.state.sleep_screen_mode, SleepScreenMode::RuelleDesign);
+
+        display.log.clear();
+        shell.render_sleep_screen(&mut display);
+        assert_eq!(display.log.len(), 1);
+        assert_eq!(display.log[0].1, RefreshMode::Full);
+
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.sleep_screen_mode, SleepScreenMode::RuelleDesign);
+    }
 }
+
