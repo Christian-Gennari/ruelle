@@ -83,6 +83,30 @@ if [ "$RUELLE_DIR" = "/mnt/onboard/.adds/ruelle" ] && [ -d /tmp ]; then
   export RUELLE_USB_SCRIPT="$RUN_SCRIPTS_DIR/usb-gadget.sh"
 fi
 
+ONBOARD_MOUNT="${RUELLE_ONBOARD_MOUNT:-/mnt/onboard}"
+
+# Make /mnt/onboard safe for a forced restart: a read-only remount writes the
+# FAT clean (clears its dirty flag); unmounting does the same. Fails when a
+# process still writes to it. RUELLE_SEAL_CMD replaces this in tests.
+seal_onboard() {
+  if [ -n "${RUELLE_SEAL_CMD:-}" ]; then
+    sh -c "$RUELLE_SEAL_CMD"
+    return $?
+  fi
+  [ "$RUELLE_DIR" = "/mnt/onboard/.adds/ruelle" ] || return 0
+  cd / 2>/dev/null || true
+  sync
+  mount -o remount,ro "$ONBOARD_MOUNT" 2>/dev/null && return 0
+  umount "$ONBOARD_MOUNT" 2>/dev/null && return 0
+  return 1
+}
+
+unseal_onboard() {
+  [ -z "${RUELLE_SEAL_CMD:-}" ] || return 0
+  [ "$RUELLE_DIR" = "/mnt/onboard/.adds/ruelle" ] || return 0
+  mount -o remount,rw "$ONBOARD_MOUNT" 2>/dev/null || true
+}
+
 flush_logs_to_onboard() {
   if [ "$RUN_LOG_DIR" != "$LOG_DIR" ] && [ -d "$LOG_DIR" ]; then
     cp -f "$RUN_LOG_DIR"/*.log "$LOG_DIR/" 2>/dev/null || true
@@ -212,16 +236,23 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
     continue
   fi
 
-  # Restart requested (install a KoboRoot.tgz update, like Nickel does)
+  # Restart requested (install a KoboRoot.tgz update, like Nickel does).
+  # `reboot -f` skips unmounting, and a Kobo that finds a dirty or damaged
+  # /mnt/onboard at boot can format it (every book and setting lost). So
+  # restart only when the storage is sealed (read-only or unmounted);
+  # otherwise hand off to Nickel and let the next normal restart install.
   if [ "$status" -eq 3 ]; then
     cleanup_daemon
     sync
-    if [ "$RUELLE_DIR" = "/mnt/onboard/.adds/ruelle" ]; then
-      mount -o remount,ro /mnt/onboard 2>/dev/null || true
+    if seal_onboard; then
       sync
+      $REBOOT_CMD
+      # Only reached when the restart failed: make the storage writable for Nickel.
+      unseal_onboard
+    else
+      echo "$(date) restart skipped: $ONBOARD_MOUNT is still busy; starting Nickel instead" >> "$RUN_LOG_DIR/shell.log"
+      flush_logs_to_onboard
     fi
-    $REBOOT_CMD
-    # Only reached when the restart failed: hand off to stock Nickel (safe).
     break
   fi
 

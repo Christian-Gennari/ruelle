@@ -304,3 +304,64 @@ fn boot_watchdog_leaves_a_responsive_shell_running() {
     assert!(!log.contains("watchdog"), "{log}");
     assert!(log.contains("exited with status 0"), "{log}");
 }
+
+/// Run the shim with a shell that asks for a restart, a stub restart command
+/// and `RUELLE_SEAL_CMD` in place of the read-only remount of /mnt/onboard.
+/// Returns the temp dir and the ordered event log ("seal", "reboot").
+fn run_restart_with_seal(seal: &str) -> (tempfile::TempDir, String) {
+    let dir = tempdir().unwrap();
+    let ruelle_dir = dir.path().join("ruelle");
+    let bin_dir = ruelle_dir.join("bin");
+    let scripts_dir = ruelle_dir.join("scripts");
+    let books_dir = dir.path().join("Books");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&scripts_dir).unwrap();
+    fs::create_dir_all(&books_dir).unwrap();
+    fs::write(ruelle_dir.join("enabled"), "1\n").unwrap();
+    let shell_bin = bin_dir.join("ruelle-shell");
+    fs::write(&shell_bin, "#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(&shell_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let events = dir.path().join("events.log");
+    let reboot_stub = dir.path().join("fake-reboot.sh");
+    fs::write(
+        &reboot_stub,
+        format!("#!/bin/sh\necho reboot >> \"{}\"\n", events.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&reboot_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let status = Command::new("sh")
+        .arg(repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh"))
+        .env("RUELLE_DIR", &ruelle_dir)
+        .env("RUELLE_BIN_DIR", &bin_dir)
+        .env("RUELLE_SCRIPTS_DIR", &scripts_dir)
+        .env("RUELLE_BOOKS_DIR", &books_dir)
+        .env("RUELLE_SOCKET_PATH", dir.path().join("ruelled.sock"))
+        .env("RUELLE_REBOOT_CMD", &reboot_stub)
+        .env(
+            "RUELLE_SEAL_CMD",
+            format!("echo seal >> \"{}\"; {seal}", events.display()),
+        )
+        .status()
+        .expect("run ruelle-boot.sh");
+    assert!(status.success());
+    let log = fs::read_to_string(&events).unwrap_or_default();
+    (dir, log)
+}
+
+#[test]
+fn boot_shim_seals_storage_before_a_forced_restart() {
+    let (_dir, log) = run_restart_with_seal("true");
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["seal", "reboot"]);
+}
+
+#[test]
+fn boot_shim_never_force_restarts_while_storage_is_busy() {
+    // A writer still holds /mnt/onboard: a forced restart could leave a dirty
+    // FAT, and the Kobo formats damaged storage at boot. Hand off to Nickel.
+    let (dir, log) = run_restart_with_seal("exit 1");
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["seal"], "no restart");
+    let ruelle_dir = dir.path().join("ruelle");
+    assert!(ruelle_dir.join("enabled").exists(), "Ruelle stays enabled");
+    let shell_log = fs::read_to_string(ruelle_dir.join("logs/shell.log")).unwrap();
+    assert!(shell_log.contains("restart skipped"), "{shell_log}");
+}
