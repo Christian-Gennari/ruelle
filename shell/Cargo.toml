@@ -12,4 +12,8 @@ ruelle-platform = { path = "../platform" }
 ruelle-protocol = { path = "../protocol" }
 tiny-skia.workspace = true
 ab_glyph.workspace = true
+png.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -789,6 +789,7 @@ name = "ruelle-core"
 version = "0.2.13"
 dependencies = [
  "chrono",
+ "libc",
  "lopdf",
  "quick-xml",
  "ruelle-protocol",
@@ -797,6 +798,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-normalization",
  "uuid",
  "zip",
 ]
@@ -833,10 +835,12 @@ version = "0.2.13"
 dependencies = [
  "ab_glyph",
  "chrono",
+ "png",
  "ruelle-core",
  "ruelle-platform",
  "ruelle-protocol",
  "serde_json",
+ "tempfile",
  "tiny-skia",
 ]
 
@@ -856,6 +860,7 @@ name = "ruelled"
 version = "0.2.13"
 dependencies = [
  "chrono",
+ "libc",
  "ruelle-core",
  "ruelle-protocol",
  "serde",

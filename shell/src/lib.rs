@@ -45,6 +45,9 @@ pub enum Action {
     NextPage,
     PrevPage,
     ToggleReaderOverlay,
+    CloseReaderOverlay,
+    CloseReaderModal,
+    ToggleFooterProgress,
     ToggleToc,
     TocPrevPage,
     TocNextPage,
@@ -57,6 +60,7 @@ pub enum Action {
     CycleMargin,
     CycleLineHeight,
     ToggleTypeface,
+    SetFullRefreshInterval(u32),
     ToggleHighlightsPanel,
     OpenHighlight(usize),
     HighlightParagraph(usize),
@@ -95,6 +99,8 @@ pub enum Action {
     ArmRevertToNickel,
     ConfirmRevertToNickel,
     RunSyncNow,
+    /// Absorbs taps inside an open panel without dismissing it or turning pages.
+    Noop,
 }
 
 #[derive(Debug, Clone)]
@@ -320,10 +326,15 @@ impl Shell {
         let mode = match requested_mode {
             RefreshMode::Partial if !count_partial => RefreshMode::Partial,
             RefreshMode::Partial => {
-                self.partial_count += 1;
-                if self.partial_count >= self.state.typography.full_refresh_interval.max(1) {
-                    self.partial_count = 0;
-                    RefreshMode::Full
+                let interval = self.state.typography.full_refresh_interval;
+                if interval > 0 {
+                    self.partial_count += 1;
+                    if self.partial_count >= interval {
+                        self.partial_count = 0;
+                        RefreshMode::Full
+                    } else {
+                        RefreshMode::Partial
+                    }
                 } else {
                     RefreshMode::Partial
                 }
@@ -475,7 +486,11 @@ impl Shell {
                 false
             }
             InputEvent::ButtonPress(HardwareButton::PageNext) => match self.state.screen {
-                Screen::Reader if !self.reader_has_modal() => {
+                Screen::Reader if self.reader_has_modal() => {
+                    self.apply_action(Action::CloseReaderModal, display);
+                    true
+                }
+                Screen::Reader => {
                     self.apply_action(Action::NextPage, display);
                     true
                 }
@@ -498,7 +513,11 @@ impl Shell {
                 _ => false,
             },
             InputEvent::ButtonPress(HardwareButton::PagePrev) => match self.state.screen {
-                Screen::Reader if !self.reader_has_modal() => {
+                Screen::Reader if self.reader_has_modal() => {
+                    self.apply_action(Action::CloseReaderModal, display);
+                    true
+                }
+                Screen::Reader => {
                     self.apply_action(Action::PrevPage, display);
                     true
                 }
@@ -538,7 +557,8 @@ impl Shell {
 
     fn swipe_action(&self, swipe_left: bool) -> Option<Action> {
         match self.state.screen {
-            Screen::Reader if !self.reader_has_modal() => Some(if swipe_left {
+            Screen::Reader if self.reader_has_modal() => Some(Action::CloseReaderModal),
+            Screen::Reader => Some(if swipe_left {
                 Action::NextPage
             } else {
                 Action::PrevPage
@@ -802,13 +822,43 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::NextPage => {
+                let prev_ch = self
+                    .state
+                    .active_book()
+                    .and_then(|b| b.active_page())
+                    .map(|p| p.chapter_index);
                 if self.state.next_page() {
-                    self.render(display, RefreshMode::Partial);
+                    let next_ch = self
+                        .state
+                        .active_book()
+                        .and_then(|b| b.active_page())
+                        .map(|p| p.chapter_index);
+                    let mode = if prev_ch != next_ch {
+                        RefreshMode::Full
+                    } else {
+                        RefreshMode::Partial
+                    };
+                    self.render(display, mode);
                 }
             }
             Action::PrevPage => {
+                let prev_ch = self
+                    .state
+                    .active_book()
+                    .and_then(|b| b.active_page())
+                    .map(|p| p.chapter_index);
                 if self.state.prev_page() {
-                    self.render(display, RefreshMode::Partial);
+                    let next_ch = self
+                        .state
+                        .active_book()
+                        .and_then(|b| b.active_page())
+                        .map(|p| p.chapter_index);
+                    let mode = if prev_ch != next_ch {
+                        RefreshMode::Full
+                    } else {
+                        RefreshMode::Partial
+                    };
+                    self.render(display, mode);
                 }
             }
             Action::ToggleReaderOverlay => {
@@ -819,6 +869,25 @@ impl Shell {
                     self.state.highlights_panel_open = false;
                 }
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseReaderOverlay => {
+                self.state.reader_overlay_open = false;
+                self.state.toc_open = false;
+                self.state.typography_sheet_open = false;
+                self.state.highlights_panel_open = false;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseReaderModal => {
+                self.state.reader_overlay_open = false;
+                self.state.toc_open = false;
+                self.state.typography_sheet_open = false;
+                self.state.highlights_panel_open = false;
+                self.state.annotation_sheet_open = false;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::ToggleFooterProgress => {
+                self.state.toggle_footer_progress();
+                self.render_typing(display);
             }
             Action::ToggleToc => {
                 self.state.toc_open = !self.state.toc_open;
@@ -881,6 +950,11 @@ impl Shell {
                     };
                 });
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::SetFullRefreshInterval(pages) => {
+                self.state.set_full_refresh_interval(pages);
+                self.partial_count = 0;
+                self.render_typing(display);
             }
             Action::ToggleHighlightsPanel => {
                 self.state.highlights_page = 0;
@@ -1183,6 +1257,7 @@ impl Shell {
                 });
                 self.render(display, RefreshMode::Partial);
             }
+            Action::Noop => {}
         }
     }
 
@@ -1532,5 +1607,246 @@ mod tests {
                 password: "secret42".into(),
             }]
         );
+    }
+
+    #[test]
+    fn reader_overlay_and_panels_close_without_turning_pages() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        for i in 0..14 {
+            std::sync::Arc::make_mut(&mut state.books[0].document).chapters[0]
+                .paragraphs
+                .push(format!(
+                    "Paragraph {i}: Tranquillity is nothing else than the good ordering of the mind."
+                ));
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        assert!(state.books[0].total_pages >= 2);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let start_page = shell.state.active_book().unwrap().current_page;
+
+        // Open overlay + Type & light, then tap exposed page body: closes without turning page.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        assert!(shell.state.typography_sheet_open);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: 800, y: 400 }, &mut display));
+        assert!(!shell.state.reader_overlay_open);
+        assert!(!shell.state.typography_sheet_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, start_page);
+
+        // Open Type & light and tap Done.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        let done_hit = shell
+            .hit_zones
+            .iter()
+            .rev()
+            .find(|z| z.action == Action::CloseReaderOverlay && z.rect.y > 400)
+            .expect("Done control on Type & light")
+            .rect;
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: (done_hit.x + done_hit.width / 2) as i32,
+                y: (done_hit.y + done_hit.height / 2) as i32,
+            },
+            &mut display
+        ));
+        assert!(!shell.state.reader_overlay_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, start_page);
+
+        // Open Contents and press PageNext hardware button: closes without turning page.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleToc, &mut display);
+        assert!(shell.state.toc_open);
+        assert!(shell.handle_input(
+            InputEvent::ButtonPress(HardwareButton::PageNext),
+            &mut display
+        ));
+        assert!(!shell.state.reader_overlay_open);
+        assert!(!shell.state.toc_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, start_page);
+
+        // Open Highlights and swipe left: closes without turning page.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleHighlightsPanel, &mut display);
+        assert!(shell.state.highlights_panel_open);
+        shell.handle_input(InputEvent::TouchDown { x: 800, y: 700 }, &mut display);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: 400, y: 705 }, &mut display));
+        assert!(!shell.state.reader_overlay_open);
+        assert!(!shell.state.highlights_panel_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, start_page);
+    }
+
+    #[test]
+    fn footer_tap_toggles_book_and_chapter_progress_and_persists() {
+        use ruelle_core::reader::FooterProgressMode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        // Seed a two-chapter book with multiple pages in chapter 1.
+        let mut doc = ruelle_core::reader::BookDocument::from_paragraphs(
+            "Test Book",
+            "Author",
+            "Chapter One",
+            (0..14)
+                .map(|i| {
+                    format!(
+                        "Chapter one paragraph {i}: A calm sea never made a skilled sailor, so read on through many lines of prose."
+                    )
+                })
+                .collect(),
+        );
+        doc.chapters.push(ruelle_core::reader::Chapter {
+            index: 1,
+            spine_index: 1,
+            title: "Chapter Two".into(),
+            href: "ch2.xhtml".into(),
+            paragraphs: vec!["Chapter two begins cleanly on a fresh page.".into()],
+        });
+        doc.toc.push(ruelle_core::reader::TocEntry {
+            title: "Chapter Two".into(),
+            chapter_index: 1,
+        });
+        let mut book = ruelle_core::Book {
+            id: "b-footer".into(),
+            title: doc.title.clone(),
+            author: doc.author.clone(),
+            format: ruelle_core::reader::BookFormat::Epub,
+            file_path: None,
+            percent: 0,
+            current_page: 0,
+            total_pages: 1,
+            chapter_title: "Chapter One".into(),
+            remote_percent: None,
+            remote_locator: None,
+            document: std::sync::Arc::new(doc),
+            pages: std::sync::Arc::new(Vec::new()),
+            chapter_page_ranges: std::sync::Arc::new(Vec::new()),
+            loaded: true,
+            saved_progress: None,
+            reflow_anchor: None,
+            open_failed: false,
+            needs_download: false,
+        };
+        book.repaginate(1072, 1448, &state.typography);
+        state.books.push(book);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+
+        assert_eq!(shell.state.typography.footer_progress, FooterProgressMode::Book);
+        let (first, last) = shell.state.active_book().unwrap().current_chapter_bounds();
+        assert_eq!(first, 0);
+        assert!(last >= 1, "chapter one should span multiple pages");
+        assert_eq!(shell.state.active_book().unwrap().chapter_progress().0, last);
+
+        // Tap the footer -> switches to Chapter progress without turning page.
+        let (fx, fy) = shell
+            .hit_center(&Action::ToggleFooterProgress)
+            .expect("footer tap zone");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: fx, y: fy }, &mut display));
+        assert_eq!(
+            shell.state.typography.footer_progress,
+            FooterProgressMode::Chapter
+        );
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+
+        // Persists across restart.
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgressMode::Chapter);
+    }
+
+    #[test]
+    fn full_refresh_interval_supports_chapter_only_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        let mut doc = ruelle_core::reader::BookDocument::from_paragraphs(
+            "Refresh Test",
+            "Author",
+            "Chapter One",
+            (0..20)
+                .map(|i| {
+                    format!(
+                        "Paragraph {i}: Reading on e-ink should remain calm and steady across every turn of the page without unnecessary flashes."
+                    )
+                })
+                .collect(),
+        );
+        doc.chapters.push(ruelle_core::reader::Chapter {
+            index: 1,
+            spine_index: 1,
+            title: "Chapter Two".into(),
+            href: "ch2.xhtml".into(),
+            paragraphs: vec!["Chapter two starts with a crisp full refresh.".into()],
+        });
+        doc.toc.push(ruelle_core::reader::TocEntry {
+            title: "Chapter Two".into(),
+            chapter_index: 1,
+        });
+        let mut book = ruelle_core::Book {
+            id: "b-refresh".into(),
+            title: doc.title.clone(),
+            author: doc.author.clone(),
+            format: ruelle_core::reader::BookFormat::Epub,
+            file_path: None,
+            percent: 0,
+            current_page: 0,
+            total_pages: 1,
+            chapter_title: "Chapter One".into(),
+            remote_percent: None,
+            remote_locator: None,
+            document: std::sync::Arc::new(doc),
+            pages: std::sync::Arc::new(Vec::new()),
+            chapter_page_ranges: std::sync::Arc::new(Vec::new()),
+            loaded: true,
+            saved_progress: None,
+            reflow_anchor: None,
+            open_failed: false,
+            needs_download: false,
+        };
+        book.repaginate(1072, 1448, &state.typography);
+        state.books.push(book);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+
+        // Select "Chapters" (0 = only on chapter start).
+        shell.apply_action(Action::SetFullRefreshInterval(0), &mut display);
+        assert_eq!(shell.state.typography.full_refresh_interval, 0);
+
+        let (_, ch1_last) = shell.state.active_book().unwrap().current_chapter_bounds();
+        assert!(ch1_last >= 2, "need multiple pages in chapter 1");
+
+        // Turning pages inside chapter 1 must all be Partial (never periodic Full).
+        display.log.clear();
+        for _ in 0..ch1_last {
+            shell.apply_action(Action::NextPage, &mut display);
+        }
+        assert!(
+            display.log.iter().all(|(_, m)| *m == RefreshMode::Partial),
+            "intra-chapter turns should all be Partial when interval == 0: {:?}",
+            display.log
+        );
+
+        // Crossing into chapter 2 triggers a Full refresh.
+        display.log.clear();
+        shell.apply_action(Action::NextPage, &mut display);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Full),
+            "crossing into chapter 2 must trigger Full refresh"
+        );
+
+        // Persists across restart.
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.full_refresh_interval, 0);
     }
 }

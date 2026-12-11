@@ -7,7 +7,7 @@ use crate::draw::{
 };
 use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
 use crate::{Action, Metrics, Shell};
-use ruelle_core::reader::Typeface;
+use ruelle_core::reader::{FooterProgressMode, Typeface};
 use ruelle_core::{LibraryFilter, NotesFilter, Screen, WifiEditField};
 use ruelle_platform::Rect;
 use ruelle_protocol::{normalize_topic_name, HighlightColour};
@@ -1412,8 +1412,10 @@ impl Shell {
         let sheet_h = m.px(620.0);
 
         // Tap zones: top 10% overlay, left 22% back, right 78% forward.
-        self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
+        // When the reader menu or annotation sheet is open, page taps dismiss
+        // the modal rather than turning pages behind it.
         if self.state.annotation_sheet_open {
+            self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
             self.register_hit(
                 0.0,
                 h * 0.10,
@@ -1421,7 +1423,8 @@ impl Shell {
                 (h - sheet_h - h * 0.10).max(m.px(80.0)),
                 Action::CloseAnnotationSheet,
             );
-        } else {
+        } else if !self.state.reader_overlay_open {
+            self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
             self.register_hit(0.0, h * 0.10, w * 0.22, h * 0.72, Action::PrevPage);
             self.register_hit(w * 0.22, h * 0.10, w * 0.78, h * 0.72, Action::NextPage);
         }
@@ -1558,26 +1561,61 @@ impl Shell {
             );
         }
 
-        // Footer: progress rule with your place, page and percent.
+        // Footer: progress rule with your place — tap to toggle Book vs Chapter (#72).
         if !self.state.annotation_sheet_open {
             let fy = footer_top + m.px(40.0);
-            self.progress_rule(
-                pixmap,
-                m,
-                margin,
-                fy,
-                max_w,
-                book.percent,
-                ink::ink(),
-                ink::wash(),
-            );
             let fs = m.sp(18.0);
             let fb = fy + m.px(46.0);
-            let page = format!("p. {} of {}", book.current_page + 1, book.total_pages);
-            self.caps(pixmap, &page, fs, margin, fb, ink::faint());
-            let pct = format!("{}%", book.percent);
-            let pw = self.caps_width(&pct, fs);
-            self.caps(pixmap, &pct, fs, w - margin - pw, fb, ink::faint());
+            match self.state.typography.footer_progress {
+                FooterProgressMode::Book => {
+                    self.progress_rule(
+                        pixmap,
+                        m,
+                        margin,
+                        fy,
+                        max_w,
+                        book.percent,
+                        ink::ink(),
+                        ink::wash(),
+                    );
+                    let page = format!("p. {} of {}", book.current_page + 1, book.total_pages);
+                    self.caps(pixmap, &page, fs, margin, fb, ink::faint());
+                    let pct = format!("{}%", book.percent);
+                    let pw = self.caps_width(&pct, fs);
+                    self.caps(pixmap, &pct, fs, w - margin - pw, fb, ink::faint());
+                }
+                FooterProgressMode::Chapter => {
+                    let (pages_left, ch_pct) = book.chapter_progress();
+                    self.progress_rule(
+                        pixmap,
+                        m,
+                        margin,
+                        fy,
+                        max_w,
+                        ch_pct,
+                        ink::ink(),
+                        ink::wash(),
+                    );
+                    let left_label = match pages_left {
+                        0 => "Last page of chapter".to_string(),
+                        1 => "1 page left in chapter".to_string(),
+                        n => format!("{n} pages left in chapter"),
+                    };
+                    self.caps(pixmap, &left_label, fs, margin, fb, ink::faint());
+                    let pct = format!("{ch_pct}%");
+                    let pw = self.caps_width(&pct, fs);
+                    self.caps(pixmap, &pct, fs, w - margin - pw, fb, ink::faint());
+                }
+            }
+            if !self.reader_has_modal() {
+                self.register_hit(
+                    0.0,
+                    footer_top,
+                    w,
+                    (h - footer_top).max(m.px(TAP_H)),
+                    Action::ToggleFooterProgress,
+                );
+            }
         }
 
         if self.state.reader_overlay_open {
@@ -1602,8 +1640,14 @@ impl Shell {
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
         let bar_h = m.px(HEAD_BAR);
+
+        // Any tap on the exposed page outside the top bar or open panel closes
+        // the overlay without turning the page (#71).
+        self.register_hit(0.0, 0.0, w, h, Action::CloseReaderOverlay);
+
         fill_rect(pixmap, 0.0, 0.0, w, bar_h, ink::paper());
         draw_hline(pixmap, 0.0, bar_h - m.px(4.0), w, ink::ink(), m.px(4.0));
+        self.register_hit(0.0, 0.0, w, bar_h, Action::Noop);
 
         let ls = m.sp(22.0);
         let base = bar_h / 2.0 + ls * 0.36;
@@ -1694,17 +1738,29 @@ impl Shell {
             let ph = (m.px(156.0) + rows_h + pager_h).min(max_ph);
             fill_rect(pixmap, margin, panel_top, pw, ph, ink::paper());
             stroke_rect(pixmap, margin, panel_top, pw, ph, ink::ink(), m.px(4.0));
+            self.register_hit(margin, panel_top, pw, ph, Action::Noop);
             let inner = margin + m.px(36.0);
             let iw = pw - m.px(72.0);
             let ts = m.sp(52.0);
+            let title_base = panel_top + m.px(92.0);
             draw_text(
                 pixmap,
                 &self.fonts.display,
                 "Highlights",
                 ts,
                 inner,
-                panel_top + m.px(92.0),
+                title_base,
                 ink::ink(),
+            );
+            let done_w = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
+            let done_x = inner + iw - done_w;
+            self.text_link(pixmap, m, "Done", done_x, title_base - m.px(4.0));
+            self.register_hit(
+                done_x - m.px(32.0),
+                panel_top,
+                done_w + m.px(68.0),
+                m.px(122.0),
+                Action::CloseReaderOverlay,
             );
             let mut y = panel_top + m.px(122.0);
             draw_hline(pixmap, inner, y, inner + iw, ink::ink(), m.px(4.0));
@@ -1833,16 +1889,28 @@ impl Shell {
             let ph = (m.px(156.0) + shown as f32 * row_h + pager_h).min(max_ph);
             fill_rect(pixmap, margin, panel_top, pw, ph, ink::paper());
             stroke_rect(pixmap, margin, panel_top, pw, ph, ink::ink(), m.px(4.0));
+            self.register_hit(margin, panel_top, pw, ph, Action::Noop);
             let inner = margin + m.px(36.0);
             let iw = pw - m.px(72.0);
+            let title_base = panel_top + m.px(92.0);
             draw_text(
                 pixmap,
                 &self.fonts.display,
                 "Contents",
                 m.sp(52.0),
                 inner,
-                panel_top + m.px(92.0),
+                title_base,
                 ink::ink(),
+            );
+            let done_w = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
+            let done_x = inner + iw - done_w;
+            self.text_link(pixmap, m, "Done", done_x, title_base - m.px(4.0));
+            self.register_hit(
+                done_x - m.px(32.0),
+                panel_top,
+                done_w + m.px(68.0),
+                m.px(122.0),
+                Action::CloseReaderOverlay,
             );
             let mut y = panel_top + m.px(122.0);
             draw_hline(pixmap, inner, y, inner + iw, ink::ink(), m.px(4.0));
@@ -1926,13 +1994,24 @@ impl Shell {
         }
 
         if self.state.typography_sheet_open {
-            let sh = m.px(470.0);
+            let sh = m.px(616.0);
             let sy = h - sh;
             fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
             draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
             draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+            self.register_hit(0.0, sy, w, sh, Action::Noop);
             let mut y = sy + m.px(60.0);
             self.caps(pixmap, "Type & light", m.sp(20.0), margin, y, ink::ink());
+            let done_w = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
+            let done_x = w - margin - done_w;
+            self.text_link(pixmap, m, "Done", done_x, y);
+            self.register_hit(
+                done_x - m.px(36.0),
+                sy,
+                done_w + margin + m.px(36.0),
+                m.px(88.0),
+                Action::CloseReaderOverlay,
+            );
             y += m.px(28.0);
             let typo = self.state.typography.clone();
             let gap = m.px(32.0);
@@ -1983,7 +2062,7 @@ impl Shell {
                 "Line spacing",
                 Some(Action::CycleLineHeight),
             );
-            y += m.px(TAP_H) + m.px(36.0);
+            y += m.px(TAP_H) + m.px(32.0);
             let light = format!("{}%", self.state.frontlight_percent);
             let warm = format!("{}%", self.state.warmth_percent);
             self.stepper(
@@ -2008,6 +2087,52 @@ impl Shell {
                 Action::WarmthDelta(-10),
                 Action::WarmthDelta(10),
             );
+            y += m.px(TAP_H) + m.px(44.0);
+
+            // Full refresh frequency (#77)
+            self.caps(pixmap, "Full refresh", m.sp(18.0), margin, y, ink::muted());
+            y += m.px(18.0);
+            let choices: [(&str, u32); 4] = [
+                ("Every page", 1),
+                ("6 pages", 6),
+                ("12 pages", 12),
+                ("Chapters", 0),
+            ];
+            let opt_gap = m.px(12.0);
+            let opt_w = (pw - opt_gap * 3.0) / 4.0;
+            let opt_h = m.px(76.0);
+            let os = m.sp(22.0);
+            for (i, (label, pages)) in choices.into_iter().enumerate() {
+                let x = margin + i as f32 * (opt_w + opt_gap);
+                let selected = typo.full_refresh_interval == pages;
+                if selected {
+                    stroke_rect(pixmap, x, y, opt_w, opt_h, ink::ink(), m.px(4.0));
+                    fill_circle(
+                        pixmap,
+                        x + opt_w - m.px(14.0),
+                        y + m.px(14.0),
+                        m.px(5.0),
+                        ink::ink(),
+                    );
+                } else {
+                    stroke_rect(pixmap, x, y, opt_w, opt_h, ink::rule(), m.px(2.0));
+                }
+                let font = if selected {
+                    &self.fonts.sans_bold
+                } else {
+                    &self.fonts.sans
+                };
+                draw_text_centered(
+                    pixmap,
+                    font,
+                    label,
+                    os,
+                    x + opt_w / 2.0,
+                    y + opt_h / 2.0 + os * 0.34,
+                    if selected { ink::ink() } else { ink::muted() },
+                );
+                self.register_hit(x, y, opt_w, opt_h, Action::SetFullRefreshInterval(pages));
+            }
         }
     }
 

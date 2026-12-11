@@ -79,6 +79,9 @@ pub struct Book {
     /// Shared so cloning a `Book` (the renderer does, every frame) is cheap.
     pub document: Arc<BookDocument>,
     pub pages: Arc<Vec<RenderedPage>>,
+    /// Inclusive `(first_page, last_page)` bounds per chapter index, computed
+    /// once per pagination for O(1) footer chapter-progress lookup.
+    pub chapter_page_ranges: Arc<Vec<(usize, usize)>>,
     /// `false` while only the library metadata is in memory. The EPUB/PDF is
     /// parsed and paginated on open (`AppState::ensure_book_loaded`), so start
     /// up and post-sync reloads stay fast however many books are downloaded.
@@ -139,6 +142,7 @@ fn lazy_book(
         remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
         remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
         pages: Arc::new(Vec::new()),
+        chapter_page_ranges: Arc::new(Vec::new()),
         loaded: !downloaded,
         saved_progress: prog,
         reflow_anchor: None,
@@ -177,6 +181,11 @@ impl Book {
             typo,
             layout,
         ));
+        self.chapter_page_ranges = Arc::new(compute_chapter_page_ranges(
+            &self.pages,
+            &self.document.toc,
+            self.document.chapters.len(),
+        ));
         self.total_pages = self.pages.len().max(1);
         if let Some(anchor) = anchor {
             if let Some(i) = page_start_keys(&self.pages)
@@ -193,6 +202,33 @@ impl Book {
         if let Some(p) = self.pages.get(self.current_page) {
             self.chapter_title = p.chapter_title.clone();
         }
+    }
+
+    /// Inclusive `(first_page, last_page)` of the current chapter, computed
+    /// once per pagination (O(1) lookup per frame).
+    pub fn current_chapter_bounds(&self) -> (usize, usize) {
+        let ch = self
+            .active_page()
+            .map(|p| p.chapter_index)
+            .unwrap_or(0);
+        self.chapter_page_ranges
+            .get(ch)
+            .copied()
+            .unwrap_or((0, self.total_pages.saturating_sub(1)))
+    }
+
+    /// Returns `(pages_left, chapter_percent)` for the current chapter.
+    pub fn chapter_progress(&self) -> (usize, u8) {
+        let (first, last) = self.current_chapter_bounds();
+        let cur = self.current_page.clamp(first, last);
+        let pages_left = last.saturating_sub(cur);
+        let span = last.saturating_sub(first);
+        let pct = if span == 0 {
+            100
+        } else {
+            (((cur - first) * 100) / span).min(100) as u8
+        };
+        (pages_left, pct)
     }
 
     /// Open at the saved position after pagination. Progress pulled from
@@ -245,6 +281,64 @@ impl Book {
             .map(|p| p.paragraphs.iter().map(|pp| pp.text.clone()).collect())
             .unwrap_or_default()
     }
+}
+
+/// Compute inclusive `(first_page, last_page)` per `chapter_index` once per
+/// pagination, grouping untitled continuation files under their TOC section.
+fn compute_chapter_page_ranges(
+    pages: &[RenderedPage],
+    toc: &[reader::TocEntry],
+    chapter_count: usize,
+) -> Vec<(usize, usize)> {
+    let max_ch = pages
+        .iter()
+        .map(|p| p.chapter_index)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0)
+        .max(chapter_count)
+        .max(1);
+    let mut raw: Vec<Option<(usize, usize)>> = vec![None; max_ch];
+    for (pi, p) in pages.iter().enumerate() {
+        if let Some(slot) = raw.get_mut(p.chapter_index) {
+            match slot {
+                Some((_, last)) => *last = pi,
+                None => *slot = Some((pi, pi)),
+            }
+        }
+    }
+    let last_global = pages.len().saturating_sub(1);
+    let mut out: Vec<(usize, usize)> = raw
+        .iter()
+        .map(|opt| opt.unwrap_or((0, last_global)))
+        .collect();
+
+    // Merge continuation chapters that share a TOC section.
+    if !toc.is_empty() {
+        for (i, entry) in toc.iter().enumerate() {
+            let start_ch = entry.chapter_index.min(max_ch);
+            let end_ch = toc
+                .get(i + 1)
+                .map(|next| next.chapter_index.min(max_ch))
+                .unwrap_or(max_ch);
+            if start_ch >= end_ch {
+                continue;
+            }
+            let mut section: Option<(usize, usize)> = None;
+            for r in raw[start_ch..end_ch].iter().flatten() {
+                section = Some(match section {
+                    Some((a, b)) => (a.min(r.0), b.max(r.1)),
+                    None => *r,
+                });
+            }
+            if let Some(bounds) = section {
+                for slot in &mut out[start_ch..end_ch] {
+                    *slot = bounds;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -356,7 +450,10 @@ impl AppState {
     }
 
     pub fn from_store(store: RuelleStore, viewport_w: u32, viewport_h: u32) -> store::Result<Self> {
-        let typography = TypographySettings::default();
+        let typography = store
+            .get_kv("typography")?
+            .and_then(|json| serde_json::from_str::<TypographySettings>(&json).ok())
+            .unwrap_or_default();
         let topic_kinds = store.list_topic_kinds()?;
         let stored_topics = store.list_topics(None)?;
         let topics: Vec<Topic> = stored_topics
@@ -652,6 +749,7 @@ impl AppState {
                 remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
                 document: Arc::new(doc.clone()),
                 pages: Arc::new(Vec::new()),
+                chapter_page_ranges: Arc::new(Vec::new()),
                 loaded: true,
                 saved_progress: None,
                 reflow_anchor: None,
@@ -867,6 +965,7 @@ impl AppState {
             remote_locator: None,
             document: Arc::new(doc),
             pages: Arc::new(Vec::new()),
+            chapter_page_ranges: Arc::new(Vec::new()),
             loaded: true,
             saved_progress: None,
             reflow_anchor: None,
@@ -1538,10 +1637,55 @@ impl AppState {
         self.annotation_sheet_open = false;
     }
 
+    fn persist_typography(&self) {
+        if let Ok(json) = serde_json::to_string(&self.typography) {
+            let _ = self.store.set_kv("typography", &json);
+        }
+    }
+
     pub fn adjust_typography(&mut self, f: impl FnOnce(&mut TypographySettings)) {
         f(&mut self.typography);
+        self.persist_typography();
         self.repaginate_all();
     }
+
+    pub fn toggle_footer_progress(&mut self) {
+        self.typography.toggle_footer_progress();
+        self.persist_typography();
+    }
+
+    pub fn set_full_refresh_interval(&mut self, pages: u32) {
+        self.typography.set_full_refresh_interval(pages);
+        self.persist_typography();
+    }
+}
+
+/// Free and total bytes on the filesystem containing `path`, using `statvfs`.
+/// Walks up to the first existing ancestor if `path` does not exist yet.
+pub fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let free = (stat.f_bavail as u64).saturating_mul(frsize);
+    #[allow(clippy::unnecessary_cast)]
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    Some((free, total))
 }
 
 /// Chapter and paragraph of a stored highlight: by its text when the book

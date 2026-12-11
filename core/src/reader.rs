@@ -72,14 +72,25 @@ pub enum Typeface {
     Sans,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FooterProgressMode {
+    #[default]
+    Book,
+    Chapter,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TypographySettings {
     pub font_size_px: f32,
     pub line_height: f32,
     pub margin_px: u32,
     pub typeface: Typeface,
+    /// Pages between full e-ink flashes. `0` means only on chapter boundaries.
     pub full_refresh_interval: u32,
     pub night_mode: bool,
+    pub footer_progress: FooterProgressMode,
 }
 
 impl Default for TypographySettings {
@@ -92,6 +103,7 @@ impl Default for TypographySettings {
             typeface: Typeface::Serif,
             full_refresh_interval: 6,
             night_mode: false,
+            footer_progress: FooterProgressMode::Book,
         }
     }
 }
@@ -109,6 +121,7 @@ impl TypographySettings {
             typeface: self.typeface,
             full_refresh_interval: self.full_refresh_interval,
             night_mode: self.night_mode,
+            footer_progress: self.footer_progress,
         }
     }
 
@@ -137,6 +150,59 @@ impl TypographySettings {
             1.30
         };
     }
+
+    pub fn toggle_footer_progress(&mut self) {
+        self.footer_progress = match self.footer_progress {
+            FooterProgressMode::Book => FooterProgressMode::Chapter,
+            FooterProgressMode::Chapter => FooterProgressMode::Book,
+        };
+    }
+
+    pub fn set_full_refresh_interval(&mut self, pages: u32) {
+        self.full_refresh_interval = pages;
+    }
+}
+
+/// Case-insensitive, accent-insensitive folding for search matching
+/// (e.g. `"Hölderlin"` and `"Holderlin"` both fold to `"holderlin"`).
+pub fn fold_for_search(input: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(input.len());
+    for c in input.nfd() {
+        if is_combining_mark(c) {
+            continue;
+        }
+        match c {
+            'ø' | 'Ø' => out.push('o'),
+            'ł' | 'Ł' => out.push('l'),
+            'đ' | 'Đ' | 'ð' | 'Ð' => out.push('d'),
+            'ß' => out.push_str("ss"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            'þ' | 'Þ' => out.push_str("th"),
+            _ => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
