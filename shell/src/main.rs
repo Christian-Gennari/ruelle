@@ -11,7 +11,7 @@ use ruelle_platform::{
     RefreshMode,
 };
 use ruelle_protocol::{DaemonRequest, DaemonResponse, SyncReason};
-use ruelle_shell::{FontPack, Shell, ShellSignal};
+use ruelle_shell::{Action, FontPack, Shell, ShellSignal};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -342,6 +342,45 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                                 .set_status(format!("Unpair failed: {message}"));
                                         }
                                         Err(e) => shell.state.set_status(e),
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestDownloadBook { book_id } => {
+                                    match send_daemon_ipc(
+                                        &socket_path,
+                                        &DaemonRequest::DownloadBook {
+                                            book_id: book_id.clone(),
+                                        },
+                                    ) {
+                                        Ok(DaemonResponse::Ok { .. }) => {
+                                            shell.state.clear_status();
+                                            let _ = shell.state.reload_from_store();
+                                            let idx = shell
+                                                .state
+                                                .books
+                                                .iter()
+                                                .position(|b| b.id == book_id);
+                                            match idx {
+                                                Some(i) if !shell.state.books[i].needs_download => {
+                                                    shell.apply_action(
+                                                        Action::OpenBook(i),
+                                                        &mut display,
+                                                    );
+                                                    continue;
+                                                }
+                                                _ => shell.state.set_status(
+                                                    "Download finished, but the book is missing. Tap Sync and try again.",
+                                                ),
+                                            }
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell
+                                                .state
+                                                .set_status(format!("Download failed: {message}"));
+                                        }
+                                        Err(e) => {
+                                            shell.state.set_status(format!("Download error: {e}"));
+                                        }
                                     }
                                     shell.render(&mut display, RefreshMode::Partial);
                                 }

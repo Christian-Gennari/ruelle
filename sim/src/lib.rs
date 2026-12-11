@@ -304,6 +304,49 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_nostos_only_book_asks_to_download_it() {
+        use ruelle_shell::ShellSignal;
+        let fonts = FontPack::load_default().expect("fonts installed in dev container");
+        let mut state = AppState::sample();
+        state.books[1].needs_download = true;
+        state.screen = Screen::Library;
+        let mut shell = Shell::new(state, fonts);
+        let mut d = SimDisplay::new(DeviceProfile::ClaraBw);
+        shell.render(&mut d, RefreshMode::Full);
+        let id = shell.state.books[1].id.clone();
+        shell.apply_action(Action::OpenBook(1), &mut d);
+        if let Ok(dir) = std::env::var("RUELLE_SHOT_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            d.save_png(&std::path::Path::new(&dir).join("open-nostos-book.png"))
+                .unwrap();
+        }
+        assert_eq!(
+            shell.state.screen,
+            Screen::Library,
+            "stays until downloaded"
+        );
+        assert!(shell
+            .state
+            .status_banner
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Downloading")));
+        let signals = shell.take_signals();
+        assert!(
+            signals.iter().any(
+                |s| matches!(s, ShellSignal::RequestDownloadBook { book_id } if *book_id == id)
+            ),
+            "{signals:?}"
+        );
+        // A book that is on the Kobo opens at once, without a download.
+        shell.apply_action(Action::OpenBook(0), &mut d);
+        assert_eq!(shell.state.screen, Screen::Reader);
+        assert!(!shell
+            .take_signals()
+            .iter()
+            .any(|s| matches!(s, ShellSignal::RequestDownloadBook { .. })));
+    }
+
+    #[test]
     fn opening_an_unloaded_book_shows_a_notice_first() {
         let fonts = FontPack::load_default().expect("fonts installed in dev container");
         let mut state = AppState::sample();
