@@ -55,6 +55,48 @@ pub enum LibraryFilter {
     Highlights,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibrarySort {
+    #[default]
+    Recent,
+    Title,
+    Author,
+}
+
+impl LibrarySort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::Title => "title",
+            Self::Author => "author",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "title" => Self::Title,
+            "author" => Self::Author,
+            _ => Self::Recent,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Title => "Title",
+            Self::Author => "Author",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Recent => Self::Title,
+            Self::Title => Self::Author,
+            Self::Author => Self::Recent,
+        }
+    }
+}
+
 /// Filter for the Notes view (every highlight and margin note across books).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotesFilter {
@@ -77,6 +119,8 @@ pub struct Book {
     pub chapter_title: String,
     pub remote_percent: Option<u8>,
     pub remote_locator: Option<String>,
+    /// RFC 3339 timestamp of last open / progress update (for Recent sort and Storage).
+    pub last_opened_at: String,
     /// Shared so cloning a `Book` (the renderer does, every frame) is cheap.
     pub document: Arc<BookDocument>,
     pub pages: Arc<Vec<RenderedPage>>,
@@ -127,6 +171,10 @@ fn lazy_book(
     typography: &TypographySettings,
 ) -> Book {
     let downloaded = sb.file_path.is_some();
+    let last_opened_at = prog
+        .as_ref()
+        .map(|p| p.updated_at.clone())
+        .unwrap_or_else(|| sb.updated_at.clone());
     let mut book = Book {
         document: Arc::new(placeholder_document(&sb.title, &sb.author, downloaded)),
         id: sb.id,
@@ -144,6 +192,7 @@ fn lazy_book(
         chapter_title: String::new(),
         remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
         remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
+        last_opened_at,
         pages: Arc::new(Vec::new()),
         chapter_page_ranges: Arc::new(Vec::new()),
         loaded: !downloaded,
@@ -230,11 +279,9 @@ impl Book {
         let cur = self.current_page.clamp(first, last);
         let pages_left = last.saturating_sub(cur);
         let span = last.saturating_sub(first);
-        let pct = if span == 0 {
-            100
-        } else {
-            (((cur - first) * 100) / span).min(100) as u8
-        };
+        let pct = ((cur - first) * 100)
+            .checked_div(span)
+            .map_or(100, |p| p.min(100) as u8);
         (pages_left, pct)
     }
 
@@ -386,6 +433,10 @@ pub struct AppState {
     pub store: RuelleStore,
     pub screen: Screen,
     pub library_filter: LibraryFilter,
+    pub library_sort: LibrarySort,
+    pub library_search_open: bool,
+    pub library_search_query: String,
+    pub library_search_keyboard_open: bool,
     pub notes_filter: NotesFilter,
     pub books: Vec<Book>,
     pub active_book_index: usize,
@@ -553,6 +604,11 @@ impl AppState {
             .as_deref()
             .map(HighlightColour::from_name)
             .unwrap_or_default();
+        let library_sort = store
+            .get_kv("library_sort")?
+            .as_deref()
+            .map(LibrarySort::from_name)
+            .unwrap_or_default();
 
         let screen = if books.is_empty() && !nostos_connected {
             Screen::FirstRun
@@ -564,6 +620,10 @@ impl AppState {
             store,
             screen,
             library_filter: LibraryFilter::All,
+            library_sort,
+            library_search_open: false,
+            library_search_query: String::new(),
+            library_search_keyboard_open: true,
             notes_filter: NotesFilter::All,
             books,
             active_book_index: 0,
@@ -738,15 +798,37 @@ impl AppState {
                 "reading",
                 38u8,
                 Some(44u8),
+                "2026-12-06T12:04:00Z",
             ),
-            ("b-essays", &essays_doc, "reading", 14u8, None),
-            ("b-odyssey", &odyssey_doc, "reading", 76u8, None),
-            ("b-notes-on-craft", &bringhurst_doc, "finished", 100u8, None),
+            (
+                "b-essays",
+                &essays_doc,
+                "reading",
+                14u8,
+                None,
+                "2026-12-06T12:03:00Z",
+            ),
+            (
+                "b-odyssey",
+                &odyssey_doc,
+                "reading",
+                76u8,
+                None,
+                "2026-12-06T12:02:00Z",
+            ),
+            (
+                "b-notes-on-craft",
+                &bringhurst_doc,
+                "finished",
+                100u8,
+                None,
+                "2026-12-06T12:01:00Z",
+            ),
         ];
 
         let mut books = Vec::new();
         let typo = TypographySettings::default();
-        for (id, doc, status, pct, remote_pct) in seed_books {
+        for (id, doc, status, pct, remote_pct, opened_at) in seed_books {
             store
                 .upsert_book(&StoredBook {
                     id: id.into(),
@@ -759,7 +841,7 @@ impl AppState {
                     cover_sha256: None,
                     shelf_tags: vec![],
                     reading_status: status.into(),
-                    updated_at: "2026-12-06T12:00:00Z".into(),
+                    updated_at: opened_at.into(),
                     deleted: false,
                 })
                 .expect("seed book");
@@ -771,7 +853,7 @@ impl AppState {
                     page_index: 0,
                     total_pages: 1,
                     percent: pct,
-                    updated_at: "2026-12-06T12:00:00Z".into(),
+                    updated_at: opened_at.into(),
                     remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
                     remote_percent: remote_pct,
                     remote_updated_at: remote_pct.map(|_| "2026-12-06T14:20:00Z".into()),
@@ -791,6 +873,7 @@ impl AppState {
                 chapter_title: doc.chapters[0].title.clone(),
                 remote_percent: remote_pct,
                 remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
+                last_opened_at: opened_at.into(),
                 document: Arc::new(doc.clone()),
                 pages: Arc::new(Vec::new()),
                 chapter_page_ranges: Arc::new(Vec::new()),
@@ -908,6 +991,10 @@ impl AppState {
             store,
             screen: Screen::FirstRun,
             library_filter: LibraryFilter::All,
+            library_sort: LibrarySort::Recent,
+            library_search_open: false,
+            library_search_query: String::new(),
+            library_search_keyboard_open: true,
             notes_filter: NotesFilter::All,
             books,
             active_book_index: 0,
@@ -988,6 +1075,7 @@ impl AppState {
         }
         let id = Uuid::now_v7().to_string();
         let file_path = path.as_ref().to_string_lossy().into_owned();
+        let now = Utc::now().to_rfc3339();
         let stored = StoredBook {
             id: id.clone(),
             title: doc.title.clone(),
@@ -999,7 +1087,7 @@ impl AppState {
             cover_sha256: None,
             shelf_tags: vec![],
             reading_status: "unread".into(),
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: now.clone(),
             deleted: false,
         };
         self.store.upsert_book(&stored).map_err(|e| e.to_string())?;
@@ -1020,6 +1108,7 @@ impl AppState {
                 .unwrap_or_default(),
             remote_percent: None,
             remote_locator: None,
+            last_opened_at: now,
             document: Arc::new(doc),
             pages: Arc::new(Vec::new()),
             chapter_page_ranges: Arc::new(Vec::new()),
@@ -1199,6 +1288,12 @@ impl AppState {
         }
         self.nostos_connected = self.store.get_kv("paired")?.as_deref() == Some("1");
         self.auto_sync_progress = self.store.get_kv("auto_sync_progress")?.as_deref() != Some("0");
+        self.library_sort = self
+            .store
+            .get_kv("library_sort")?
+            .as_deref()
+            .map(LibrarySort::from_name)
+            .unwrap_or_default();
 
         let still_there = prev_book_id
             .as_ref()
@@ -1347,6 +1442,12 @@ impl AppState {
             let switched = idx != self.active_book_index;
             self.ensure_book_loaded(idx);
             self.active_book_index = idx;
+            let book_id = self.books[idx].id.clone();
+            let now = self
+                .store
+                .touch_book_opened(&book_id)
+                .unwrap_or_else(|_| Utc::now().to_rfc3339());
+            self.books[idx].last_opened_at = now;
             self.screen = Screen::Reader;
             self.reader_overlay_open = false;
             self.toc_open = false;
@@ -1547,6 +1648,8 @@ impl AppState {
         let denom = book.total_pages.saturating_sub(1).max(1);
         let pct = ((book.current_page * 100) / denom).min(100) as u8;
         book.percent = pct;
+        let now = Utc::now().to_rfc3339();
+        book.last_opened_at = now.clone();
         let _ = self.store.save_progress(&StoredProgress {
             book_id: book.id.clone(),
             locator,
@@ -1554,7 +1657,7 @@ impl AppState {
             page_index: book.current_page,
             total_pages: book.total_pages,
             percent: pct,
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: now,
             remote_locator: book.remote_locator.clone(),
             remote_percent: book.remote_percent,
             remote_updated_at: None,
@@ -1599,8 +1702,42 @@ impl AppState {
             .map(|t| t.name.as_str())
     }
 
+    pub fn set_library_sort(&mut self, sort: LibrarySort) {
+        self.library_sort = sort;
+        self.library_page = 0;
+        let _ = self.store.set_kv("library_sort", sort.as_str());
+    }
+
+    pub fn cycle_library_sort(&mut self) {
+        self.set_library_sort(self.library_sort.next());
+    }
+
+    pub fn open_library_search(&mut self) {
+        self.library_search_open = true;
+        self.library_search_keyboard_open = true;
+        self.library_page = 0;
+        self.kbd_shift = false;
+        self.kbd_symbols = false;
+    }
+
+    pub fn close_library_search(&mut self) {
+        self.library_search_open = false;
+        self.library_search_query.clear();
+        self.library_search_keyboard_open = true;
+        self.library_page = 0;
+        self.kbd_shift = false;
+        self.kbd_symbols = false;
+    }
+
+    pub fn clear_library_search(&mut self) {
+        self.library_search_query.clear();
+        self.library_page = 0;
+    }
+
     pub fn filtered_books(&self) -> Vec<(usize, &Book)> {
-        self.books
+        let needle = reader::fold_for_search(self.library_search_query.trim());
+        let mut list: Vec<(usize, &Book)> = self
+            .books
             .iter()
             .enumerate()
             .filter(|(_, b)| match self.library_filter {
@@ -1609,7 +1746,45 @@ impl AppState {
                 LibraryFilter::Unread => b.percent == 0,
                 LibraryFilter::Highlights => self.highlights_for_book(&b.id) > 0,
             })
-            .collect()
+            .filter(|(_, b)| {
+                needle.is_empty()
+                    || reader::fold_for_search(&b.title).contains(&needle)
+                    || reader::fold_for_search(&b.author).contains(&needle)
+            })
+            .collect();
+
+        match self.library_sort {
+            LibrarySort::Recent => {
+                list.sort_by(|(ia, a), (ib, b)| {
+                    b.last_opened_at
+                        .cmp(&a.last_opened_at)
+                        .then_with(|| ia.cmp(ib))
+                });
+            }
+            LibrarySort::Title => {
+                list.sort_by(|(ia, a), (ib, b)| {
+                    reader::fold_for_search(&a.title)
+                        .cmp(&reader::fold_for_search(&b.title))
+                        .then_with(|| {
+                            reader::fold_for_search(&a.author)
+                                .cmp(&reader::fold_for_search(&b.author))
+                        })
+                        .then_with(|| ia.cmp(ib))
+                });
+            }
+            LibrarySort::Author => {
+                list.sort_by(|(ia, a), (ib, b)| {
+                    reader::fold_for_search(&a.author)
+                        .cmp(&reader::fold_for_search(&b.author))
+                        .then_with(|| {
+                            reader::fold_for_search(&a.title)
+                                .cmp(&reader::fold_for_search(&b.title))
+                        })
+                        .then_with(|| ia.cmp(ib))
+                });
+            }
+        }
+        list
     }
 
     /// Highlight indices for the Notes view, newest first, matching the

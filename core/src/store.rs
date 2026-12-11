@@ -573,6 +573,23 @@ impl RuelleStore {
         Ok(())
     }
 
+    /// Record that a book was opened on this device so "Sort: Recent" reflects
+    /// the last-opened order across restarts without marking progress dirty.
+    pub fn touch_book_opened(&self, book_id: &str) -> Result<String> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE books SET updated_at = ?2 WHERE id = ?1",
+            params![book_id, now],
+        )?;
+        tx.execute(
+            "UPDATE progress SET updated_at = ?2 WHERE book_id = ?1",
+            params![book_id, now],
+        )?;
+        tx.commit()?;
+        Ok(now)
+    }
+
     /// Record a remote reading position from Nostos without silently teleporting
     /// the local reader if the local device already has a position. If no local
     /// progress exists yet, initializes local progress directly.

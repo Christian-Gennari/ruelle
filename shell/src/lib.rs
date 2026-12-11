@@ -10,7 +10,7 @@ mod ui;
 
 pub use draw::{draw_ruelle_mark, FontPack};
 
-use ruelle_core::{AppState, LibraryFilter, NotesFilter, Screen, WifiEditField};
+use ruelle_core::{AppState, LibraryFilter, LibrarySort, NotesFilter, Screen, WifiEditField};
 use ruelle_platform::{Display, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
 use std::time::{Duration, Instant};
@@ -31,6 +31,12 @@ pub enum Action {
     ConnectWifi,
     OpenBook(usize),
     SetLibraryFilter(LibraryFilter),
+    CycleLibrarySort,
+    SetLibrarySort(LibrarySort),
+    ToggleLibrarySearch,
+    CloseLibrarySearch,
+    ClearLibrarySearch,
+    ToggleLibrarySearchKeyboard,
     LibraryPrevPage,
     LibraryNextPage,
     FilterKind(Option<usize>),
@@ -1052,6 +1058,34 @@ impl Shell {
                 self.state.library_page = 0;
                 self.render(display, RefreshMode::Partial);
             }
+            Action::CycleLibrarySort => {
+                self.state.cycle_library_sort();
+                self.render_typing(display);
+            }
+            Action::SetLibrarySort(sort) => {
+                self.state.set_library_sort(sort);
+                self.render_typing(display);
+            }
+            Action::ToggleLibrarySearch => {
+                if self.state.library_search_open {
+                    self.state.close_library_search();
+                } else {
+                    self.state.open_library_search();
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseLibrarySearch => {
+                self.state.close_library_search();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::ClearLibrarySearch => {
+                self.state.clear_library_search();
+                self.render_typing(display);
+            }
+            Action::ToggleLibrarySearchKeyboard => {
+                self.state.library_search_keyboard_open = !self.state.library_search_keyboard_open;
+                self.render(display, RefreshMode::Partial);
+            }
             Action::LibraryPrevPage => {
                 if self.state.library_page > 0 {
                     self.state.library_page -= 1;
@@ -1460,6 +1494,11 @@ impl Shell {
                             self.render_typing(display);
                         }
                     }
+                    Screen::Library if self.state.library_search_open => {
+                        self.state.library_search_query.push(typed);
+                        self.state.library_page = 0;
+                        self.render_typing(display);
+                    }
                     Screen::BookSearch => {
                         self.state.book_search_query.push(typed);
                         self.state.run_book_search();
@@ -1494,6 +1533,12 @@ impl Shell {
             Action::KeyBackspace => match self.state.screen {
                 Screen::Reader if self.state.goto_page_open => {
                     if self.state.goto_page_draft.pop().is_some() {
+                        self.render_typing(display);
+                    }
+                }
+                Screen::Library if self.state.library_search_open => {
+                    if self.state.library_search_query.pop().is_some() {
+                        self.state.library_page = 0;
                         self.render_typing(display);
                     }
                 }
@@ -2254,6 +2299,7 @@ mod tests {
             chapter_title: "Chapter One".into(),
             remote_percent: None,
             remote_locator: None,
+            last_opened_at: "2026-12-06T12:00:00Z".into(),
             document: std::sync::Arc::new(doc),
             pages: std::sync::Arc::new(Vec::new()),
             chapter_page_ranges: std::sync::Arc::new(Vec::new()),
@@ -2334,6 +2380,7 @@ mod tests {
             chapter_title: "Chapter One".into(),
             remote_percent: None,
             remote_locator: None,
+            last_opened_at: "2026-12-06T12:00:00Z".into(),
             document: std::sync::Arc::new(doc),
             pages: std::sync::Arc::new(Vec::new()),
             chapter_page_ranges: std::sync::Arc::new(Vec::new()),
@@ -2686,5 +2733,157 @@ mod tests {
         let p1_hl = &shell.state.highlights[shell.state.active_highlight_index.unwrap()];
         assert_eq!(p1_hl.paragraph_index, 1);
         assert_eq!(p1_hl.start_char, None, "long-press without drag highlights whole paragraph");
+    }
+
+    #[test]
+    fn library_sort_persists_and_recent_follows_opened_books() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+
+        let seed = [
+            ("b-1", "Zeno's Conscience", "Italo Svevo", "2026-12-01T10:00:00Z"),
+            ("b-2", "Hyperion", "Friedrich Hölderlin", "2026-12-03T10:00:00Z"),
+            ("b-3", "Austerlitz", "W. G. Sebald", "2026-12-02T10:00:00Z"),
+        ];
+        for (id, title, author, ts) in seed {
+            state
+                .store
+                .upsert_book(&ruelle_core::store::StoredBook {
+                    id: id.into(),
+                    title: title.into(),
+                    author: author.into(),
+                    format: "epub".into(),
+                    file_path: None,
+                    file_sha256: format!("sha-{id}"),
+                    file_size: 4096,
+                    cover_sha256: None,
+                    shelf_tags: vec![],
+                    reading_status: "unread".into(),
+                    updated_at: ts.into(),
+                    deleted: false,
+                })
+                .expect("upsert");
+        }
+        state.reload_from_store().expect("reload");
+        // Mark local so OpenBook opens directly without asking daemon to download.
+        for b in &mut state.books {
+            b.needs_download = false;
+        }
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+
+        // Default sort: Recent (newest timestamp first: b-2, b-3, b-1)
+        assert_eq!(shell.state.library_sort, LibrarySort::Recent);
+        let titles: Vec<&str> = shell
+            .state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Hyperion", "Austerlitz", "Zeno's Conscience"]);
+
+        // Tap sort control -> Title (Austerlitz, Hyperion, Zeno's Conscience)
+        let (sx, sy) = shell
+            .hit_center(&Action::CycleLibrarySort)
+            .expect("sort control hit target");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: sx, y: sy }, &mut display));
+        assert_eq!(shell.state.library_sort, LibrarySort::Title);
+        let by_title: Vec<&str> = shell
+            .state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.title.as_str())
+            .collect();
+        assert_eq!(by_title, vec!["Austerlitz", "Hyperion", "Zeno's Conscience"]);
+
+        // Tap sort control -> Author (Friedrich Hölderlin, Italo Svevo, W. G. Sebald)
+        shell.apply_action(Action::CycleLibrarySort, &mut display);
+        assert_eq!(shell.state.library_sort, LibrarySort::Author);
+        let by_author: Vec<&str> = shell
+            .state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.author.as_str())
+            .collect();
+        assert_eq!(
+            by_author,
+            vec!["Friedrich Hölderlin", "Italo Svevo", "W. G. Sebald"]
+        );
+
+        // Choice persists across restart.
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.library_sort, LibrarySort::Author);
+
+        // Switch back to Recent, open Zeno's Conscience -> moves to the front of Recent.
+        shell.apply_action(Action::CycleLibrarySort, &mut display);
+        assert_eq!(shell.state.library_sort, LibrarySort::Recent);
+        let zeno_idx = shell
+            .state
+            .books
+            .iter()
+            .position(|b| b.id == "b-1")
+            .unwrap();
+        shell.apply_action(Action::OpenBook(zeno_idx), &mut display);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+        assert_eq!(shell.state.filtered_books()[0].1.id, "b-1");
+    }
+
+    #[test]
+    fn library_search_matches_accents_respects_tabs_and_clears() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        // Add an accented author book (in Nostos only) so we test both #83 accents and cloud badge.
+        let mut holderlin = state.books[0].clone();
+        holderlin.id = "b-holderlin".into();
+        holderlin.title = "Hyperion".into();
+        holderlin.author = "Friedrich Hölderlin".into();
+        holderlin.percent = 0;
+        holderlin.needs_download = true;
+        state.books.push(holderlin);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+
+        // Tap search icon in the Library running head.
+        let (sx, sy) = shell
+            .hit_center(&Action::ToggleLibrarySearch)
+            .expect("search icon hit target");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: sx, y: sy }, &mut display));
+        assert!(shell.state.library_search_open);
+        assert!(shell.state.library_search_keyboard_open);
+
+        // Type "Holderlin" (unaccented) -> finds "Friedrich Hölderlin" as you type.
+        for ch in "Holderlin".chars() {
+            shell.apply_action(Action::KeyChar(ch), &mut display);
+        }
+        let found = shell.state.filtered_books();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.id, "b-holderlin");
+        assert!(found[0].1.needs_download);
+
+        // Library filter tabs still apply during search: Reading hides the unread book.
+        shell.apply_action(Action::SetLibraryFilter(LibraryFilter::Reading), &mut display);
+        assert!(shell.state.filtered_books().is_empty());
+        shell.apply_action(Action::SetLibraryFilter(LibraryFilter::Unread), &mut display);
+        assert_eq!(shell.state.filtered_books().len(), 1);
+
+        // One-tap Clear resets the query immediately.
+        let (cx, cy) = shell
+            .hit_center(&Action::ClearLibrarySearch)
+            .expect("Clear link");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: cx, y: cy }, &mut display));
+        assert!(shell.state.library_search_query.is_empty());
+
+        // Done closes search bar and returns to normal library chrome.
+        let (dx, dy) = shell
+            .hit_center(&Action::CloseLibrarySearch)
+            .expect("Done link");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: dx, y: dy }, &mut display));
+        assert!(!shell.state.library_search_open);
     }
 }

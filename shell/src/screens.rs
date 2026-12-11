@@ -1,9 +1,9 @@
 //! Every Ruelle screen, drawn with the page furniture from [`crate::ui`].
 
 use crate::draw::{
-    draw_chevron, draw_hline, draw_pen_mark, draw_ruelle_glyph, draw_ruelle_mark, draw_text,
-    draw_text_centered, fill_circle, fill_rect, ink, measure_text, stroke_circle, stroke_rect,
-    truncate_to_width, wrap_clamped, wrap_text,
+    draw_chevron, draw_hline, draw_pen_mark, draw_ruelle_glyph, draw_ruelle_mark, draw_search_icon,
+    draw_text, draw_text_centered, fill_circle, fill_rect, ink, measure_text, stroke_circle,
+    stroke_rect, truncate_to_width, wrap_clamped, wrap_text,
 };
 use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
 use crate::{Action, Metrics, Shell};
@@ -444,25 +444,172 @@ impl Shell {
     // =====================================================================
     // Library
     // =====================================================================
-    pub(crate) fn draw_library(&mut self, pixmap: &mut Pixmap, m: Metrics, _is_color: bool) {
+    pub(crate) fn draw_library(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
         let max_w = w - margin * 2.0;
 
-        let mut y = self.running_head(pixmap, m, Head::Section("Library"), HeadRight::Full);
-        let bottom = self.content_bottom(m, h, true);
-        self.bottom_nav(pixmap, m, Screen::Library);
+        let search_open = self.state.library_search_open;
+        let search_has_query = !self.state.library_search_query.trim().is_empty();
+        let search_active = search_open || search_has_query;
+        let show_keyboard = search_open && self.state.library_search_keyboard_open;
+
+        let mut y = self.running_head(
+            pixmap,
+            m,
+            Head::Section("Library"),
+            HeadRight::FullWithSearch {
+                action: Action::ToggleLibrarySearch,
+                active: search_active,
+            },
+        );
+        let bottom = if show_keyboard {
+            let kbd_top = h - m.keyboard_h();
+            if self.state.status_banner.is_some() {
+                kbd_top - m.px(BANNER_H)
+            } else {
+                kbd_top
+            }
+        } else {
+            self.bottom_nav(pixmap, m, Screen::Library);
+            self.content_bottom(m, h, true)
+        };
 
         if self.state.books.is_empty() {
-            self.draw_library_empty(pixmap, m, y, bottom, _is_color);
+            self.draw_library_empty(pixmap, m, y, bottom, is_color);
             return;
         }
 
+        // Inline search bar (#83): opens with keyboard, updates results as you type.
+        if search_open {
+            let row_h = m.px(TAP_H);
+            let mid = y + row_h * 0.5;
+            let icon_r = m.px(11.0);
+            draw_search_icon(pixmap, margin + icon_r, mid, icon_r, ink::muted(), m.px(3.0));
+
+            let lf = m.sp(22.0);
+            let lbase = mid + lf * 0.36;
+            let mut rx = w - margin;
+
+            // Done (closes search and clears query)
+            let done_w = measure_text(&self.fonts.sans_bold, "Done", lf);
+            rx -= done_w;
+            self.text_link(pixmap, m, "Done", rx, lbase);
+            self.register_hit(
+                rx - m.px(16.0),
+                y,
+                done_w + m.px(32.0),
+                row_h,
+                Action::CloseLibrarySearch,
+            );
+
+            // Toggle keyboard visibility so reader can see more result rows
+            let kb_label = if show_keyboard { "Hide" } else { "Keys" };
+            let kb_w = measure_text(&self.fonts.sans_bold, kb_label, lf);
+            rx -= m.px(28.0) + kb_w;
+            self.text_link(pixmap, m, kb_label, rx, lbase);
+            self.register_hit(
+                rx - m.px(14.0),
+                y,
+                kb_w + m.px(28.0),
+                row_h,
+                Action::ToggleLibrarySearchKeyboard,
+            );
+
+            // One-tap Clear when query is non-empty
+            if !self.state.library_search_query.is_empty() {
+                let clr_w = measure_text(&self.fonts.sans_bold, "Clear", lf);
+                rx -= m.px(28.0) + clr_w;
+                self.text_link(pixmap, m, "Clear", rx, lbase);
+                self.register_hit(
+                    rx - m.px(14.0),
+                    y,
+                    clr_w + m.px(28.0),
+                    row_h,
+                    Action::ClearLibrarySearch,
+                );
+            }
+
+            let field_x = margin + m.px(42.0);
+            let field_w = (rx - m.px(24.0) - field_x).max(m.px(120.0));
+            let qs = m.sp(34.0);
+            let qbase = y + row_h * 0.62;
+            let query = self.state.library_search_query.clone();
+            if query.is_empty() {
+                self.text_fit(
+                    pixmap,
+                    &self.fonts.serif_italic.clone(),
+                    "Search title or author…",
+                    qs,
+                    field_x,
+                    qbase,
+                    field_w,
+                    ink::faint(),
+                );
+                if show_keyboard {
+                    fill_rect(
+                        pixmap,
+                        field_x,
+                        qbase - qs * 0.76,
+                        m.px(3.0),
+                        qs * 0.94,
+                        ink::ink(),
+                    );
+                }
+            } else {
+                let mut shown = query;
+                while measure_text(&self.fonts.serif, &shown, qs) > field_w - m.px(16.0)
+                    && !shown.is_empty()
+                {
+                    let mut chars = shown.chars();
+                    chars.next();
+                    shown = chars.as_str().to_string();
+                }
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif,
+                    &shown,
+                    qs,
+                    field_x,
+                    qbase,
+                    ink::ink(),
+                );
+                if show_keyboard {
+                    let cx = field_x + measure_text(&self.fonts.serif, &shown, qs) + m.px(4.0);
+                    fill_rect(
+                        pixmap,
+                        cx,
+                        qbase - qs * 0.76,
+                        m.px(3.0),
+                        qs * 0.94,
+                        ink::ink(),
+                    );
+                }
+            }
+            if !show_keyboard {
+                self.register_hit(
+                    margin,
+                    y,
+                    (rx - m.px(16.0) - margin).max(m.px(80.0)),
+                    row_h,
+                    Action::ToggleLibrarySearchKeyboard,
+                );
+            }
+            fill_rect(
+                pixmap,
+                margin,
+                y + row_h - m.px(4.0),
+                max_w,
+                if show_keyboard { m.px(4.0) } else { m.px(2.0) },
+                ink::ink(),
+            );
+            y += row_h;
+        }
+
         // Continue reading: the open book, else the first one in progress.
-        // It is shown on the first page only, but every page's book count
-        // depends on it, so the page total stays the same on every page.
-        let hero_book = if self.state.library_filter == LibraryFilter::All {
+        // Hidden while searching so matching books appear immediately above the keyboard.
+        let hero_book = if self.state.library_filter == LibraryFilter::All && !search_active {
             let active = self.state.active_book_index;
             match self.state.books.get(active) {
                 Some(b) if b.percent > 0 && b.percent < 100 => Some(active),
@@ -571,16 +718,32 @@ impl Shell {
             y += m.px(8.0);
         }
 
-        let filtered: Vec<(usize, String, String, u8)> = self
+        let filtered: Vec<(usize, String, String, u8, bool)> = self
             .state
             .filtered_books()
             .into_iter()
-            .map(|(i, b)| (i, b.title.clone(), b.author.clone(), b.percent))
+            .map(|(i, b)| {
+                (
+                    i,
+                    b.title.clone(),
+                    b.author.clone(),
+                    b.percent,
+                    b.needs_download,
+                )
+            })
             .collect();
-        let count = match self.state.books.len() {
-            1 => "1 book".to_string(),
-            n => format!("{n} books"),
+        let count = if search_has_query {
+            match filtered.len() {
+                1 => "1 match".to_string(),
+                n => format!("{n} matches"),
+            }
+        } else {
+            match self.state.books.len() {
+                1 => "1 book".to_string(),
+                n => format!("{n} books"),
+            }
         };
+        let sort_label = format!("Sort: {}", self.state.library_sort.label());
         let current = self.state.library_filter;
         let tabs: Vec<(String, bool, Action)> = [
             (LibraryFilter::All, "All"),
@@ -591,20 +754,46 @@ impl Shell {
         .into_iter()
         .map(|(f, l)| (l.to_string(), current == f, Action::SetLibraryFilter(f)))
         .collect();
-        y = self.tabs(pixmap, m, y, &tabs, Some(&count));
+        y = self.tabs_with_control(
+            pixmap,
+            m,
+            y,
+            &tabs,
+            Some((&sort_label, Action::CycleLibrarySort)),
+            Some(&count),
+        );
 
         if filtered.is_empty() {
-            let cy = (y + bottom) / 2.0 - m.px(60.0);
+            let cy = (y + bottom) / 2.0 - m.px(48.0);
+            let msg = if search_has_query {
+                let q = truncate_to_width(
+                    &self.fonts.serif_italic,
+                    self.state.library_search_query.trim(),
+                    m.sp(36.0),
+                    max_w * 0.5,
+                );
+                format!("No books match “{q}”.")
+            } else {
+                "No books match this filter.".to_string()
+            };
             draw_text_centered(
                 pixmap,
                 &self.fonts.serif_italic,
-                "No books match this filter.",
+                &msg,
                 m.sp(36.0),
                 w / 2.0,
                 cy,
                 ink::muted(),
             );
             let bw = m.px(380.0);
+            let (btn_label, btn_action) = if search_has_query {
+                ("Clear search", Action::ClearLibrarySearch)
+            } else {
+                (
+                    "Show all books",
+                    Action::SetLibraryFilter(LibraryFilter::All),
+                )
+            };
             self.button_secondary(
                 pixmap,
                 m,
@@ -612,9 +801,12 @@ impl Shell {
                 cy + m.px(44.0),
                 bw,
                 m.px(BUTTON_H),
-                "Show all books",
-                Some(Action::SetLibraryFilter(LibraryFilter::All)),
+                btn_label,
+                Some(btn_action),
             );
+            if show_keyboard {
+                self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+            }
             return;
         }
 
@@ -624,7 +816,8 @@ impl Shell {
         let cols = (((max_w + gap) / (min_cover + gap)).floor() as usize).max(2);
         let cover_w = (max_w - gap * (cols as f32 - 1.0)) / cols as f32;
         let ts = m.sp(26.0);
-        let below_cover = m.px(12.0) + ts * 1.2 + m.px(16.0) + m.px(28.0);
+        let status_extra = if search_active { m.px(14.0) } else { 0.0 };
+        let below_cover = m.px(12.0) + ts * 1.2 + m.px(16.0) + status_extra + m.px(28.0);
         let grid_top = y + m.px(16.0);
         let pager_h = m.px(TAP_H);
         let avail = bottom - grid_top - pager_h + m.px(28.0);
@@ -660,7 +853,7 @@ impl Shell {
         }
         let page = self.state.library_page;
         let (rows, cover_h) = fit(if page == 0 { avail_first } else { avail_rest });
-        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0);
+        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0) + status_extra;
         let row_h = cell_h + m.px(28.0);
         let per_page = rows * cols;
         let start = if page == 0 {
@@ -671,7 +864,9 @@ impl Shell {
         .min(filtered.len());
         let end = (start + per_page).min(filtered.len());
 
-        for (n, (idx, title, author, percent)) in filtered[start..end].iter().enumerate() {
+        for (n, (idx, title, author, percent, needs_download)) in
+            filtered[start..end].iter().enumerate()
+        {
             let col = n % cols;
             let row = n / cols;
             let x = margin + col as f32 * (cover_w + gap);
@@ -699,11 +894,38 @@ impl Shell {
                 ink::ink(),
             );
             let py = tb + m.px(16.0);
-            if *percent >= 100 {
+            if *needs_download {
+                self.ring(
+                    pixmap,
+                    m,
+                    x + m.px(4.5),
+                    py + m.px(3.5),
+                    m.px(4.5),
+                    ink::muted(),
+                );
+                let label = if *percent > 0 {
+                    format!("In Nostos · {}%", percent)
+                } else {
+                    "In Nostos".to_string()
+                };
+                self.caps(
+                    pixmap,
+                    &label,
+                    m.sp(13.0),
+                    x + m.px(15.0),
+                    py + m.px(8.0),
+                    ink::muted(),
+                );
+            } else if *percent >= 100 {
+                let label = if search_active {
+                    "On Kobo · Finished"
+                } else {
+                    "Finished"
+                };
                 let fw = self.caps(
                     pixmap,
-                    "Finished",
-                    m.sp(14.0),
+                    label,
+                    m.sp(13.5),
                     x,
                     py + m.px(8.0),
                     ink::muted(),
@@ -727,6 +949,21 @@ impl Shell {
                         m.px(4.0),
                     );
                 }
+                if search_active {
+                    let label = if *percent > 0 {
+                        format!("On Kobo · {}%", percent)
+                    } else {
+                        "On Kobo".to_string()
+                    };
+                    self.caps(
+                        pixmap,
+                        &label,
+                        m.sp(13.0),
+                        x,
+                        py + m.px(20.0),
+                        ink::muted(),
+                    );
+                }
             }
             self.register_hit(x, cy, cover_w, cell_h, Action::OpenBook(*idx));
         }
@@ -740,6 +977,10 @@ impl Shell {
             Action::LibraryPrevPage,
             Action::LibraryNextPage,
         );
+
+        if show_keyboard {
+            self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+        }
     }
 
     fn draw_library_empty(
@@ -1473,7 +1714,7 @@ impl Shell {
                 .map(|p| p.chars().collect());
 
             // Collect all highlights matching this paragraph (supports multiple & sub-paragraph spans).
-            let para_highlights: Vec<(usize, HighlightColour, Option<(usize, usize)>)> = self
+            let para_highlights: Vec<_> = self
                 .state
                 .highlights
                 .iter()

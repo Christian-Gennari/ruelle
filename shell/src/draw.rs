@@ -421,6 +421,35 @@ pub fn draw_chevron(
     }
 }
 
+/// Crisp magnifying glass icon centred near `(cx, cy)` with lens radius `r`.
+pub fn draw_search_icon(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    color: Color,
+    width: f32,
+) {
+    let lx = cx - r * 0.22;
+    let ly = cy - r * 0.22;
+    stroke_circle(pixmap, lx, ly, r, color, width);
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    let mut pb = PathBuilder::new();
+    pb.move_to(lx + r * diag, ly + r * diag);
+    pb.line_to(lx + r * 1.85 * diag, ly + r * 1.85 * diag);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: tiny_skia::LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
 pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
     measure_tracked(font, text, size, 0.0)
 }
