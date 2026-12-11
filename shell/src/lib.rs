@@ -108,6 +108,13 @@ pub enum Action {
     ArmRevertToNickel,
     ConfirmRevertToNickel,
     RunSyncNow,
+    OpenBookSearch,
+    CloseBookSearch,
+    ClearBookSearch,
+    ToggleBookSearchKeyboard,
+    BookSearchPrevPage,
+    BookSearchNextPage,
+    SelectBookSearchHit(usize),
     /// Absorbs taps inside an open panel without dismissing it or turning pages.
     Noop,
 }
@@ -371,6 +378,7 @@ impl Shell {
             Screen::Topics => self.draw_topics(&mut pixmap, m, spec.is_color),
             Screen::TopicDetail => self.draw_topic_detail(&mut pixmap, m, spec.is_color),
             Screen::Reader => self.draw_reader(&mut pixmap, m, spec.dpi, spec.is_color),
+            Screen::BookSearch => self.draw_book_search(&mut pixmap, m, spec.is_color),
             Screen::TopicPicker => self.draw_topic_picker(&mut pixmap, m, spec.is_color),
             Screen::NoteComposer => self.draw_note_composer(&mut pixmap, m, spec.is_color),
             Screen::Notes => self.draw_notes(&mut pixmap, m, spec.is_color),
@@ -382,7 +390,7 @@ impl Shell {
         // Render dismissible status / error toast banner on top-level & pair screens
         if !matches!(
             self.state.screen,
-            Screen::FirstRun | Screen::TopicPicker | Screen::NoteComposer
+            Screen::FirstRun | Screen::BookSearch | Screen::TopicPicker | Screen::NoteComposer
         ) {
             let with_nav = matches!(
                 self.state.screen,
@@ -538,6 +546,10 @@ impl Shell {
                     self.apply_action(Action::NotesNextPage, display);
                     true
                 }
+                Screen::BookSearch => {
+                    self.apply_action(Action::BookSearchNextPage, display);
+                    true
+                }
                 _ => false,
             },
             InputEvent::ButtonPress(HardwareButton::PagePrev) => match self.state.screen {
@@ -563,6 +575,10 @@ impl Shell {
                 }
                 Screen::Notes => {
                     self.apply_action(Action::NotesPrevPage, display);
+                    true
+                }
+                Screen::BookSearch => {
+                    self.apply_action(Action::BookSearchPrevPage, display);
                     true
                 }
                 _ => false,
@@ -610,6 +626,11 @@ impl Shell {
                 Action::NotesNextPage
             } else {
                 Action::NotesPrevPage
+            }),
+            Screen::BookSearch => Some(if swipe_left {
+                Action::BookSearchNextPage
+            } else {
+                Action::BookSearchPrevPage
             }),
             _ => None,
         }
@@ -1200,6 +1221,11 @@ impl Shell {
                             self.render_typing(display);
                         }
                     }
+                    Screen::BookSearch => {
+                        self.state.book_search_query.push(typed);
+                        self.state.run_book_search();
+                        self.render_typing(display);
+                    }
                     Screen::TopicPicker => {
                         self.state.topic_search_query.push(typed);
                         self.render_typing(display);
@@ -1229,6 +1255,12 @@ impl Shell {
             Action::KeyBackspace => match self.state.screen {
                 Screen::Reader if self.state.goto_page_open => {
                     if self.state.goto_page_draft.pop().is_some() {
+                        self.render_typing(display);
+                    }
+                }
+                Screen::BookSearch => {
+                    if self.state.book_search_query.pop().is_some() {
+                        self.state.run_book_search();
                         self.render_typing(display);
                     }
                 }
@@ -1383,6 +1415,37 @@ impl Shell {
                     reason: SyncReason::Manual,
                 });
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::OpenBookSearch => {
+                self.state.open_book_search();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseBookSearch => {
+                self.state.screen = Screen::Reader;
+                self.render(display, RefreshMode::Full);
+            }
+            Action::ClearBookSearch => {
+                self.state.clear_book_search();
+                self.render_typing(display);
+            }
+            Action::ToggleBookSearchKeyboard => {
+                self.state.book_search_keyboard_open = !self.state.book_search_keyboard_open;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::BookSearchPrevPage => {
+                if self.state.book_search_page > 0 {
+                    self.state.book_search_page -= 1;
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::BookSearchNextPage => {
+                self.state.book_search_page += 1;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::SelectBookSearchHit(idx) => {
+                if self.state.select_book_search_hit(idx) {
+                    self.render(display, RefreshMode::Full);
+                }
             }
             Action::Noop => {}
         }
@@ -2122,5 +2185,67 @@ mod tests {
         shell.apply_action(Action::JumpToChapter(1), &mut display);
         assert!(shell.state.active_book().unwrap().current_page >= 3);
         assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+    }
+
+    #[test]
+    fn book_search_finds_accented_matches_and_jumps_with_back_chip() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..40 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Filler paragraph {i}: Observe always that everything is the result of change, and keep reading onward."
+                ));
+            }
+            doc.chapters.push(ruelle_core::reader::Chapter {
+                index: 1,
+                spine_index: 1,
+                title: "Later Letters".into(),
+                href: "ch2.xhtml".into(),
+                paragraphs: vec![
+                    "In the quiet garden we spoke of Friedrich Hölderlin and the clarity of rivers."
+                        .into(),
+                ],
+            });
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        assert!(state.books[0].total_pages >= 5);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+
+        // Open reader overlay -> tap Search.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        let (sx, sy) = shell
+            .hit_center(&Action::OpenBookSearch)
+            .expect("Search button in reader menu");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: sx, y: sy }, &mut display));
+        assert_eq!(shell.state.screen, Screen::BookSearch);
+
+        // Type "holderlin" -> finds "Hölderlin" in Later Letters.
+        for ch in "holderlin".chars() {
+            shell.apply_action(Action::KeyChar(ch), &mut display);
+        }
+        assert_eq!(shell.state.book_search_results.total_hits, 1);
+        assert_eq!(
+            shell.state.book_search_results.hits[0].excerpt_match,
+            "Hölderlin"
+        );
+        let hit_page = shell.state.book_search_results.hits[0].page_index;
+        assert!(hit_page >= 3);
+
+        // Tap the first search result -> jumps with Full refresh and shows Back to p. 1 chip.
+        let (hx, hy) = shell
+            .hit_center(&Action::SelectBookSearchHit(0))
+            .expect("first search hit row");
+        display.log.clear();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: hx, y: hy }, &mut display));
+        assert_eq!(shell.state.screen, Screen::Reader);
+        assert_eq!(shell.state.active_book().unwrap().current_page, hit_page);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+        assert_eq!(display.log.last().map(|(_, m)| *m), Some(RefreshMode::Full));
     }
 }

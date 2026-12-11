@@ -1754,9 +1754,10 @@ impl Shell {
                 self.state.highlights_panel_open,
             ),
             ("Contents", Action::ToggleToc, self.state.toc_open),
+            ("Search", Action::OpenBookSearch, false),
         ];
         let mut rx = w - margin;
-        let gap = m.px(40.0);
+        let gap = m.px(28.0);
         for (label, action, active) in items {
             let tw = self.caps_width(label, ls);
             let x = rx - tw;
@@ -2719,6 +2720,359 @@ impl Shell {
             bh,
             Action::DeleteActiveHighlight,
         );
+    }
+
+    // =====================================================================
+    // Search in open book (#75)
+    // =====================================================================
+    pub(crate) fn draw_book_search(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+
+        let kbd_open = self.state.book_search_keyboard_open;
+        let toggle_label = if kbd_open {
+            "Hide keyboard"
+        } else {
+            "Keyboard"
+        };
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Back to book", Action::CloseBookSearch),
+            HeadRight::Link(toggle_label, Action::ToggleBookSearchKeyboard),
+        );
+
+        let book_title = self
+            .state
+            .active_book()
+            .map(|b| b.title.clone())
+            .unwrap_or_default();
+        let mut y = top + m.px(44.0);
+        let label = if book_title.is_empty() {
+            "Search book".to_string()
+        } else {
+            format!("Search · {book_title}")
+        };
+        let label_fit = truncate_to_width(&self.fonts.sans_bold, &label.to_uppercase(), m.sp(18.0), max_w);
+        self.caps(pixmap, &label_fit, m.sp(18.0), margin, y, ink::muted());
+        y += m.px(12.0);
+
+        let query = self.state.book_search_query.clone();
+        let input_y = y;
+        let clear_w = if query.is_empty() { 0.0 } else { m.px(72.0) };
+        y = self.input_line(
+            pixmap,
+            m,
+            input_y,
+            &query,
+            "Type a word or phrase…",
+            kbd_open,
+        );
+        if !kbd_open {
+            self.register_hit(
+                margin,
+                input_y,
+                (max_w - clear_w).max(0.0),
+                y - input_y,
+                Action::ToggleBookSearchKeyboard,
+            );
+        }
+        if !query.is_empty() {
+            let cx = w - margin - clear_w;
+            let row_h = y - input_y;
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans_bold,
+                "×",
+                m.sp(38.0),
+                cx + clear_w / 2.0,
+                input_y + row_h / 2.0 + m.sp(38.0) * 0.30,
+                ink::muted(),
+            );
+            self.register_hit(cx, input_y, clear_w, row_h, Action::ClearBookSearch);
+        }
+
+        let total_hits = self.state.book_search_results.total_hits;
+        let shown_hits_total = self.state.book_search_results.hits.len();
+        y += m.px(36.0);
+        let summary = if query.trim().is_empty() {
+            "Search matches text without case or accents".to_string()
+        } else if total_hits == 0 {
+            format!("No matches for “{}”", query.trim())
+        } else if total_hits == 1 {
+            "1 match".to_string()
+        } else if total_hits > shown_hits_total {
+            format!("Showing first {shown_hits_total} of {total_hits} matches")
+        } else {
+            format!("{total_hits} matches")
+        };
+        self.caps(pixmap, &summary, m.sp(18.0), margin, y, ink::muted());
+        y += m.px(16.0);
+        draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(2.0));
+        y += m.px(12.0);
+
+        let bottom = if kbd_open {
+            h - m.keyboard_h() - m.px(8.0)
+        } else {
+            h - m.px(24.0)
+        };
+        let avail_h = (bottom - y).max(0.0);
+        let row_h = m.px(156.0);
+        let pager_h = m.px(TAP_H);
+
+        if query.trim().is_empty() {
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif_italic,
+                "Type below to search this book.",
+                m.sp(34.0),
+                w / 2.0,
+                y + avail_h * 0.45,
+                ink::muted(),
+            );
+        } else if shown_hits_total == 0 {
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif_italic,
+                "No passages matched.",
+                m.sp(34.0),
+                w / 2.0,
+                y + avail_h * 0.45,
+                ink::muted(),
+            );
+        } else {
+            let fits_no_pager = (avail_h / row_h).floor().max(1.0) as usize;
+            let per_page = if shown_hits_total > fits_no_pager {
+                ((avail_h - pager_h) / row_h).floor().max(1.0) as usize
+            } else {
+                fits_no_pager
+            };
+            let total_pages = shown_hits_total.div_ceil(per_page).max(1);
+            let page = self.state.book_search_page.min(total_pages - 1);
+            self.state.book_search_page = page;
+
+            let start = page * per_page;
+            let end = (start + per_page).min(shown_hits_total);
+            let slice: Vec<(usize, String, usize, String, String, String)> = self
+                .state
+                .book_search_results
+                .hits[start..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, hit)| {
+                    (
+                        start + offset,
+                        hit.chapter_title.clone(),
+                        hit.page_index,
+                        hit.excerpt_before.clone(),
+                        hit.excerpt_match.clone(),
+                        hit.excerpt_after.clone(),
+                    )
+                })
+                .collect();
+
+            for (hit_idx, chapter, page_index, before, matched, after) in slice {
+                let page_str = format!("p. {}", page_index + 1);
+                let ps = m.sp(22.0);
+                let pw_str = measure_text(&self.fonts.sans_bold, &page_str, ps);
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &page_str,
+                    ps,
+                    w - margin - pw_str,
+                    y + m.px(36.0),
+                    ink::muted(),
+                );
+                let ch_w = (max_w - pw_str - m.px(24.0)).max(m.px(120.0));
+                let ch_fit = truncate_to_width(&self.fonts.sans_bold, &chapter, m.sp(22.0), ch_w);
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &ch_fit,
+                    m.sp(22.0),
+                    margin,
+                    y + m.px(36.0),
+                    ink::muted(),
+                );
+
+                self.draw_bold_excerpt(
+                    pixmap,
+                    m,
+                    margin,
+                    y + m.px(82.0),
+                    max_w,
+                    m.sp(30.0),
+                    &before,
+                    &matched,
+                    &after,
+                );
+
+                draw_hline(
+                    pixmap,
+                    margin,
+                    y + row_h - m.px(2.0),
+                    w - margin,
+                    ink::wash(),
+                    m.px(2.0),
+                );
+                self.register_hit(
+                    margin,
+                    y,
+                    max_w,
+                    row_h,
+                    Action::SelectBookSearchHit(hit_idx),
+                );
+                y += row_h;
+            }
+
+            if total_pages > 1 {
+                self.pager(
+                    pixmap,
+                    m,
+                    bottom - pager_h,
+                    page,
+                    total_pages,
+                    Action::BookSearchPrevPage,
+                    Action::BookSearchNextPage,
+                );
+            }
+        }
+
+        if kbd_open {
+            self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+        }
+    }
+
+    /// Render a 2-line wrapped search excerpt with the matched substring in bold.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bold_excerpt(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        first_base: f32,
+        max_w: f32,
+        size: f32,
+        before: &str,
+        matched: &str,
+        after: &str,
+    ) {
+        // Split into atomic runs preserving exact boundaries around `matched`.
+        let mut tokens: Vec<(String, bool)> = Vec::new();
+        for (segment, bold) in [(before, false), (matched, true), (after, false)] {
+            if segment.is_empty() {
+                continue;
+            }
+            // Split segment into alternating whitespace and non-whitespace runs so
+            // bold matches inside words stay attached cleanly.
+            let mut cur = String::new();
+            let mut cur_ws: Option<bool> = None;
+            for ch in segment.chars() {
+                let ws = ch.is_whitespace();
+                if cur_ws == Some(ws) {
+                    cur.push(ch);
+                } else {
+                    if !cur.is_empty() {
+                        tokens.push((std::mem::take(&mut cur), bold));
+                    }
+                    cur.push(ch);
+                    cur_ws = Some(ws);
+                }
+            }
+            if !cur.is_empty() {
+                tokens.push((cur, bold));
+            }
+        }
+
+        let line_h = size * 1.32;
+        let mut line = 0usize;
+        let mut cx = x;
+        let bold_dx = m.px(0.9).max(0.6);
+
+        for (tok, is_bold) in tokens {
+            let is_ws = tok.chars().all(char::is_whitespace);
+            if is_ws && cx == x {
+                continue;
+            }
+            let font = if is_bold {
+                &self.fonts.display
+            } else {
+                &self.fonts.serif
+            };
+            let tw = measure_text(font, &tok, size);
+            if !is_ws && cx > x && cx + tw > x + max_w {
+                if line == 0 {
+                    line = 1;
+                    cx = x;
+                } else {
+                    let avail = (x + max_w - cx).max(0.0);
+                    if avail > m.px(20.0) {
+                        let clipped = truncate_to_width(font, &tok, size, avail);
+                        let base = first_base + line as f32 * line_h;
+                        draw_text(pixmap, font, &clipped, size, cx, base, ink::ink());
+                        if is_bold {
+                            draw_text(
+                                pixmap,
+                                font,
+                                &clipped,
+                                size,
+                                cx + bold_dx,
+                                base,
+                                ink::ink(),
+                            );
+                        }
+                    }
+                    break;
+                }
+            }
+            let base = first_base + line as f32 * line_h;
+            let avail = (x + max_w - cx).max(0.0);
+            if tw > avail && !is_ws {
+                let clipped = truncate_to_width(font, &tok, size, avail);
+                let cw = measure_text(font, &clipped, size);
+                draw_text(pixmap, font, &clipped, size, cx, base, ink::ink());
+                if is_bold {
+                    draw_text(
+                        pixmap,
+                        font,
+                        &clipped,
+                        size,
+                        cx + bold_dx,
+                        base,
+                        ink::ink(),
+                    );
+                    draw_hline(
+                        pixmap,
+                        cx,
+                        base + m.px(5.0),
+                        cx + cw,
+                        ink::ink(),
+                        m.px(2.0),
+                    );
+                }
+                if line == 1 {
+                    break;
+                }
+                cx += cw;
+            } else {
+                draw_text(pixmap, font, &tok, size, cx, base, ink::ink());
+                if is_bold {
+                    draw_text(pixmap, font, &tok, size, cx + bold_dx, base, ink::ink());
+                    draw_hline(
+                        pixmap,
+                        cx,
+                        base + m.px(5.0),
+                        cx + tw,
+                        ink::ink(),
+                        m.px(2.0),
+                    );
+                }
+                cx += tw;
+            }
+        }
     }
 
     // =====================================================================

@@ -7,8 +7,8 @@ pub mod store;
 
 use chrono::Utc;
 use reader::{
-    BookDocument, BookFormat, Layout, LineMeasure, PageFrame, Paginator, RenderedPage,
-    TypographySettings,
+    BookDocument, BookFormat, BookSearchResults, Layout, LineMeasure, PageFrame, Paginator,
+    RenderedPage, TypographySettings,
 };
 use ruelle_protocol::{
     extract_wikilink_topics, normalize_topic_name, HighlightColour, NoteKind, SourceAnchorKind,
@@ -29,6 +29,7 @@ pub enum Screen {
     Topics,
     TopicDetail,
     Reader,
+    BookSearch,
     TopicPicker,
     NoteComposer,
     Notes,
@@ -237,6 +238,11 @@ impl Book {
         (pages_left, pct)
     }
 
+    /// Full-text in-memory search across the loaded book (#75).
+    pub fn search(&self, query: &str, max_hits: usize) -> BookSearchResults {
+        reader::search_book(&self.document, &self.pages, query, max_hits)
+    }
+
     /// Open at the saved position after pagination. Progress pulled from
     /// Nostos carries a locator and a percent but no Ruelle page index (it is
     /// stored as page 0 of 1), so trusting `page_index` alone reopened such
@@ -404,6 +410,12 @@ pub struct AppState {
     pub goto_page_draft: String,
     pub typography: TypographySettings,
 
+    // Book search (#75)
+    pub book_search_query: String,
+    pub book_search_results: BookSearchResults,
+    pub book_search_page: usize,
+    pub book_search_keyboard_open: bool,
+
     // Topic picker & margin note composer buffers
     pub topic_search_query: String,
     pub new_topic_kind_id: Option<String>,
@@ -559,6 +571,10 @@ impl AppState {
             goto_page_open: false,
             goto_page_draft: String::new(),
             typography,
+            book_search_query: String::new(),
+            book_search_results: BookSearchResults::default(),
+            book_search_page: 0,
+            book_search_keyboard_open: true,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
             note_draft: String::new(),
@@ -894,6 +910,10 @@ impl AppState {
             goto_page_open: false,
             goto_page_draft: String::new(),
             typography: typo,
+            book_search_query: String::new(),
+            book_search_results: BookSearchResults::default(),
+            book_search_page: 0,
+            book_search_keyboard_open: true,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
             note_draft: String::new(),
@@ -1287,6 +1307,7 @@ impl AppState {
 
     pub fn open_book(&mut self, idx: usize) {
         if idx < self.books.len() {
+            let switched = idx != self.active_book_index;
             self.ensure_book_loaded(idx);
             self.active_book_index = idx;
             self.screen = Screen::Reader;
@@ -1298,7 +1319,57 @@ impl AppState {
             self.scrubber_preview_page = None;
             self.goto_page_open = false;
             self.goto_page_draft.clear();
+            if switched {
+                self.book_search_query.clear();
+                self.book_search_results = BookSearchResults::default();
+                self.book_search_page = 0;
+            }
         }
+    }
+
+    pub fn open_book_search(&mut self) {
+        self.reader_overlay_open = false;
+        self.toc_open = false;
+        self.typography_sheet_open = false;
+        self.highlights_panel_open = false;
+        self.scrubber_preview_page = None;
+        self.goto_page_open = false;
+        self.goto_page_draft.clear();
+        self.screen = Screen::BookSearch;
+        self.book_search_keyboard_open = true;
+        if !self.book_search_query.trim().is_empty() {
+            self.run_book_search();
+        }
+    }
+
+    pub fn run_book_search(&mut self) {
+        let query = self.book_search_query.clone();
+        self.book_search_results = self
+            .active_book()
+            .map(|b| b.search(&query, 250))
+            .unwrap_or_default();
+        self.book_search_page = 0;
+    }
+
+    pub fn clear_book_search(&mut self) {
+        self.book_search_query.clear();
+        self.book_search_results = BookSearchResults::default();
+        self.book_search_page = 0;
+        self.book_search_keyboard_open = true;
+    }
+
+    pub fn select_book_search_hit(&mut self, hit_idx: usize) -> bool {
+        let Some(page_index) = self
+            .book_search_results
+            .hits
+            .get(hit_idx)
+            .map(|h| h.page_index)
+        else {
+            return false;
+        };
+        self.screen = Screen::Reader;
+        self.jump_to_page(page_index);
+        true
     }
 
     pub fn next_page(&mut self) -> bool {

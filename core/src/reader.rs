@@ -504,6 +504,8 @@ pub struct AnchorSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageParagraph {
     pub paragraph_index: usize,
+    /// Character offset of `text` inside `chapter.paragraphs[paragraph_index]`.
+    pub start_char: usize,
     pub text: String,
 }
 
@@ -592,6 +594,7 @@ impl Paginator {
                     .enumerate()
                     .map(|(i, p)| PageParagraph {
                         paragraph_index: i,
+                        start_char: 0,
                         text: p.clone(),
                     })
                     .collect();
@@ -630,6 +633,8 @@ impl Paginator {
                     lines.push(String::new());
                 }
                 let mut rest: &[String] = &lines;
+                let mut para_chars: Option<Vec<char>> = None;
+                let mut char_cursor = 0usize;
                 while !rest.is_empty() {
                     let fit = if y > frame.last_baseline {
                         0
@@ -652,13 +657,17 @@ impl Paginator {
                         continue;
                     }
                     let (now, later) = rest.split_at(take);
+                    let whole = later.is_empty() && now.len() == lines.len();
+                    let chunk_text = if whole { para.clone() } else { now.join(" ") };
+                    let start_char = if whole { 0 } else { char_cursor };
+                    if !whole && !later.is_empty() {
+                        let chars = para_chars.get_or_insert_with(|| para.chars().collect());
+                        char_cursor = advance_para_char_offset(chars, char_cursor, &chunk_text);
+                    }
                     cur.push(PageParagraph {
                         paragraph_index: p_idx,
-                        text: if later.is_empty() && now.len() == lines.len() {
-                            para.clone()
-                        } else {
-                            now.join(" ")
-                        },
+                        start_char,
+                        text: chunk_text,
                     });
                     rest = later;
                     if rest.is_empty() {
@@ -682,6 +691,270 @@ impl Paginator {
         }
         pages
     }
+}
+
+fn advance_para_char_offset(para_chars: &[char], from: usize, chunk: &str) -> usize {
+    let mut i = from;
+    let n = para_chars.len();
+    while i < n && para_chars[i].is_whitespace() {
+        i += 1;
+    }
+    for ch in chunk.chars() {
+        if ch.is_whitespace() {
+            while i < n && para_chars[i].is_whitespace() {
+                i += 1;
+            }
+        } else {
+            while i < n && para_chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i < n && para_chars[i] == ch {
+                i += 1;
+            }
+        }
+    }
+    while i < n && para_chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookSearchHit {
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub paragraph_index: usize,
+    pub char_offset: usize,
+    pub page_index: usize,
+    pub excerpt_before: String,
+    pub excerpt_match: String,
+    pub excerpt_after: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BookSearchResults {
+    pub query: String,
+    pub hits: Vec<BookSearchHit>,
+    pub total_hits: usize,
+}
+
+/// Fast, in-memory case- and accent-insensitive full-text search across an open
+/// book (`"Holderlin"` matches `"Hölderlin"`). Materializes up to `max_hits`
+/// excerpts while still counting `total_hits`.
+pub fn search_book(
+    doc: &BookDocument,
+    pages: &[RenderedPage],
+    query: &str,
+    max_hits: usize,
+) -> BookSearchResults {
+    let trimmed = query.trim();
+    let folded_query = fold_for_search(trimmed);
+    if folded_query.is_empty() {
+        return BookSearchResults::default();
+    }
+    let query_is_ascii = folded_query.is_ascii();
+    let mut results = BookSearchResults {
+        query: trimmed.to_string(),
+        hits: Vec::new(),
+        total_hits: 0,
+    };
+
+    let mut folded_buf = String::new();
+    let mut byte_spans: Vec<(usize, usize)> = Vec::new();
+    let mut page_cursor = 0usize;
+
+    for chapter in &doc.chapters {
+        for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
+            if para.is_empty() {
+                continue;
+            }
+            if para.is_ascii() {
+                if !query_is_ascii {
+                    continue;
+                }
+                folded_buf.clear();
+                folded_buf.push_str(para);
+                folded_buf.make_ascii_lowercase();
+                let mut pos = 0usize;
+                while let Some(rel) = folded_buf[pos..].find(&folded_query) {
+                    let start = pos + rel;
+                    let end = start + folded_query.len();
+                    results.total_hits += 1;
+                    if results.hits.len() < max_hits {
+                        let char_offset = start; // ASCII: bytes == chars
+                        let page_index = find_page_for_offset(
+                            pages,
+                            &mut page_cursor,
+                            chapter.index,
+                            p_idx,
+                            char_offset,
+                        );
+                        let (before, matched, after) = build_excerpt(para, start, end);
+                        results.hits.push(BookSearchHit {
+                            chapter_index: chapter.index,
+                            chapter_title: chapter.title.clone(),
+                            paragraph_index: p_idx,
+                            char_offset,
+                            page_index,
+                            excerpt_before: before,
+                            excerpt_match: matched,
+                            excerpt_after: after,
+                        });
+                    }
+                    pos = end.max(start + 1);
+                }
+            } else {
+                fold_with_byte_spans(para, &mut folded_buf, &mut byte_spans);
+                let mut pos = 0usize;
+                while let Some(rel) = folded_buf[pos..].find(&folded_query) {
+                    let start = pos + rel;
+                    let end = start + folded_query.len();
+                    results.total_hits += 1;
+                    if results.hits.len() < max_hits && start < byte_spans.len() && end > start {
+                        let orig_start = byte_spans[start].0;
+                        let orig_end = byte_spans[end - 1].1.min(para.len());
+                        let char_offset = para[..orig_start].chars().count();
+                        let page_index = find_page_for_offset(
+                            pages,
+                            &mut page_cursor,
+                            chapter.index,
+                            p_idx,
+                            char_offset,
+                        );
+                        let (before, matched, after) = build_excerpt(para, orig_start, orig_end);
+                        results.hits.push(BookSearchHit {
+                            chapter_index: chapter.index,
+                            chapter_title: chapter.title.clone(),
+                            paragraph_index: p_idx,
+                            char_offset,
+                            page_index,
+                            excerpt_before: before,
+                            excerpt_match: matched,
+                            excerpt_after: after,
+                        });
+                    }
+                    pos = end.max(start + 1);
+                }
+            }
+        }
+    }
+
+    results
+}
+
+fn fold_with_byte_spans(input: &str, out: &mut String, spans: &mut Vec<(usize, usize)>) {
+    use unicode_normalization::char::decompose_canonical;
+    out.clear();
+    spans.clear();
+    let mut push_piece = |s: &str, orig_start: usize, orig_end: usize| {
+        out.push_str(s);
+        for _ in 0..s.len() {
+            spans.push((orig_start, orig_end));
+        }
+    };
+    let mut tmp = [0u8; 4];
+    for (orig_start, ch) in input.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        decompose_canonical(ch, |c| {
+            if is_combining_mark(c) {
+                return;
+            }
+            match c {
+                'ø' | 'Ø' => push_piece("o", orig_start, orig_end),
+                'ł' | 'Ł' => push_piece("l", orig_start, orig_end),
+                'đ' | 'Đ' | 'ð' | 'Ð' => push_piece("d", orig_start, orig_end),
+                'ß' => push_piece("ss", orig_start, orig_end),
+                'æ' | 'Æ' => push_piece("ae", orig_start, orig_end),
+                'œ' | 'Œ' => push_piece("oe", orig_start, orig_end),
+                'þ' | 'Þ' => push_piece("th", orig_start, orig_end),
+                _ => {
+                    for lc in c.to_lowercase() {
+                        let enc = lc.encode_utf8(&mut tmp);
+                        push_piece(enc, orig_start, orig_end);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn find_page_for_offset(
+    pages: &[RenderedPage],
+    cursor: &mut usize,
+    chapter_idx: usize,
+    para_idx: usize,
+    char_offset: usize,
+) -> usize {
+    if pages.is_empty() {
+        return 0;
+    }
+    while *cursor + 1 < pages.len() && pages[*cursor].chapter_index < chapter_idx {
+        *cursor += 1;
+    }
+    let mut first_para_page: Option<usize> = None;
+    let mut best_page: Option<usize> = None;
+    let mut i = *cursor;
+    while i < pages.len() && pages[i].chapter_index == chapter_idx {
+        let mut saw_after = false;
+        for pp in &pages[i].paragraphs {
+            if pp.paragraph_index == para_idx {
+                if first_para_page.is_none() {
+                    first_para_page = Some(i);
+                }
+                if pp.start_char <= char_offset {
+                    best_page = Some(i);
+                }
+            } else if pp.paragraph_index > para_idx {
+                saw_after = true;
+                break;
+            }
+        }
+        if saw_after {
+            break;
+        }
+        i += 1;
+    }
+    if let Some(fp) = first_para_page {
+        *cursor = fp;
+    }
+    best_page.or(first_para_page).unwrap_or(*cursor)
+}
+
+fn build_excerpt(para: &str, orig_start: usize, orig_end: usize) -> (String, String, String) {
+    let before_slice = &para[..orig_start];
+    let matched = para[orig_start..orig_end].to_string();
+    let after_slice = &para[orig_end..];
+
+    const BEFORE_CHARS: usize = 42;
+    const AFTER_CHARS: usize = 72;
+
+    let before_chars: Vec<(usize, char)> = before_slice.char_indices().collect();
+    let before = if before_chars.len() > BEFORE_CHARS {
+        let cut_idx = before_chars[before_chars.len() - BEFORE_CHARS].0;
+        let tail = &before_slice[cut_idx..];
+        let trimmed = tail
+            .find(char::is_whitespace)
+            .map(|sp| tail[sp..].trim_start())
+            .unwrap_or(tail);
+        format!("…{trimmed}")
+    } else {
+        before_slice.to_string()
+    };
+
+    let after_chars: Vec<(usize, char)> = after_slice.char_indices().collect();
+    let after = if after_chars.len() > AFTER_CHARS {
+        let cut_idx = after_chars[AFTER_CHARS].0;
+        let head = &after_slice[..cut_idx];
+        let trimmed = head
+            .rfind(char::is_whitespace)
+            .map(|sp| head[..sp].trim_end())
+            .unwrap_or(head);
+        format!("{trimmed}…")
+    } else {
+        after_slice.to_string()
+    };
+
+    (before, matched, after)
 }
 
 fn epub_page_locator(spine_index: usize, paragraph_index: usize) -> String {
@@ -1621,5 +1894,120 @@ mod pagination_fit_tests {
         }
         // 400 words / 3 per line = 134 lines -> spread over >= 14 pages.
         assert!(pages.len() >= 14, "{}", pages.len());
+    }
+
+    #[test]
+    fn search_book_matches_accents_case_insensitively_and_maps_split_pages() {
+        let long_para = format!(
+            "{} Friedrich Hölderlin wrote of quiet rivers and steep mountain paths. {}",
+            words(60, "intro"),
+            words(60, "outro")
+        );
+        let mut doc = BookDocument::from_paragraphs(
+            "Essays",
+            "Author",
+            "Chapter I",
+            vec![
+                "Nothing to see on the first paragraph.".into(),
+                long_para,
+            ],
+        );
+        doc.chapters.push(Chapter {
+            index: 1,
+            spine_index: 1,
+            title: "Chapter II".into(),
+            href: "ch2.xhtml".into(),
+            paragraphs: vec!["Søren Kierkegaard and café conversations about HÖLDERLIN.".into()],
+        });
+        let typo = TypographySettings {
+            font_size_px: 10.0,
+            line_height: 1.0,
+            ..TypographySettings::default()
+        };
+        let frame = PageFrame {
+            first_baseline: 10.0,
+            last_baseline: 100.0,
+            paragraph_gap: 5.0,
+        };
+        let layout = Layout {
+            measure: &ThreeWords,
+            frame,
+        };
+        let pages = Paginator::paginate_with(&doc, 600, 800, &typo, Some(layout));
+
+        let res = search_book(&doc, &pages, "Holderlin", 50);
+        assert_eq!(res.total_hits, 2);
+        assert_eq!(res.hits.len(), 2);
+        assert_eq!(res.hits[0].excerpt_match, "Hölderlin");
+        assert_eq!(res.hits[0].chapter_title, "Chapter I");
+        // Split paragraph: "Hölderlin" is well past the first page of paragraph 1.
+        assert!(
+            res.hits[0].page_index >= 1,
+            "expected hit on later page of split paragraph, got {}",
+            res.hits[0].page_index
+        );
+        assert_eq!(res.hits[1].excerpt_match, "HÖLDERLIN");
+        assert_eq!(res.hits[1].chapter_title, "Chapter II");
+
+        let cafe = search_book(&doc, &pages, "cafe", 50);
+        assert_eq!(cafe.total_hits, 1);
+        assert_eq!(cafe.hits[0].excerpt_match, "café");
+
+        let soren = search_book(&doc, &pages, "soren", 50);
+        assert_eq!(soren.total_hits, 1);
+        assert_eq!(soren.hits[0].excerpt_match, "Søren");
+    }
+
+    #[test]
+    fn search_book_is_fast_on_three_megabyte_book() {
+        // ~3 MB synthetic War and Peace-sized text.
+        let chunk = "Prince Andrei looked up at the lofty infinite sky above Austerlitz and reflected on the vanity of earthly ambition while the smoke drifted quietly over the field. ";
+        let para = chunk.repeat(4); // ~660 bytes
+        let mut chapters = Vec::new();
+        for ch in 0..30 {
+            let mut paragraphs = Vec::with_capacity(160);
+            for p in 0..160 {
+                if ch == 15 && p == 80 {
+                    paragraphs.push(
+                        "Natasha stood by the window listening to Friedrich Hölderlin in the moonlight."
+                            .into(),
+                    );
+                } else {
+                    paragraphs.push(para.clone());
+                }
+            }
+            chapters.push(Chapter {
+                index: ch,
+                spine_index: ch,
+                title: format!("Book {}", ch + 1),
+                href: format!("ch{ch}.xhtml"),
+                paragraphs,
+            });
+        }
+        let total_bytes: usize = chapters
+            .iter()
+            .flat_map(|c| c.paragraphs.iter())
+            .map(String::len)
+            .sum();
+        assert!(total_bytes > 3_000_000, "expected >3MB, got {total_bytes}");
+        let doc = BookDocument {
+            title: "War and Peace".into(),
+            author: "Leo Tolstoy".into(),
+            format: BookFormat::Epub,
+            file_sha256: String::new(),
+            file_size: total_bytes as u64,
+            toc: Vec::new(),
+            chapters,
+        };
+        let start = std::time::Instant::now();
+        let res = search_book(&doc, &[], "Holderlin", 200);
+        let elapsed = start.elapsed();
+        assert_eq!(res.total_hits, 1);
+        assert_eq!(res.hits[0].chapter_index, 15);
+        assert!(
+            elapsed.as_secs_f32() < 1.0,
+            "3MB search took {:?}, must be < 1s",
+            elapsed
+        );
     }
 }
