@@ -121,6 +121,10 @@ pub enum ShellSignal {
         pair_id: String,
     },
     RequestUnpair,
+    /// Download one Nostos book that is not on the Kobo yet, then open it.
+    RequestDownloadBook {
+        book_id: String,
+    },
     RequestUsbConnect,
     RequestReindexBooks,
     RequestExportMarkdown,
@@ -706,6 +710,16 @@ impl Shell {
                         .push(ShellSignal::RequestWifiConnect { ssid, password });
                     self.render(display, RefreshMode::Partial);
                 }
+            }
+            Action::OpenBook(idx)
+                if self.state.books.get(idx).is_some_and(|b| b.needs_download) =>
+            {
+                let book = &self.state.books[idx];
+                let (id, title) = (book.id.clone(), book.title.clone());
+                self.state.set_status(format!("Downloading {title}…"));
+                self.pending_signals
+                    .push(ShellSignal::RequestDownloadBook { book_id: id });
+                self.render(display, RefreshMode::Partial);
             }
             Action::OpenBook(idx) => {
                 // Parsing a large book takes seconds on the Kobo CPU: show

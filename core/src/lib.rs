@@ -92,6 +92,9 @@ pub struct Book {
     /// The file could not be opened and an error page is shown instead: never
     /// save progress or highlights against it.
     pub open_failed: bool,
+    /// The book is in the Nostos library but its file is not on this Kobo:
+    /// opening it asks `ruelled` to download it first.
+    pub needs_download: bool,
 }
 
 /// Lightweight document shown for a book that is not loaded (yet).
@@ -99,7 +102,7 @@ fn placeholder_document(title: &str, author: &str, downloaded: bool) -> BookDocu
     let text = if downloaded {
         format!("Opening '{title}' by {author}…")
     } else {
-        format!("Book '{title}' by {author} is indexed from Nostos. Tap Sync to download the full file.")
+        format!("'{title}' by {author} is in your Nostos library but not on this Kobo yet. Open it from the library to download it.")
     };
     BookDocument::from_paragraphs(
         title.to_string(),
@@ -140,6 +143,7 @@ fn lazy_book(
         saved_progress: prog,
         reflow_anchor: None,
         open_failed: false,
+        needs_download: !downloaded,
     };
     book.repaginate(viewport_w, viewport_h, typography);
     book
@@ -652,6 +656,7 @@ impl AppState {
                 saved_progress: None,
                 reflow_anchor: None,
                 open_failed: false,
+                needs_download: false,
             };
             b.repaginate(1072, 1448, &typo);
             books.push(b);
@@ -866,6 +871,7 @@ impl AppState {
             saved_progress: None,
             reflow_anchor: None,
             open_failed: false,
+            needs_download: false,
         };
         self.books.insert(0, book);
         self.repaginate_book(0);

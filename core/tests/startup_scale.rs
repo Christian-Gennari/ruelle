@@ -121,3 +121,21 @@ fn a_book_that_fails_to_open_never_saves_progress() {
     let id = state.books[0].id.clone();
     assert!(state.store.get_progress(&id).unwrap().is_none());
 }
+
+#[test]
+fn a_nostos_only_book_needs_a_download_until_its_file_arrives() {
+    let store = store_with_books(&["/nonexistent/0.epub".into()]);
+    let mut remote = store.get_book("book-0").unwrap().unwrap();
+    remote.id = "remote".into();
+    remote.file_path = None;
+    store.upsert_book(&remote).unwrap();
+    let mut state = AppState::from_store(store, 1072, 1448).unwrap();
+    let find = |s: &AppState, id: &str| s.books.iter().find(|b| b.id == id).cloned().unwrap();
+    assert!(find(&state, "remote").needs_download);
+    assert!(!find(&state, "book-0").needs_download);
+    // ruelled saved the file: after a reload the book opens normally.
+    remote.file_path = Some("/nonexistent/remote.epub".into());
+    state.store.upsert_book(&remote).unwrap();
+    state.reload_from_store().unwrap();
+    assert!(!find(&state, "remote").needs_download);
+}
