@@ -288,7 +288,7 @@ impl Shell {
         self.render_with(display, requested_mode, true);
     }
 
-    /// Refresh after a keystroke in a text field. Uses the clean grayscale
+    /// Refresh after a keystroke or a light/warmth step. Uses the clean grayscale
     /// partial waveform on just the changed pixels (A2/DU turn anti-aliased
     /// glyphs ragged and leave ghosts on delete) and does not count towards
     /// the periodic full-flash refresh, so typing never flashes the screen.
@@ -1082,7 +1082,7 @@ impl Shell {
                     brightness: self.state.frontlight_percent,
                     warmth: self.state.warmth_percent,
                 });
-                self.render(display, RefreshMode::FastMono);
+                self.render_typing(display);
             }
             Action::WarmthDelta(delta) => {
                 let next = (self.state.warmth_percent as i16 + delta as i16).clamp(0, 100) as u8;
@@ -1091,7 +1091,7 @@ impl Shell {
                     brightness: self.state.frontlight_percent,
                     warmth: self.state.warmth_percent,
                 });
-                self.render(display, RefreshMode::FastMono);
+                self.render_typing(display);
             }
             Action::ExportMarkdown => {
                 self.state.set_status("Exporting highlights to Markdown…");

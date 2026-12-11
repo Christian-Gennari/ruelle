@@ -232,6 +232,78 @@ mod tests {
     }
 
     #[test]
+    fn library_pages_show_every_book_once_with_a_continue_reading_card() {
+        let fonts = FontPack::load_default().expect("fonts installed in dev container");
+        let mut state = AppState::sample();
+        let template = state.books[0].clone();
+        state.books = (0..83)
+            .map(|i| {
+                let mut b = template.clone();
+                b.id = format!("book-{i}");
+                b.title = format!("Book {i}");
+                b.percent = if i == 5 { 44 } else { 0 };
+                b
+            })
+            .collect();
+        state.active_book_index = 5;
+        state.screen = Screen::Library;
+        let mut shell = Shell::new(state, fonts);
+        let mut d = SimDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut d);
+        let mut seen = vec![0usize; 83];
+        let mut pages = 0;
+        let shots = std::env::var("RUELLE_SHOT_DIR")
+            .ok()
+            .map(std::path::PathBuf::from);
+        loop {
+            pages += 1;
+            if let Some(dir) = &shots {
+                std::fs::create_dir_all(dir).unwrap();
+                d.save_png(&dir.join(format!("library-p{pages}.png")))
+                    .unwrap();
+            }
+            for (i, n) in seen.iter_mut().enumerate() {
+                if shell.hit_center(&Action::OpenBook(i)).is_some() {
+                    *n += 1;
+                }
+            }
+            if shell.hit_center(&Action::LibraryNextPage).is_none() || pages > 40 {
+                break;
+            }
+            shell.apply_action(Action::LibraryNextPage, &mut d);
+        }
+        let missing: Vec<_> = (0..83).filter(|&i| seen[i] == 0).collect();
+        assert!(missing.is_empty(), "never shown: {missing:?}");
+        let twice: Vec<_> = (0..83).filter(|&i| seen[i] > 1).collect();
+        assert!(twice.is_empty(), "shown on two pages: {twice:?}");
+        // The pager total is the same on the first and the last page.
+        assert_eq!(shell.state.library_page + 1, pages);
+        shell.apply_action(Action::LibraryNextPage, &mut d);
+        assert_eq!(
+            shell.state.library_page + 1,
+            pages,
+            "no page after the last"
+        );
+    }
+
+    #[test]
+    fn light_and_warmth_steps_redraw_digits_in_grayscale() {
+        let fonts = FontPack::load_default().expect("fonts installed in dev container");
+        let mut state = AppState::sample();
+        state.screen = Screen::Settings;
+        let mut shell = Shell::new(state, fonts);
+        let mut d = SimDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut d);
+        let before = d.metrics.partial_count;
+        for _ in 0..3 {
+            shell.apply_action(Action::FrontlightDelta(5), &mut d);
+            shell.apply_action(Action::WarmthDelta(-5), &mut d);
+        }
+        assert_eq!(d.metrics.fast_mono_count, 0, "A2/DU leaves ghosted digits");
+        assert_eq!(d.metrics.partial_count, before + 6);
+    }
+
+    #[test]
     fn opening_an_unloaded_book_shows_a_notice_first() {
         let fonts = FontPack::load_default().expect("fonts installed in dev container");
         let mut state = AppState::sample();
