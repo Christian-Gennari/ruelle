@@ -115,6 +115,14 @@ pub enum Action {
     ArmRevertToNickel,
     ConfirmRevertToNickel,
     RunSyncNow,
+    CancelSync,
+    OpenStorage,
+    ToggleDownloadPolicy,
+    ToggleStorageSelect(String),
+    RemoveSelectedDownloads,
+    RemoveFinishedDownloads,
+    StoragePrevPage,
+    StorageNextPage,
     OpenBookSearch,
     CloseBookSearch,
     ClearBookSearch,
@@ -181,6 +189,7 @@ pub enum ShellSignal {
     RequestSync {
         reason: SyncReason,
     },
+    RequestCancelSync,
     RequestStartPair {
         server_url: String,
         device_name: String,
@@ -440,6 +449,7 @@ impl Shell {
             Screen::Notes => self.draw_notes(&mut pixmap, m, spec.is_color),
             Screen::Sync => self.draw_sync(&mut pixmap, m, spec.is_color),
             Screen::Settings => self.draw_settings(&mut pixmap, m, spec.is_color),
+            Screen::Storage => self.draw_storage(&mut pixmap, m, spec.is_color),
             Screen::Wifi => self.draw_wifi(&mut pixmap, m, spec.is_color),
         }
 
@@ -1268,11 +1278,7 @@ impl Shell {
                 }
             }
             Action::ConfirmGoToPage => {
-                let total = self
-                    .state
-                    .active_book()
-                    .map(|b| b.total_pages)
-                    .unwrap_or(1);
+                let total = self.state.active_book().map(|b| b.total_pages).unwrap_or(1);
                 if let Ok(page_1based) = self.state.goto_page_draft.parse::<usize>() {
                     if page_1based >= 1 && page_1based <= total {
                         if self.state.jump_to_page(page_1based - 1) {
@@ -1699,10 +1705,68 @@ impl Shell {
                 self.render(display, RefreshMode::Full);
             }
             Action::RunSyncNow => {
+                self.state.sync_in_progress = true;
+                self.state.sync_progress_label = Some("Connecting to Nostos…".into());
+                self.state.sync_low_space_message = None;
                 self.state.set_status("Syncing with Nostos…");
                 self.pending_signals.push(ShellSignal::RequestSync {
                     reason: SyncReason::Manual,
                 });
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CancelSync => {
+                if self.state.sync_in_progress {
+                    self.state.sync_progress_label =
+                        Some("Cancelling — keeping finished files…".into());
+                    self.pending_signals.push(ShellSignal::RequestCancelSync);
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::OpenStorage => {
+                self.state.storage_page = 0;
+                self.state.storage_selected_book_ids.clear();
+                self.state.screen = Screen::Storage;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::ToggleDownloadPolicy => {
+                self.state.toggle_download_policy();
+                self.render_typing(display);
+            }
+            Action::ToggleStorageSelect(book_id) => {
+                self.state.toggle_storage_select(&book_id);
+                self.render_typing(display);
+            }
+            Action::RemoveSelectedDownloads => {
+                let ids = self.state.storage_selected_book_ids.clone();
+                let removed = self.state.remove_downloaded_books(&ids);
+                if removed > 0 {
+                    let noun = if removed == 1 { "book" } else { "books" };
+                    self.state.set_status(format!(
+                        "Removed {removed} downloaded {noun} · highlights and progress kept"
+                    ));
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::RemoveFinishedDownloads => {
+                let removed = self.state.remove_finished_downloads();
+                if removed > 0 {
+                    let noun = if removed == 1 { "book" } else { "books" };
+                    self.state.set_status(format!(
+                        "Removed {removed} finished {noun} · highlights and progress kept"
+                    ));
+                } else {
+                    self.state.set_status("No finished books to remove");
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::StoragePrevPage => {
+                if self.state.storage_page > 0 {
+                    self.state.storage_page -= 1;
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::StorageNextPage => {
+                self.state.storage_page += 1;
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenBookSearch => {
@@ -2298,6 +2362,9 @@ mod tests {
             author: doc.author.clone(),
             format: ruelle_core::reader::BookFormat::Epub,
             file_path: None,
+            file_size: 1024,
+            reading_status: "unread".into(),
+            shelf_tags: Vec::new(),
             percent: 0,
             current_page: 0,
             total_pages: 1,
@@ -2322,11 +2389,17 @@ mod tests {
         let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
         shell.apply_action(Action::OpenBook(0), &mut display);
 
-        assert_eq!(shell.state.typography.footer_progress, FooterProgressMode::Book);
+        assert_eq!(
+            shell.state.typography.footer_progress,
+            FooterProgressMode::Book
+        );
         let (first, last) = shell.state.active_book().unwrap().current_chapter_bounds();
         assert_eq!(first, 0);
         assert!(last >= 1, "chapter one should span multiple pages");
-        assert_eq!(shell.state.active_book().unwrap().chapter_progress().0, last);
+        assert_eq!(
+            shell.state.active_book().unwrap().chapter_progress().0,
+            last
+        );
 
         // Tap the footer -> switches to Chapter progress without turning page.
         let (fx, fy) = shell
@@ -2341,7 +2414,10 @@ mod tests {
 
         // Persists across restart.
         let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
-        assert_eq!(reopened.typography.footer_progress, FooterProgressMode::Chapter);
+        assert_eq!(
+            reopened.typography.footer_progress,
+            FooterProgressMode::Chapter
+        );
     }
 
     #[test]
@@ -2379,6 +2455,9 @@ mod tests {
             author: doc.author.clone(),
             format: ruelle_core::reader::BookFormat::Epub,
             file_path: None,
+            file_size: 1024,
+            reading_status: "unread".into(),
+            shelf_tags: Vec::new(),
             percent: 0,
             current_page: 0,
             total_pages: 1,
@@ -2501,7 +2580,10 @@ mod tests {
             .state
             .scrubber_preview_page
             .expect("scrubber preview set");
-        assert!(preview >= 4, "preview page should be well past p.1: {preview}");
+        assert!(
+            preview >= 4,
+            "preview page should be well past p.1: {preview}"
+        );
         assert_eq!(
             shell.state.active_book().unwrap().current_page,
             0,
@@ -2676,7 +2758,10 @@ mod tests {
         assert!(shell.active_selection.is_some());
         assert!(shell.handle_input(InputEvent::TouchUp { x: x4, y: y4 }, &mut display));
         assert!(shell.state.annotation_sheet_open);
-        let hl_idx = shell.state.active_highlight_index.expect("active highlight");
+        let hl_idx = shell
+            .state
+            .active_highlight_index
+            .expect("active highlight");
         let hl = &shell.state.highlights[hl_idx];
         assert_eq!(hl.start_char, Some(w1.start_char));
         assert_eq!(hl.end_char, Some(w4.end_char));
@@ -2737,7 +2822,10 @@ mod tests {
         assert!(shell.state.annotation_sheet_open);
         let p1_hl = &shell.state.highlights[shell.state.active_highlight_index.unwrap()];
         assert_eq!(p1_hl.paragraph_index, 1);
-        assert_eq!(p1_hl.start_char, None, "long-press without drag highlights whole paragraph");
+        assert_eq!(
+            p1_hl.start_char, None,
+            "long-press without drag highlights whole paragraph"
+        );
     }
 
     #[test]
@@ -2748,8 +2836,18 @@ mod tests {
         let mut state = AppState::open(&db, 1072, 1448).expect("open");
 
         let seed = [
-            ("b-1", "Zeno's Conscience", "Italo Svevo", "2026-12-01T10:00:00Z"),
-            ("b-2", "Hyperion", "Friedrich Hölderlin", "2026-12-03T10:00:00Z"),
+            (
+                "b-1",
+                "Zeno's Conscience",
+                "Italo Svevo",
+                "2026-12-01T10:00:00Z",
+            ),
+            (
+                "b-2",
+                "Hyperion",
+                "Friedrich Hölderlin",
+                "2026-12-03T10:00:00Z",
+            ),
             ("b-3", "Austerlitz", "W. G. Sebald", "2026-12-02T10:00:00Z"),
         ];
         for (id, title, author, ts) in seed {
@@ -2803,7 +2901,10 @@ mod tests {
             .into_iter()
             .map(|(_, b)| b.title.as_str())
             .collect();
-        assert_eq!(by_title, vec!["Austerlitz", "Hyperion", "Zeno's Conscience"]);
+        assert_eq!(
+            by_title,
+            vec!["Austerlitz", "Hyperion", "Zeno's Conscience"]
+        );
 
         // Tap sort control -> Author (Friedrich Hölderlin, Italo Svevo, W. G. Sebald)
         shell.apply_action(Action::CycleLibrarySort, &mut display);
@@ -2872,9 +2973,15 @@ mod tests {
         assert!(found[0].1.needs_download);
 
         // Library filter tabs still apply during search: Reading hides the unread book.
-        shell.apply_action(Action::SetLibraryFilter(LibraryFilter::Reading), &mut display);
+        shell.apply_action(
+            Action::SetLibraryFilter(LibraryFilter::Reading),
+            &mut display,
+        );
         assert!(shell.state.filtered_books().is_empty());
-        shell.apply_action(Action::SetLibraryFilter(LibraryFilter::Unread), &mut display);
+        shell.apply_action(
+            Action::SetLibraryFilter(LibraryFilter::Unread),
+            &mut display,
+        );
         assert_eq!(shell.state.filtered_books().len(), 1);
 
         // One-tap Clear resets the query immediately.
@@ -2953,5 +3060,211 @@ mod tests {
         let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
         assert_eq!(reopened.sleep_screen_mode, SleepScreenMode::RuelleDesign);
     }
-}
 
+    #[test]
+    fn storage_manager_removes_downloads_protects_reading_and_kobo_and_persists_policy() {
+        use ruelle_core::store::{NewAnnotation, RuelleStore, StoredBook, StoredProgress};
+        use ruelle_core::DownloadPolicy;
+        use ruelle_protocol::{HighlightColour, NoteKind, SourceAnchorKind};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let books_dir = dir.path().join("books");
+        std::fs::create_dir_all(&books_dir).expect("books dir");
+
+        let make_file = |name: &str, len: usize| -> String {
+            let p = books_dir.join(name);
+            std::fs::write(&p, vec![b'X'; len]).expect("write book");
+            p.to_string_lossy().into_owned()
+        };
+
+        let f_finished = make_file("b-finished.epub", 4096);
+        let f_finished_kobo = make_file("b-kobo.epub", 8192);
+        let f_reading = make_file("b-reading.epub", 12288);
+        let f_unread = make_file("b-unread.epub", 16384);
+
+        let store = RuelleStore::open(&db).expect("open store");
+        let seed_book =
+            |id: &str, title: &str, path: &str, size: u64, status: &str, tags: Vec<&str>| {
+                store
+                    .upsert_book(&StoredBook {
+                        id: id.into(),
+                        title: title.into(),
+                        author: "Author".into(),
+                        format: "epub".into(),
+                        file_path: Some(path.into()),
+                        file_sha256: format!("sha-{id}"),
+                        file_size: size,
+                        cover_sha256: None,
+                        shelf_tags: tags.into_iter().map(str::to_string).collect(),
+                        reading_status: status.into(),
+                        updated_at: "2026-12-06T12:00:00Z".into(),
+                        deleted: false,
+                    })
+                    .expect("upsert book");
+            };
+        seed_book(
+            "b-finished",
+            "Finished Novel",
+            &f_finished,
+            4096,
+            "finished",
+            vec![],
+        );
+        seed_book(
+            "b-kobo",
+            "Pinned Finished",
+            &f_finished_kobo,
+            8192,
+            "finished",
+            vec!["kobo"],
+        );
+        seed_book(
+            "b-reading",
+            "Active Reading",
+            &f_reading,
+            12288,
+            "reading",
+            vec![],
+        );
+        seed_book(
+            "b-unread",
+            "Unread Book",
+            &f_unread,
+            16384,
+            "unread",
+            vec![],
+        );
+
+        store
+            .save_progress(&StoredProgress {
+                book_id: "b-finished".into(),
+                locator: "epubcfi(/6/8!/4/2)".into(),
+                chapter_index: 3,
+                page_index: 12,
+                total_pages: 12,
+                percent: 100,
+                updated_at: "2026-12-06T12:00:00Z".into(),
+                remote_locator: None,
+                remote_percent: None,
+                remote_updated_at: None,
+                dirty: false,
+            })
+            .expect("save finished progress");
+        store
+            .create_annotation(NewAnnotation {
+                book_id: "b-finished".into(),
+                kind: NoteKind::Note,
+                selected_text: Some("A line worth keeping.".into()),
+                content: String::new(),
+                highlight_colour: HighlightColour::Sage,
+                cfi_range: None,
+                source_anchor_kind: SourceAnchorKind::EpubCfi,
+                source_anchor_value: None,
+                context_before: None,
+                context_after: None,
+                passage_title: None,
+                passage_end: None,
+                topic_ids: vec![],
+            })
+            .expect("create highlight");
+
+        let fonts = FontPack::load_default().expect("fonts");
+        let state = AppState::open(&db, 1072, 1448).expect("open app state");
+        assert_eq!(state.download_policy, DownloadPolicy::All);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+
+        // Sync screen exposes Cancel sync while syncing and Storage link from low-space notice.
+        shell.state.nostos_connected = true;
+        shell.state.nostos_server_url = "https://nostos.example".into();
+        shell.state.sync_in_progress = true;
+        shell.state.sync_progress_label = Some("Downloading 2 of 10".into());
+        shell.apply_action(Action::OpenSync, &mut display);
+        let (cx, cy) = shell
+            .hit_center(&Action::CancelSync)
+            .expect("Cancel sync hit zone");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: cx, y: cy }, &mut display));
+        assert!(shell
+            .take_signals()
+            .contains(&ShellSignal::RequestCancelSync));
+
+        shell.state.sync_in_progress = false;
+        shell.state.sync_low_space_message =
+            Some("3 books not downloaded: not enough space. Manage storage".into());
+        shell.render(&mut display, RefreshMode::Full);
+        let (sx, sy) = shell
+            .hit_center(&Action::OpenStorage)
+            .expect("Manage storage hit zone");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: sx, y: sy }, &mut display));
+        assert_eq!(shell.state.screen, Screen::Storage);
+
+        // Toggle Download policy to ReadingOnly and verify persistence across restart.
+        let (px, py) = shell
+            .hit_center(&Action::ToggleDownloadPolicy)
+            .expect("Download policy toggle");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: px, y: py }, &mut display));
+        assert_eq!(shell.state.download_policy, DownloadPolicy::ReadingOnly);
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.download_policy, DownloadPolicy::ReadingOnly);
+
+        // "Remove finished books" removes ONLY non-protected finished books:
+        // b-finished is removed; b-kobo ("kobo" tag) and b-reading are protected.
+        assert_eq!(shell.state.removable_finished_count(), 1);
+        let (rfx, rfy) = shell
+            .hit_center(&Action::RemoveFinishedDownloads)
+            .expect("Remove finished books button");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: rfx, y: rfy }, &mut display));
+        assert!(!std::path::Path::new(&f_finished).exists());
+        assert!(std::path::Path::new(&f_finished_kobo).exists());
+        assert!(std::path::Path::new(&f_reading).exists());
+        assert!(std::path::Path::new(&f_unread).exists());
+
+        // Book row, progress, and highlights remain intact after download removal.
+        let fin = shell
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == "b-finished")
+            .expect("book row preserved");
+        assert!(fin.needs_download);
+        assert!(fin.file_path.is_none());
+        assert_eq!(fin.percent, 100);
+        let store_check = RuelleStore::open(&db).expect("reopen store");
+        assert_eq!(
+            store_check
+                .list_annotations_for_book("b-finished")
+                .unwrap()
+                .len(),
+            1,
+            "highlights must remain intact after removing download"
+        );
+        assert_eq!(
+            store_check
+                .get_progress("b-finished")
+                .unwrap()
+                .unwrap()
+                .percent,
+            100
+        );
+
+        // Manual tick + "Remove selected" can remove any book (e.g. unread).
+        let (ux, uy) = shell
+            .hit_center(&Action::ToggleStorageSelect("b-unread".into()))
+            .expect("select unread book");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: ux, y: uy }, &mut display));
+        let (rx, ry) = shell
+            .hit_center(&Action::RemoveSelectedDownloads)
+            .expect("Remove selected button");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: rx, y: ry }, &mut display));
+        assert!(!std::path::Path::new(&f_unread).exists());
+        let unread = shell
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == "b-unread")
+            .expect("unread row preserved");
+        assert!(unread.needs_download);
+    }
+}

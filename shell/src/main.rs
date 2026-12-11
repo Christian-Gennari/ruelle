@@ -149,6 +149,8 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
     // foreground request simply waits for it.
     let mut background_sync: Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>> =
         None;
+    let mut manual_sync: Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>> = None;
+    let mut last_progress_poll = std::time::Instant::now();
     let mut reload_pending = false;
 
     // On first launch with an empty library, ask ruelled to index any existing
@@ -216,35 +218,22 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                     }
                                 }
                                 ShellSignal::RequestSync { reason } => {
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::SyncNow { reason },
-                                    ) {
-                                        Ok(DaemonResponse::Ok {
-                                            sync: Some(summary),
-                                            message,
-                                            ..
-                                        }) => {
-                                            shell.state.sync_steps = summary.steps;
-                                            let _ = shell.state.reload_from_store();
-                                            shell.state.last_sync_label =
-                                                chrono::Utc::now().to_rfc3339();
-                                            shell.state.set_status(message);
-                                        }
-                                        Ok(DaemonResponse::Ok { message, .. }) => {
-                                            let _ = shell.state.reload_from_store();
-                                            shell.state.set_status(message);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell
-                                                .state
-                                                .set_status(format!("Sync failed: {message}"));
-                                        }
-                                        Err(e) => {
-                                            shell.state.set_status(format!("Sync error: {e}"));
-                                        }
+                                    if manual_sync.is_none() {
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        let socket = socket_path.clone();
+                                        thread::spawn(move || {
+                                            let _ = tx.send(send_daemon_ipc(
+                                                &socket,
+                                                &DaemonRequest::SyncNow { reason },
+                                            ));
+                                        });
+                                        manual_sync = Some(rx);
+                                        last_progress_poll = std::time::Instant::now();
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestCancelSync => {
+                                    let _ =
+                                        send_daemon_ipc(&socket_path, &DaemonRequest::CancelSync);
                                 }
                                 ShellSignal::RequestStartPair {
                                     server_url,
@@ -559,6 +548,61 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                             }
                         }
                     }
+                }
+            }
+        }
+        if let Some(rx) = &manual_sync {
+            match rx.try_recv() {
+                Ok(result) => {
+                    manual_sync = None;
+                    shell.state.sync_in_progress = false;
+                    shell.state.sync_progress_label = None;
+                    match result {
+                        Ok(DaemonResponse::Ok {
+                            sync: Some(summary),
+                            message,
+                            ..
+                        }) => {
+                            shell.state.sync_steps = summary.steps;
+                            shell.state.sync_low_space_message = summary.low_space_notice;
+                            let _ = shell.state.reload_from_store();
+                            shell.state.last_sync_label = chrono::Utc::now().to_rfc3339();
+                            shell.state.set_status(message);
+                        }
+                        Ok(DaemonResponse::Ok { message, .. }) => {
+                            let _ = shell.state.reload_from_store();
+                            shell.state.set_status(message);
+                        }
+                        Ok(DaemonResponse::Error { message }) => {
+                            shell.state.set_status(format!("Sync failed: {message}"));
+                        }
+                        Err(e) => {
+                            shell.state.set_status(format!("Sync error: {e}"));
+                        }
+                    }
+                    shell.render(&mut display, RefreshMode::Partial);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if last_progress_poll.elapsed() >= Duration::from_millis(500) {
+                        last_progress_poll = std::time::Instant::now();
+                        if let Ok(DaemonResponse::Ok {
+                            sync_progress: Some(label),
+                            ..
+                        }) = send_daemon_ipc(&socket_path, &DaemonRequest::Status)
+                        {
+                            if shell.state.sync_progress_label.as_deref() != Some(label.as_str()) {
+                                shell.state.sync_progress_label = Some(label);
+                                if shell.state.screen == Screen::Sync {
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    manual_sync = None;
+                    shell.state.sync_in_progress = false;
+                    shell.state.sync_progress_label = None;
                 }
             }
         }

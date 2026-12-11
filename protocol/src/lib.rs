@@ -414,6 +414,7 @@ pub enum DaemonRequest {
     SyncNow {
         reason: SyncReason,
     },
+    CancelSync,
     DownloadBook {
         book_id: String,
     },
@@ -450,6 +451,12 @@ pub struct SyncSummaryDto {
     pub progress_pulled: usize,
     pub books_updated: usize,
     pub books_downloaded: usize,
+    #[serde(default)]
+    pub books_skipped_space: usize,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_space_notice: Option<String>,
     pub steps: Vec<String>,
 }
 
@@ -465,6 +472,8 @@ pub enum DaemonResponse {
         pair_poll: Option<PairPollResponse>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sync: Option<SyncSummaryDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_progress: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         wifi_networks: Vec<WifiNetworkDto>,
     },

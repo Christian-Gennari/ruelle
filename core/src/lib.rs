@@ -35,6 +35,7 @@ pub enum Screen {
     Notes,
     Sync,
     Settings,
+    Storage,
     Wifi,
 }
 
@@ -135,6 +136,44 @@ impl SleepScreenMode {
     }
 }
 
+/// Which Nostos library books manual sync downloads automatically (#82).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadPolicy {
+    #[default]
+    All,
+    ReadingOnly,
+}
+
+impl DownloadPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::ReadingOnly => "reading",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reading" | "reading_only" => Self::ReadingOnly,
+            _ => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All books",
+            Self::ReadingOnly => "Only books I am reading",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::All => Self::ReadingOnly,
+            Self::ReadingOnly => Self::All,
+        }
+    }
+}
+
 /// Filter for the Notes view (every highlight and margin note across books).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotesFilter {
@@ -151,6 +190,9 @@ pub struct Book {
     pub author: String,
     pub format: BookFormat,
     pub file_path: Option<String>,
+    pub file_size: u64,
+    pub reading_status: String,
+    pub shelf_tags: Vec<String>,
     pub percent: u8,
     pub current_page: usize,
     pub total_pages: usize,
@@ -213,6 +255,12 @@ fn lazy_book(
         .as_ref()
         .map(|p| p.updated_at.clone())
         .unwrap_or_else(|| sb.updated_at.clone());
+    let file_size = sb
+        .file_path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+        .filter(|&len| len > 0)
+        .unwrap_or(sb.file_size);
     let mut book = Book {
         document: Arc::new(placeholder_document(&sb.title, &sb.author, downloaded)),
         id: sb.id,
@@ -224,6 +272,9 @@ fn lazy_book(
             BookFormat::Epub
         },
         file_path: sb.file_path,
+        file_size,
+        reading_status: sb.reading_status,
+        shelf_tags: sb.shelf_tags,
         percent: prog.as_ref().map(|p| p.percent).unwrap_or(0),
         current_page: 0,
         total_pages: 1,
@@ -301,10 +352,7 @@ impl Book {
     /// Inclusive `(first_page, last_page)` of the current chapter, computed
     /// once per pagination (O(1) lookup per frame).
     pub fn current_chapter_bounds(&self) -> (usize, usize) {
-        let ch = self
-            .active_page()
-            .map(|p| p.chapter_index)
-            .unwrap_or(0);
+        let ch = self.active_page().map(|p| p.chapter_index).unwrap_or(0);
         self.chapter_page_ranges
             .get(ch)
             .copied()
@@ -377,6 +425,26 @@ impl Book {
         self.active_page()
             .map(|p| p.paragraphs.iter().map(|pp| pp.text.clone()).collect())
             .unwrap_or_default()
+    }
+
+    pub fn is_downloaded(&self) -> bool {
+        !self.needs_download
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.percent >= 100 || self.reading_status.eq_ignore_ascii_case("finished")
+    }
+
+    /// A book currently being read or tagged `"kobo"` is never removed
+    /// automatically (#82).
+    pub fn is_protected_from_auto_removal(&self) -> bool {
+        let reading = self.reading_status.eq_ignore_ascii_case("reading")
+            || (self.percent > 0 && self.percent < 100);
+        let kobo_tagged = self
+            .shelf_tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("kobo"));
+        reading || kobo_tagged
     }
 }
 
@@ -523,8 +591,12 @@ pub struct AppState {
     pub device_name: String,
     pub auto_sync_progress: bool,
     pub sleep_screen_mode: SleepScreenMode,
+    pub download_policy: DownloadPolicy,
     pub last_sync_label: String,
     pub sync_steps: Vec<String>,
+    pub sync_in_progress: bool,
+    pub sync_progress_label: Option<String>,
+    pub sync_low_space_message: Option<String>,
     pub wifi_active: bool,
     pub revert_confirmation_armed: bool,
     pub viewport_w: u32,
@@ -540,6 +612,8 @@ pub struct AppState {
     pub notes_page: usize,
     pub topics_page: usize,
     pub topic_detail_page: usize,
+    pub storage_page: usize,
+    pub storage_selected_book_ids: Vec<String>,
     pub kbd_shift: bool,
     pub kbd_symbols: bool,
     pub status_banner: Option<String>,
@@ -653,6 +727,11 @@ impl AppState {
             .as_deref()
             .map(SleepScreenMode::from_name)
             .unwrap_or_default();
+        let download_policy = store
+            .get_kv("download_policy")?
+            .as_deref()
+            .map(DownloadPolicy::from_name)
+            .unwrap_or_default();
 
         let screen = if books.is_empty() && !nostos_connected {
             Screen::FirstRun
@@ -704,8 +783,12 @@ impl AppState {
             device_name,
             auto_sync_progress,
             sleep_screen_mode,
+            download_policy,
             last_sync_label,
             sync_steps: Vec::new(),
+            sync_in_progress: false,
+            sync_progress_label: None,
+            sync_low_space_message: None,
             wifi_active: false,
             revert_confirmation_armed: false,
             viewport_w,
@@ -717,6 +800,8 @@ impl AppState {
             notes_page: 0,
             topics_page: 0,
             topic_detail_page: 0,
+            storage_page: 0,
+            storage_selected_book_ids: Vec::new(),
             kbd_shift: false,
             kbd_symbols: false,
             status_banner: None,
@@ -912,6 +997,13 @@ impl AppState {
                 author: doc.author.clone(),
                 format: BookFormat::Epub,
                 file_path: None,
+                file_size: 1_240_000,
+                reading_status: status.into(),
+                shelf_tags: if id == "b-meditations" {
+                    vec!["kobo".into()]
+                } else {
+                    vec![]
+                },
                 percent: pct,
                 current_page: 0,
                 total_pages: 1,
@@ -1076,6 +1168,7 @@ impl AppState {
             device_name: "Kobo Libra".into(),
             auto_sync_progress: true,
             sleep_screen_mode: SleepScreenMode::BookCover,
+            download_policy: DownloadPolicy::All,
             last_sync_label: "2h ago".into(),
             sync_steps: vec![
                 "Wi-Fi connected".into(),
@@ -1084,6 +1177,9 @@ impl AppState {
                 "Synced reading progress for 4 books".into(),
                 "Wi-Fi powered off.".into(),
             ],
+            sync_in_progress: false,
+            sync_progress_label: None,
+            sync_low_space_message: None,
             wifi_active: false,
             revert_confirmation_armed: false,
             viewport_w: 1072,
@@ -1095,6 +1191,8 @@ impl AppState {
             notes_page: 0,
             topics_page: 0,
             topic_detail_page: 0,
+            storage_page: 0,
+            storage_selected_book_ids: Vec::new(),
             kbd_shift: false,
             kbd_symbols: false,
             status_banner: None,
@@ -1144,6 +1242,9 @@ impl AppState {
             author: doc.author.clone(),
             format: doc.format,
             file_path: Some(file_path),
+            file_size: doc.file_size,
+            reading_status: "unread".into(),
+            shelf_tags: vec![],
             percent: 0,
             current_page: 0,
             total_pages: 1,
@@ -1346,6 +1447,14 @@ impl AppState {
             .as_deref()
             .map(SleepScreenMode::from_name)
             .unwrap_or_default();
+        self.download_policy = self
+            .store
+            .get_kv("download_policy")?
+            .as_deref()
+            .map(DownloadPolicy::from_name)
+            .unwrap_or_default();
+        self.storage_selected_book_ids
+            .retain(|id| self.books.iter().any(|b| &b.id == id && b.is_downloaded()));
 
         let still_there = prev_book_id
             .as_ref()
@@ -1975,11 +2084,10 @@ impl AppState {
         let (start_char, end_char, anchor) = match span {
             Some((s, e)) => {
                 let (s, e) = if s <= e { (s, e) } else { (e, s) };
-                let anchor = self
-                    .books
-                    .iter()
-                    .find(|b| b.id == book_id)
-                    .map(|b| b.document.build_anchor(chapter_index, paragraph_index, s, e));
+                let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
+                    b.document
+                        .build_anchor(chapter_index, paragraph_index, s, e)
+                });
                 (Some(s), Some(e), anchor)
             }
             None => {
@@ -2193,6 +2301,132 @@ impl AppState {
             .set_kv("sleep_screen_mode", self.sleep_screen_mode.as_str());
     }
 
+    pub fn set_download_policy(&mut self, policy: DownloadPolicy) {
+        self.download_policy = policy;
+        let _ = self
+            .store
+            .set_kv("download_policy", self.download_policy.as_str());
+    }
+
+    pub fn toggle_download_policy(&mut self) {
+        self.set_download_policy(self.download_policy.toggle());
+    }
+
+    /// Downloaded books sorted largest-first (with title tie-breaker) for the
+    /// Storage manager (#82).
+    pub fn downloaded_books(&self) -> Vec<(usize, &Book)> {
+        let mut out: Vec<(usize, &Book)> = self
+            .books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.is_downloaded())
+            .collect();
+        out.sort_by(|(_, a), (_, b)| {
+            b.file_size
+                .cmp(&a.file_size)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        out
+    }
+
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.books
+            .iter()
+            .filter(|b| b.is_downloaded())
+            .map(|b| b.file_size)
+            .sum()
+    }
+
+    pub fn storage_probe_path(&self) -> std::path::PathBuf {
+        for b in &self.books {
+            if let Some(ref p) = b.file_path {
+                if let Some(parent) = Path::new(p).parent() {
+                    if parent.exists() {
+                        return parent.to_path_buf();
+                    }
+                }
+            }
+        }
+        let onboard = Path::new("/mnt/onboard");
+        if onboard.exists() {
+            onboard.to_path_buf()
+        } else {
+            std::path::PathBuf::from(".")
+        }
+    }
+
+    pub fn toggle_storage_select(&mut self, book_id: &str) {
+        if let Some(pos) = self
+            .storage_selected_book_ids
+            .iter()
+            .position(|id| id == book_id)
+        {
+            self.storage_selected_book_ids.remove(pos);
+        } else if self
+            .books
+            .iter()
+            .any(|b| b.id == book_id && b.is_downloaded())
+        {
+            self.storage_selected_book_ids.push(book_id.to_string());
+        }
+    }
+
+    /// Remove local files for the given book IDs while keeping the book rows,
+    /// reading progress, highlights, and notes intact (#82).
+    pub fn remove_downloaded_books(&mut self, ids: &[String]) -> usize {
+        let mut removed = 0usize;
+        let scaled = self.scaled_typography();
+        let (vw, vh) = (self.viewport_w, self.viewport_h);
+        for id in ids {
+            let Some(book) = self.books.iter_mut().find(|b| &b.id == id) else {
+                continue;
+            };
+            if !book.is_downloaded() {
+                continue;
+            }
+            if let Some(path) = book.file_path.take() {
+                let p = Path::new(&path);
+                if p.exists() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            let _ = self.store.clear_book_file(&book.id);
+            book.needs_download = true;
+            book.loaded = true;
+            book.open_failed = false;
+            book.document = Arc::new(placeholder_document(&book.title, &book.author, false));
+            book.repaginate(vw, vh, &scaled);
+            removed += 1;
+        }
+        self.storage_selected_book_ids
+            .retain(|id| !ids.iter().any(|r| r == id));
+        if removed > 0 {
+            self.sync_low_space_message = None;
+        }
+        removed
+    }
+
+    /// Count finished downloaded books eligible for one-tap removal (skipping
+    /// books currently being read or tagged `"kobo"`).
+    pub fn removable_finished_count(&self) -> usize {
+        self.books
+            .iter()
+            .filter(|b| b.is_downloaded() && b.is_finished() && !b.is_protected_from_auto_removal())
+            .count()
+    }
+
+    /// One-tap `"Remove finished books"` (#82). Never removes books currently
+    /// being read or tagged `"kobo"`.
+    pub fn remove_finished_downloads(&mut self) -> usize {
+        let ids: Vec<String> = self
+            .books
+            .iter()
+            .filter(|b| b.is_downloaded() && b.is_finished() && !b.is_protected_from_auto_removal())
+            .map(|b| b.id.clone())
+            .collect();
+        self.remove_downloaded_books(&ids)
+    }
+
     /// Book to feature on the sleep screen (#78): the open book when reading,
     /// otherwise the most recently opened/read book in the library.
     pub fn sleep_screen_book(&self) -> Option<&Book> {
@@ -2207,11 +2441,34 @@ impl AppState {
             .max_by(|(ia, a), (ib, b)| {
                 a.last_opened_at
                     .cmp(&b.last_opened_at)
-                    .then_with(|| (*ia == self.active_book_index).cmp(&(*ib == self.active_book_index)))
+                    .then_with(|| {
+                        (*ia == self.active_book_index).cmp(&(*ib == self.active_book_index))
+                    })
                     .then_with(|| ib.cmp(ia))
             })
             .map(|(_, b)| b)
             .or_else(|| self.active_book())
+    }
+}
+
+/// Human-readable byte count for the Storage manager (`"520 KB"`, `"1.4 MB"`, `"6.4 GB"`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        if b >= 100.0 * MB {
+            format!("{:.0} MB", b / MB)
+        } else {
+            format!("{:.1} MB", b / MB)
+        }
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 

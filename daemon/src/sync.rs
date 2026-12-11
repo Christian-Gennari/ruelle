@@ -3,6 +3,7 @@
 
 use chrono::Utc;
 use ruelle_core::store::{RuelleStore, StoredAnnotation, StoredBook, StoredTopic};
+use ruelle_core::DownloadPolicy;
 use ruelle_protocol::{
     AnnotationsSyncRequest, AnnotationsSyncResponse, LibraryBookDto, LibrarySyncResponse,
     PairPollResponse, PairStartRequest, PairStartResponse, ProgressEntryDto, ProgressSyncRequest,
@@ -13,7 +14,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Free-space reserve kept on disk before each automatic book download (#82).
+pub const MIN_FREE_SPACE_BYTES: u64 = 500 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum SyncError {
@@ -21,6 +27,8 @@ pub enum SyncError {
     /// Nostos rejected the device token (401): the Kobo was removed in
     /// Nostos or its pairing expired.
     Unauthorized,
+    /// Sync was cancelled by the user; finished files are kept.
+    Cancelled,
     Io(std::io::Error),
     Store(ruelle_core::store::StoreError),
     Radio(String),
@@ -39,6 +47,7 @@ impl std::fmt::Display for SyncError {
                 f,
                 "Nostos no longer accepts this Kobo. Open Settings, unpair, and pair it again."
             ),
+            Self::Cancelled => write!(f, "sync cancelled"),
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::Store(e) => write!(f, "store error: {e}"),
             Self::Radio(e) => write!(f, "radio error: {e}"),
@@ -74,6 +83,21 @@ impl From<ruelle_core::store::StoreError> for SyncError {
 }
 
 pub type Result<T> = std::result::Result<T, SyncError>;
+
+/// Abstracts free-disk-space probing (`statvfs`) so sync space-reserve rules
+/// can be verified deterministically in tests (#82).
+pub trait DiskSpace {
+    fn free_bytes(&self, path: &Path) -> Option<u64>;
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct StatvfsDiskSpace;
+
+impl DiskSpace for StatvfsDiskSpace {
+    fn free_bytes(&self, path: &Path) -> Option<u64> {
+        ruelle_core::disk_space_bytes(path).map(|(free, _)| free)
+    }
+}
 
 /// Abstracts Kobo Wi-Fi power-on / power-off so every sync window is strictly
 /// bounded and testable.
@@ -152,6 +176,8 @@ impl DaemonPaths {
 pub struct SyncClient {
     agent: ureq::Agent,
     paths: DaemonPaths,
+    cancel_flag: Arc<AtomicBool>,
+    progress_label: Arc<Mutex<Option<String>>>,
 }
 
 impl SyncClient {
@@ -168,7 +194,34 @@ impl SyncClient {
             .timeout_write(Duration::from_secs(30))
             .user_agent(concat!("RuelleOS/", env!("CARGO_PKG_VERSION")))
             .build();
-        Self { agent, paths }
+        Self {
+            agent,
+            paths,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            progress_label: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    pub fn progress_handle(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.progress_label)
+    }
+
+    pub fn current_progress(&self) -> Option<String> {
+        self.progress_label.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_progress(&self, label: Option<String>) {
+        if let Ok(mut g) = self.progress_label.lock() {
+            *g = label;
+        }
     }
 
     fn api_url(server_url: &str, suffix: &str) -> String {
@@ -283,6 +336,25 @@ impl SyncClient {
         store: &RuelleStore,
         reason: SyncReason,
     ) -> Result<SyncSummaryDto> {
+        self.sync_all_with_disk(radio, store, reason, &StatvfsDiskSpace)
+    }
+
+    pub fn sync_all_with_disk<R: RadioGate, D: DiskSpace>(
+        &self,
+        radio: &mut R,
+        store: &RuelleStore,
+        reason: SyncReason,
+        disk: &D,
+    ) -> Result<SyncSummaryDto> {
+        struct SyncCleanup<'a>(&'a SyncClient);
+        impl Drop for SyncCleanup<'_> {
+            fn drop(&mut self) {
+                self.0.set_progress(None);
+                self.0.cancel_flag.store(false, Ordering::SeqCst);
+            }
+        }
+        let _cleanup = SyncCleanup(self);
+
         let token = self.load_token()?.ok_or(SyncError::NotPaired)?;
         let server_url = store.get_kv("server_url")?.ok_or(SyncError::NotPaired)?;
         let auth = format!("Bearer {token}");
@@ -520,21 +592,74 @@ impl SyncClient {
         ));
 
         // 4. Book downloads (full sync only; skip heavy file transfers on quick
-        // BookClosed / PreSleep auto-progress bursts). The catalog itself was
-        // already pulled in step 0, so pick candidates from the local store.
+        // BookClosed / PreSleep auto-progress bursts). Downloads every Nostos
+        // book not yet on Kobo by default (#82), newest first, checking free
+        // space (500 MB reserve) before each download.
         let mut books_downloaded = 0usize;
+        let mut books_skipped_space = 0usize;
+        let mut cancelled = false;
+        let mut low_space_notice: Option<String> = None;
         let mut books_failed: Vec<String> = Vec::new();
         if matches!(reason, SyncReason::Manual | SyncReason::DownloadBook) {
-            for book in store.list_books()? {
-                let wanted = book.file_path.is_none()
-                    && (book.reading_status == "reading"
-                        || book
-                            .shelf_tags
-                            .iter()
-                            .any(|t| t.eq_ignore_ascii_case("kobo")));
-                if !wanted {
-                    continue;
+            let policy = store
+                .get_kv("download_policy")?
+                .as_deref()
+                .map(DownloadPolicy::from_name)
+                .unwrap_or_default();
+            let mut candidates: Vec<StoredBook> = store
+                .list_books()?
+                .into_iter()
+                .filter(|book| {
+                    if book.deleted || book.file_path.is_some() {
+                        return false;
+                    }
+                    match policy {
+                        DownloadPolicy::All => true,
+                        DownloadPolicy::ReadingOnly => {
+                            book.reading_status == "reading"
+                                || book
+                                    .shelf_tags
+                                    .iter()
+                                    .any(|t| t.eq_ignore_ascii_case("kobo"))
+                        }
+                    }
+                })
+                .collect();
+            // Newest first so recent additions arrive before backlist titles.
+            candidates.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            let total = candidates.len();
+            if total > 0 {
+                let _ = fs::create_dir_all(&self.paths.books_dir);
+            }
+            for (idx, book) in candidates.into_iter().enumerate() {
+                if self.cancel_flag.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
                 }
+                self.set_progress(Some(format!("Downloading {} of {total}", idx + 1)));
+
+                // Check free space BEFORE EACH download, keeping a 500 MB reserve.
+                if let Some(free) = disk.free_bytes(&self.paths.books_dir) {
+                    let needed = MIN_FREE_SPACE_BYTES.saturating_add(book.file_size);
+                    if free < needed {
+                        books_skipped_space = total - idx;
+                        let noun = if books_skipped_space == 1 {
+                            "book"
+                        } else {
+                            "books"
+                        };
+                        low_space_notice = Some(format!(
+                            "{books_skipped_space} {noun} not downloaded: not enough space. Manage storage"
+                        ));
+                        break;
+                    }
+                }
+
                 let dto = LibraryBookDto {
                     book_id: book.id.clone(),
                     title: book.title.clone(),
@@ -558,6 +683,10 @@ impl SyncClient {
                         store.upsert_book(&updated)?;
                         books_downloaded += 1;
                     }
+                    Err(SyncError::Cancelled) => {
+                        cancelled = true;
+                        break;
+                    }
                     Err(SyncError::Unauthorized) => return Err(SyncError::Unauthorized),
                     Err(e) => {
                         eprintln!("ruelled: download of '{}' failed: {e}", book.title);
@@ -565,7 +694,15 @@ impl SyncClient {
                     }
                 }
             }
-            if books_failed.is_empty() {
+            self.set_progress(None);
+
+            if cancelled {
+                steps.push(format!(
+                    "Cancelled after downloading {books_downloaded} of {total} books"
+                ));
+            } else if let Some(ref notice) = low_space_notice {
+                steps.push(format!("Downloaded {books_downloaded} books · {notice}"));
+            } else if books_failed.is_empty() {
                 steps.push(format!("Downloaded {books_downloaded} books"));
             } else {
                 steps.push(format!(
@@ -588,6 +725,9 @@ impl SyncClient {
             progress_pulled,
             books_updated,
             books_downloaded,
+            books_skipped_space,
+            cancelled,
+            low_space_notice,
             steps,
         })
     }
@@ -666,6 +806,10 @@ impl SyncClient {
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 16384];
         loop {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                let _ = file.sync_all();
+                return Err(SyncError::Cancelled);
+            }
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;

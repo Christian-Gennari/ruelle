@@ -422,14 +422,7 @@ pub fn draw_chevron(
 }
 
 /// Crisp magnifying glass icon centred near `(cx, cy)` with lens radius `r`.
-pub fn draw_search_icon(
-    pixmap: &mut Pixmap,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    color: Color,
-    width: f32,
-) {
+pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, width: f32) {
     let lx = cx - r * 0.22;
     let ly = cy - r * 0.22;
     stroke_circle(pixmap, lx, ly, r, color, width);

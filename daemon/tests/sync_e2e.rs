@@ -51,6 +51,7 @@ struct MockNostosState {
     topics: HashMap<String, TopicDto>,
     annotations: HashMap<String, AnnotationDto>,
     progress: HashMap<String, ProgressEntryDto>,
+    download_order: Vec<String>,
 }
 
 impl MockNostosState {
@@ -111,6 +112,7 @@ impl MockNostosState {
             topics,
             annotations: HashMap::new(),
             progress,
+            download_order: Vec::new(),
         }
     }
 }
@@ -294,6 +296,7 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
             .trim_start_matches("/ruelle/v1/books/")
             .trim_end_matches("/file");
         if let Some(bytes) = st.book_bytes.get(book_id).cloned() {
+            st.download_order.push(book_id.to_string());
             if let Some(range) = headers.get("range") {
                 let start: usize = range
                     .trim_start_matches("bytes=")
@@ -748,4 +751,330 @@ fn book_deleted_in_nostos_removes_its_download() {
     let row = store.get_book("book-meditations").unwrap().unwrap();
     assert!(row.deleted && row.file_path.is_none());
     assert!(mine.exists());
+}
+
+fn make_library_book(
+    id: &str,
+    title: &str,
+    payload: &[u8],
+    reading_status: &str,
+    shelf_tags: Vec<&str>,
+    updated_at: &str,
+) -> LibraryBookDto {
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    let sha = format!("{:x}", hasher.finalize());
+    LibraryBookDto {
+        book_id: id.into(),
+        title: title.into(),
+        author: "Author".into(),
+        format: "epub".into(),
+        file_sha256: sha,
+        file_size: payload.len() as u64,
+        cover_sha256: None,
+        shelf_tags: shelf_tags.into_iter().map(str::to_string).collect(),
+        reading_status: reading_status.into(),
+        updated_at: updated_at.into(),
+        deleted: false,
+    }
+}
+
+#[test]
+fn download_policy_all_downloads_newest_first_and_reading_only_filters() {
+    let p1 = vec![b'A'; 512];
+    let p2 = vec![b'B'; 512];
+    let p3 = vec![b'C'; 512];
+    let mut state = MockNostosState::new(p1.clone());
+    state.truncate_first_download = false;
+    state.books = vec![
+        make_library_book(
+            "b-old-unread",
+            "Old Unread",
+            &p1,
+            "unread",
+            vec![],
+            "2026-10-01T10:00:00Z",
+        ),
+        make_library_book(
+            "b-newest-unread",
+            "Newest Unread",
+            &p2,
+            "unread",
+            vec![],
+            "2026-12-10T10:00:00Z",
+        ),
+        make_library_book(
+            "b-mid-reading",
+            "Mid Reading",
+            &p3,
+            "reading",
+            vec![],
+            "2026-11-15T10:00:00Z",
+        ),
+    ];
+    state.book_bytes.clear();
+    state.book_bytes.insert("b-old-unread".into(), p1);
+    state.book_bytes.insert("b-newest-unread".into(), p2);
+    state.book_bytes.insert("b-mid-reading".into(), p3);
+
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+
+    // 1. Default policy (All) downloads all 3 books newest-first.
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(&mut radio, &store, &server_url, "Kobo", &start.pair_id)
+        .unwrap();
+
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 3);
+    assert_eq!(summary.books_skipped_space, 0);
+    assert!(!summary.cancelled);
+    assert_eq!(
+        mock_state.lock().unwrap().download_order,
+        vec![
+            "b-newest-unread".to_string(),
+            "b-mid-reading".to_string(),
+            "b-old-unread".to_string(),
+        ]
+    );
+
+    // 2. ReadingOnly policy downloads only reading / "kobo"-tagged books.
+    mock_state.lock().unwrap().download_order.clear();
+    let dir2 = tempdir().unwrap();
+    let paths2 = DaemonPaths {
+        data_dir: dir2.path().join("data"),
+        books_dir: dir2.path().join("books"),
+    };
+    let store2 = RuelleStore::open(paths2.db_path()).unwrap();
+    store2.set_kv("download_policy", "reading").unwrap();
+    let client2 = SyncClient::new(paths2.clone());
+    let start2 = client2
+        .start_pair(&mut radio, &server_url, "Kobo2", "ed25519:pub")
+        .unwrap();
+    client2
+        .poll_pair(&mut radio, &store2, &server_url, "Kobo2", &start2.pair_id)
+        .unwrap();
+
+    let summary2 = client2
+        .sync_all(&mut radio, &store2, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary2.books_downloaded, 1);
+    assert_eq!(
+        mock_state.lock().unwrap().download_order,
+        vec!["b-mid-reading".to_string()]
+    );
+    assert!(store2
+        .get_book("b-mid-reading")
+        .unwrap()
+        .unwrap()
+        .file_path
+        .is_some());
+    assert!(store2
+        .get_book("b-newest-unread")
+        .unwrap()
+        .unwrap()
+        .file_path
+        .is_none());
+}
+
+struct SequenceDiskSpace {
+    values: Mutex<Vec<u64>>,
+}
+
+impl ruelled::sync::DiskSpace for SequenceDiskSpace {
+    fn free_bytes(&self, _path: &std::path::Path) -> Option<u64> {
+        let mut g = self.values.lock().unwrap();
+        if g.len() > 1 {
+            Some(g.remove(0))
+        } else {
+            g.first().copied()
+        }
+    }
+}
+
+#[test]
+fn sync_stops_before_dropping_below_500mb_reserve_and_reports_skipped() {
+    use ruelled::sync::MIN_FREE_SPACE_BYTES;
+
+    let p1 = vec![b'1'; 2000];
+    let p2 = vec![b'2'; 2000];
+    let p3 = vec![b'3'; 2000];
+    let mut state = MockNostosState::new(p1.clone());
+    state.truncate_first_download = false;
+    state.books = vec![
+        make_library_book(
+            "b-1",
+            "Newest",
+            &p1,
+            "unread",
+            vec![],
+            "2026-12-03T10:00:00Z",
+        ),
+        make_library_book(
+            "b-2",
+            "Middle",
+            &p2,
+            "unread",
+            vec![],
+            "2026-12-02T10:00:00Z",
+        ),
+        make_library_book(
+            "b-3",
+            "Oldest",
+            &p3,
+            "unread",
+            vec![],
+            "2026-12-01T10:00:00Z",
+        ),
+    ];
+    state.book_bytes.clear();
+    state.book_bytes.insert("b-1".into(), p1);
+    state.book_bytes.insert("b-2".into(), p2);
+    state.book_bytes.insert("b-3".into(), p3);
+
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(&mut radio, &store, &server_url, "Kobo", &start.pair_id)
+        .unwrap();
+
+    // First book fits above the 500 MB reserve; second book would dip below reserve.
+    let disk = SequenceDiskSpace {
+        values: Mutex::new(vec![
+            MIN_FREE_SPACE_BYTES + 2500,
+            MIN_FREE_SPACE_BYTES + 500,
+        ]),
+    };
+
+    let summary = client
+        .sync_all_with_disk(&mut radio, &store, SyncReason::Manual, &disk)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(summary.books_skipped_space, 2);
+    assert_eq!(
+        summary.low_space_notice.as_deref(),
+        Some("2 books not downloaded: not enough space. Manage storage")
+    );
+    assert!(paths.books_dir.join("b-1.epub").exists());
+    assert!(!paths.books_dir.join("b-2.epub").exists());
+    assert!(!paths.books_dir.join("b-3.epub").exists());
+    assert!(!radio.is_on);
+}
+
+struct CancelAfterFirstDisk {
+    calls: Mutex<usize>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ruelled::sync::DiskSpace for CancelAfterFirstDisk {
+    fn free_bytes(&self, _path: &std::path::Path) -> Option<u64> {
+        let mut c = self.calls.lock().unwrap();
+        *c += 1;
+        if *c == 2 {
+            // Simulate user tapping "Cancel sync" right after the first book finishes.
+            self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(ruelled::sync::MIN_FREE_SPACE_BYTES + 10_000_000)
+    }
+}
+
+#[test]
+fn cancel_sync_stops_mid_batch_and_keeps_finished_files() {
+    let p1 = vec![b'X'; 1024];
+    let p2 = vec![b'Y'; 1024];
+    let p3 = vec![b'Z'; 1024];
+    let mut state = MockNostosState::new(p1.clone());
+    state.truncate_first_download = false;
+    state.books = vec![
+        make_library_book(
+            "b-1",
+            "First",
+            &p1,
+            "unread",
+            vec![],
+            "2026-12-03T10:00:00Z",
+        ),
+        make_library_book(
+            "b-2",
+            "Second",
+            &p2,
+            "unread",
+            vec![],
+            "2026-12-02T10:00:00Z",
+        ),
+        make_library_book(
+            "b-3",
+            "Third",
+            &p3,
+            "unread",
+            vec![],
+            "2026-12-01T10:00:00Z",
+        ),
+    ];
+    state.book_bytes.clear();
+    state.book_bytes.insert("b-1".into(), p1.clone());
+    state.book_bytes.insert("b-2".into(), p2);
+    state.book_bytes.insert("b-3".into(), p3);
+
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(&mut radio, &store, &server_url, "Kobo", &start.pair_id)
+        .unwrap();
+
+    let disk = CancelAfterFirstDisk {
+        calls: Mutex::new(0),
+        cancel: client.cancel_handle(),
+    };
+
+    let summary = client
+        .sync_all_with_disk(&mut radio, &store, SyncReason::Manual, &disk)
+        .unwrap();
+    assert!(summary.cancelled, "sync must report cancelled");
+    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("b-1.epub")).unwrap(),
+        p1,
+        "finished file must be kept on disk after cancel"
+    );
+    assert!(!paths.books_dir.join("b-2.epub").exists());
+    assert!(!paths.books_dir.join("b-3.epub").exists());
+    assert!(!radio.is_on);
 }

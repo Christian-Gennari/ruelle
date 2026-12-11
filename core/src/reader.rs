@@ -1270,7 +1270,10 @@ fn find_opf_cover_href(xml: &str) -> Option<String> {
                 _ => {}
             }
         }
-        if name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("cover")) {
+        if name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("cover"))
+        {
             if let Some(c) = content {
                 if !c.is_empty() {
                     cover_meta_id = Some(c);
@@ -2075,10 +2078,7 @@ mod pagination_fit_tests {
             "Essays",
             "Author",
             "Chapter I",
-            vec![
-                "Nothing to see on the first paragraph.".into(),
-                long_para,
-            ],
+            vec!["Nothing to see on the first paragraph.".into(), long_para],
         );
         doc.chapters.push(Chapter {
             index: 1,
@@ -2214,7 +2214,10 @@ mod pagination_fit_tests {
             r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id="c1" href="images/cover.png" media-type="image/png" properties="cover-image"/></manifest><spine/></package>"#,
             true,
         );
-        assert_eq!(extract_epub_cover(&epub3).as_deref(), Some(png_bytes.as_slice()));
+        assert_eq!(
+            extract_epub_cover(&epub3).as_deref(),
+            Some(png_bytes.as_slice())
+        );
 
         // EPUB 2 <meta name="cover" content="cover-id"/>
         let epub2 = dir.path().join("epub2.epub");
@@ -2223,7 +2226,10 @@ mod pagination_fit_tests {
             r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata><meta name="cover" content="img-main"/></metadata><manifest><item id="img-main" href="images/cover.png" media-type="image/png"/></manifest><spine/></package>"#,
             true,
         );
-        assert_eq!(extract_epub_cover(&epub2).as_deref(), Some(png_bytes.as_slice()));
+        assert_eq!(
+            extract_epub_cover(&epub2).as_deref(),
+            Some(png_bytes.as_slice())
+        );
 
         // No cover image -> None
         let nocover = dir.path().join("nocover.epub");
@@ -2235,4 +2241,3 @@ mod pagination_fit_tests {
         assert_eq!(extract_epub_cover(&nocover), None);
     }
 }
-
