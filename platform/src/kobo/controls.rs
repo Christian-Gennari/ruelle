@@ -18,7 +18,14 @@ pub struct KoboControls {
     suspend_settle: Duration,
     last_brightness: u8,
     last_warmth: u8,
+    led_root: PathBuf,
+    led_lit: Option<bool>,
 }
+
+/// Power/charging LED knobs, in the order KOReader probes them. The boot
+/// firmware leaves the LED blinking; Nickel turns it off at startup and
+/// lights it only while charging.
+const INDICATOR_LEDS: [&str; 3] = ["LED", "GLED", "bd71828-green-led"];
 
 impl KoboControls {
     pub fn from_info(info: &KoboHardwareInfo) -> Self {
@@ -33,7 +40,41 @@ impl KoboControls {
             suspend_settle: Duration::from_secs(2),
             last_brightness: 0,
             last_warmth: 0,
+            led_root: PathBuf::from("/sys/class/leds"),
+            led_lit: None,
         }
+    }
+
+    pub fn with_led_root(mut self, path: PathBuf) -> Self {
+        self.led_root = path;
+        self
+    }
+
+    /// Sets the power LED like Nickel: lit while charging and not full,
+    /// otherwise off. Writing `brightness` also stops the blink the boot
+    /// firmware leaves running. Only writes when the state changes, or after
+    /// [`Self::forget_indicator_led`].
+    pub fn update_indicator_led(&mut self) {
+        let lit = self.is_charging() && self.battery_percent() < 100;
+        if self.led_lit == Some(lit) {
+            return;
+        }
+        let Some(knob) = INDICATOR_LEDS
+            .iter()
+            .map(|name| self.led_root.join(name).join("brightness"))
+            .find(|p| p.exists())
+        else {
+            self.led_lit = Some(lit);
+            return;
+        };
+        if fs::write(&knob, if lit { "1\n" } else { "0\n" }).is_ok() {
+            self.led_lit = Some(lit);
+        }
+    }
+
+    /// Suspend may change the LED behind Ruelle's back; write it again next time.
+    pub fn forget_indicator_led(&mut self) {
+        self.led_lit = None;
     }
 
     pub fn with_power_state_path(mut self, path: PathBuf) -> Self {
@@ -153,6 +194,8 @@ impl HardwareControls for KoboControls {
             let _ = fs::write(&self.state_extended_path, "0\n");
         }
         self.set_frontlight(saved_b, saved_w);
+        self.forget_indicator_led();
+        self.update_indicator_led();
         result
     }
 }
@@ -161,6 +204,40 @@ impl HardwareControls for KoboControls {
 mod tests {
     use super::*;
     use crate::kobo::detect::detect_from_root;
+
+    #[test]
+    fn indicator_led_is_off_unless_charging_and_not_full() {
+        let tmp = std::env::temp_dir().join("ruelle-kobo-led-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.as_path();
+        fs::create_dir_all(root.join("mnt/onboard/.kobo")).unwrap();
+        fs::write(
+            root.join("mnt/onboard/.kobo/version"),
+            "N428,4.39,00000000-0000-0000-0000-000000000390",
+        )
+        .unwrap();
+        let bat = root.join("sys/class/power_supply/bat");
+        fs::create_dir_all(&bat).unwrap();
+        fs::write(bat.join("capacity"), "73\n").unwrap();
+        fs::write(bat.join("status"), "Discharging\n").unwrap();
+        let led = root.join("sys/class/leds/GLED");
+        fs::create_dir_all(&led).unwrap();
+        fs::write(led.join("brightness"), "255\n").unwrap();
+        let info = detect_from_root(root).unwrap();
+        let mut ctrl = KoboControls::from_info(&info).with_led_root(root.join("sys/class/leds"));
+        let read = || fs::read_to_string(led.join("brightness")).unwrap();
+
+        ctrl.update_indicator_led();
+        assert_eq!(read(), "0\n", "blink left by the boot firmware is stopped");
+
+        fs::write(bat.join("status"), "Charging\n").unwrap();
+        ctrl.update_indicator_led();
+        assert_eq!(read(), "1\n");
+
+        fs::write(bat.join("capacity"), "100\n").unwrap();
+        ctrl.update_indicator_led();
+        assert_eq!(read(), "0\n", "off once full");
+    }
 
     #[test]
     fn frontlight_battery_and_suspend_write_expected_sysfs_nodes() {

@@ -189,6 +189,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
     state.device_name = info.model_name.clone();
     state.battery_percent = controls.battery_percent();
     controls.set_frontlight(state.frontlight_percent, state.warmth_percent);
+    controls.update_indicator_led();
 
     let mut shell = Shell::new(state, fonts);
     shell.render(&mut display, RefreshMode::Full);
@@ -760,6 +761,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
         }
         if last_beat.elapsed() >= Duration::from_secs(5) {
             heartbeat(120);
+            controls.update_indicator_led();
             last_beat = std::time::Instant::now();
         }
         thread::sleep(Duration::from_millis(16));

@@ -369,8 +369,11 @@ impl BookDocument {
         // Images are never shown (Ruelle reads a PDF's text) but would be
         // decoded into memory: a 4 MB scanned PDF needed ~180 MB, too much for
         // a 512 MB Kobo. Drop image streams while parsing.
-        let doc = lopdf::Document::load_filtered(&path, drop_pdf_images)
-            .map_err(|e| ReaderError::Pdf(e.to_string()))?;
+        let doc = lopdf::Document::load_with_options(
+            &path,
+            lopdf::LoadOptions::with_filter(drop_pdf_images),
+        )
+        .map_err(|e| ReaderError::Pdf(e.to_string()))?;
 
         let (title, author) = extract_pdf_metadata(&doc, path.as_ref());
         let pages = doc.get_pages();
@@ -381,11 +384,7 @@ impl BookDocument {
         let mut toc = Vec::new();
         for (idx, page_num) in page_nums.into_iter().enumerate() {
             let text = doc.extract_text(&[page_num]).unwrap_or_default();
-            let paragraphs: Vec<String> = text
-                .split("\n\n")
-                .map(normalize_whitespace)
-                .filter(|p| !p.is_empty())
-                .collect();
+            let paragraphs = pdf_page_paragraphs(&text);
             let paragraphs = if paragraphs.is_empty() {
                 let single = normalize_whitespace(&text);
                 if single.is_empty() {
@@ -585,29 +584,6 @@ impl Paginator {
 
         let mut pages = Vec::new();
         for chapter in &doc.chapters {
-            if doc.format == BookFormat::Pdf {
-                // Keep 1:1 fidelity with physical PDF pages.
-                let page_idx = pages.len();
-                let paragraphs = chapter
-                    .paragraphs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| PageParagraph {
-                        paragraph_index: i,
-                        start_char: 0,
-                        text: p.clone(),
-                    })
-                    .collect();
-                pages.push(RenderedPage {
-                    global_page_index: page_idx,
-                    chapter_index: chapter.index,
-                    chapter_title: chapter.title.clone(),
-                    locator: format!("pdf:page:{}", chapter.index + 1),
-                    paragraphs,
-                });
-                continue;
-            }
-
             // Mirror the renderer: a line is drawn while its baseline is at or
             // above `last_baseline`; paragraphs are followed by `paragraph_gap`.
             let mut y = frame.first_baseline;
@@ -622,7 +598,13 @@ impl Paginator {
                         global_page_index: page_idx,
                         chapter_index: chapter.index,
                         chapter_title: chapter.title.clone(),
-                        locator: epub_page_locator(chapter.spine_index, cur[0].paragraph_index),
+                        // A PDF page can fill several screens; each keeps the
+                        // PDF page as its locator.
+                        locator: if doc.format == BookFormat::Pdf {
+                            format!("pdf:page:{}", chapter.index + 1)
+                        } else {
+                            epub_page_locator(chapter.spine_index, cur[0].paragraph_index)
+                        },
                         paragraphs: std::mem::take(cur),
                     });
                     *y = frame.first_baseline;
@@ -1670,6 +1652,101 @@ fn extract_xhtml_paragraphs(xhtml: &str) -> (Option<String>, Vec<String>) {
     (heading, paragraphs)
 }
 
+/// Turns one page of extracted PDF text (one line per text line) into
+/// paragraphs: words broken across lines are joined again, and a paragraph
+/// ends at a blank line, at a short line that ends a sentence, or at a very
+/// short line (a heading, a page number).
+fn pdf_page_paragraphs(text: &str) -> Vec<String> {
+    let lines: Vec<String> = text.lines().map(normalize_whitespace).collect();
+    let mut lengths: Vec<usize> = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .filter(|&n| n > 20)
+        .collect();
+    lengths.sort_unstable();
+    let typical = lengths.get(lengths.len() / 2).copied().unwrap_or(60) as f32;
+
+    let mut paragraphs = Vec::new();
+    let mut current = String::new();
+    let flush = |current: &mut String, paragraphs: &mut Vec<String>| {
+        let p = normalize_whitespace(current);
+        if !p.is_empty() {
+            paragraphs.push(p);
+        }
+        current.clear();
+    };
+    for line in &lines {
+        if line.is_empty() {
+            flush(&mut current, &mut paragraphs);
+            continue;
+        }
+        let hyphen_break = current.ends_with('-')
+            && current
+                .chars()
+                .rev()
+                .nth(1)
+                .is_some_and(|c| c.is_lowercase())
+            && line.chars().next().is_some_and(|c| c.is_lowercase());
+        if current.ends_with('\u{ad}') || hyphen_break {
+            current.pop();
+        } else if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(line);
+        let len = line.chars().count() as f32;
+        let ends_sentence = line.ends_with(['.', '?', '!', ':', '"', '\u{201d}']);
+        let broken_word = line.ends_with(['-', '\u{ad}']);
+        if !broken_word && (len < typical * 0.6 || (ends_sentence && len < typical * 0.85)) {
+            flush(&mut current, &mut paragraphs);
+        }
+    }
+    flush(&mut current, &mut paragraphs);
+    // Soft hyphens left inside a line only hide where a word may break.
+    paragraphs
+        .into_iter()
+        .map(|p| {
+            let p = p.replace("\u{ad} ", "").replace('\u{ad}', "");
+            join_broken_words(&fold_ocr_symbols(&p))
+        })
+        .collect()
+}
+
+/// OCR text layers often contain fullwidth punctuation (`，` `：`) and `〇`
+/// for a misread `o`; Ruelle's reading fonts have no glyphs for them.
+fn fold_ocr_symbols(p: &str) -> String {
+    p.chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            '\u{3007}' => 'o',
+            _ => c,
+        })
+        .collect()
+}
+
+/// `phenomenolo- gist` → `phenomenologist`: a hyphen between lowercase
+/// letters followed by a space is a line break, not a real hyphen (those have
+/// no space: `Merleau-Ponty`, `self-efficacy`).
+fn join_broken_words(p: &str) -> String {
+    let chars: Vec<char> = p.chars().collect();
+    let mut out = String::with_capacity(p.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '-'
+            && i > 0
+            && chars[i - 1].is_lowercase()
+            && chars.get(i + 1) == Some(&' ')
+            && chars.get(i + 2).is_some_and(|c| c.is_lowercase())
+        {
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn drop_pdf_images(
     id: (u32, u16),
     object: &mut lopdf::Object,
@@ -1898,6 +1975,40 @@ mod tests {
         let anchor = parsed.build_anchor(0, 0, 0, 19);
         assert_eq!(anchor.source_anchor_kind, SourceAnchorKind::PdfPage);
         assert_eq!(anchor.source_anchor_value.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_long_pdf_page_flows_over_several_screens_without_losing_text() {
+        let para = "Resonance is not an echo but a responsive relationship. ".repeat(12);
+        let mut doc =
+            BookDocument::from_paragraphs("Rosa", "Hartmut Rosa", "Page 1", vec![para; 8]);
+        doc.format = BookFormat::Pdf;
+        doc.chapters.push(Chapter {
+            index: 1,
+            spine_index: 1,
+            title: "Page 2".into(),
+            href: "page-2".into(),
+            paragraphs: vec!["Short second page.".into()],
+        });
+        let pages = Paginator::paginate(&doc, 1072, 1448, &TypographySettings::default());
+        let first: Vec<_> = pages.iter().filter(|p| p.chapter_index == 0).collect();
+        assert!(first.len() > 1, "page 1 needs more than one screen");
+        assert!(first.iter().all(|p| p.locator == "pdf:page:1"));
+        let shown: usize = first
+            .iter()
+            .flat_map(|p| &p.paragraphs)
+            .map(|p| p.text.split_whitespace().count())
+            .sum();
+        let source: usize = doc.chapters[0]
+            .paragraphs
+            .iter()
+            .map(|p| p.split_whitespace().count())
+            .sum();
+        assert_eq!(
+            shown, source,
+            "every word of the PDF page is on some screen"
+        );
+        assert_eq!(pages.last().unwrap().locator, "pdf:page:2");
     }
 
     #[test]
@@ -2239,5 +2350,43 @@ mod pagination_fit_tests {
             false,
         );
         assert_eq!(extract_epub_cover(&nocover), None);
+    }
+}
+#[cfg(test)]
+mod pdf_paragraph_tests {
+    use super::pdf_page_paragraphs;
+
+    #[test]
+    fn pdf_ocr_symbols_fold_to_ascii() {
+        assert_eq!(
+            pdf_page_paragraphs(
+                "a state \u{3007}f alienation\u{FF0C} then\u{FF1A} more text here.\n"
+            ),
+            vec!["a state of alienation, then: more text here."]
+        );
+    }
+
+    #[test]
+    fn pdf_lines_become_paragraphs_with_broken_words_joined() {
+        let page = "The World as a Point of Aggression\n\
+I\n\
+The starting point for my reflections is the insight that\n\
+human beings are always already situated in a world, as the\n\
+French phenomenolo-\n\
+gist Maurice Merleau-Ponty puts it. Resonance means react\u{ad}\n\
+ing to the impulse that calls us.\n\
+A second paragraph starts here and runs over the full width\n\
+of the line until it ends.\n";
+        assert_eq!(
+            pdf_page_paragraphs(page),
+            vec![
+                "The World as a Point of Aggression",
+                "I",
+                "The starting point for my reflections is the insight that human beings are \
+always already situated in a world, as the French phenomenologist Maurice \
+Merleau-Ponty puts it. Resonance means reacting to the impulse that calls us.",
+                "A second paragraph starts here and runs over the full width of the line until it ends.",
+            ]
+        );
     }
 }
