@@ -62,6 +62,50 @@ fn heartbeat(alive_for_secs: u64) {
     let _ = std::fs::write(HEARTBEAT_PATH, (now + alive_for_secs).to_string());
 }
 
+/// Longest wait for the pre-sleep progress sync. Wi-Fi and Nostos can be slow
+/// or down; the Kobo must still sleep.
+const PRE_SLEEP_SYNC_LIMIT: Duration = Duration::from_secs(15);
+/// Suspend attempts before the shell gives up and stays awake.
+const SUSPEND_ATTEMPTS: u32 = 3;
+/// Pause between refused suspend attempts.
+const SUSPEND_RETRY_DELAY: Duration = Duration::from_secs(3);
+
+/// Pushes reading progress before sleep, waiting at most `limit`. A sync that
+/// takes longer keeps running in ruelled; the shell does not wait for it.
+fn pre_sleep_sync(socket: &Path, limit: Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let socket = socket.to_path_buf();
+    thread::spawn(move || {
+        let _ = tx.send(send_daemon_ipc(
+            &socket,
+            &DaemonRequest::SyncNow {
+                reason: SyncReason::PreSleep,
+            },
+        ));
+    });
+    if rx.recv_timeout(limit).is_err() {
+        eprintln!("ruelle-shell: pre-sleep sync still running after {limit:?}; sleeping anyway");
+    }
+}
+
+/// Waits up to `delay`, returning true as soon as the power button is pressed
+/// or the cover is opened.
+fn wake_requested(input: &mut KoboInput, delay: Duration) -> bool {
+    let deadline = std::time::Instant::now() + delay;
+    while std::time::Instant::now() < deadline {
+        if input.poll_events().into_iter().any(|ev| {
+            matches!(
+                ev,
+                InputEvent::ButtonPress(HardwareButton::Power) | InputEvent::CoverOpened
+            )
+        }) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
 fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonResponse, String> {
     // Long blocking daemon calls are not hangs.
     heartbeat(match req {
@@ -176,20 +220,45 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
         for ev in events {
             match ev {
                 InputEvent::CoverClosed | InputEvent::ButtonPress(HardwareButton::Power) => {
+                    // Show the sleep screen and turn the light off first, so
+                    // the button answers at once whatever the sync does.
+                    shell.render_sleep_screen(&mut display);
+                    controls.set_frontlight(0, 0);
                     if shell.state.auto_sync_progress && shell.state.nostos_connected {
-                        let _ = send_daemon_ipc(
-                            &socket_path,
-                            &DaemonRequest::SyncNow {
-                                reason: SyncReason::PreSleep,
-                            },
-                        );
+                        pre_sleep_sync(&socket_path, PRE_SLEEP_SYNC_LIMIT);
                     }
                     let _ = shell.state.store.checkpoint_and_integrity_check();
-                    shell.render_sleep_screen(&mut display);
+                    // Presses made while the sleep screen was being prepared
+                    // must not wake the Kobo again or put it back to sleep.
+                    let _ = input.poll_events();
                     heartbeat(30 * 24 * 3600); // asleep is not hung
-                    controls.suspend();
+                    let mut slept = false;
+                    for attempt in 1..=SUSPEND_ATTEMPTS {
+                        match controls.suspend() {
+                            Ok(()) => {
+                                slept = true;
+                                break;
+                            }
+                            Err(e) => {
+                                eprintln!("ruelle-shell: {e} (attempt {attempt})");
+                                // A press while retrying means the reader wants
+                                // the Kobo awake: stop trying.
+                                if wake_requested(&mut input, SUSPEND_RETRY_DELAY) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     heartbeat(120);
-                    // Woke up from suspend-to-RAM: refresh battery & redraw active screen
+                    if slept {
+                        // The press that woke the Kobo is still queued; drop it
+                        // so it does not start another sleep.
+                        thread::sleep(Duration::from_millis(300));
+                        let _ = input.poll_events();
+                    }
+                    // Awake again: light, battery and the active screen.
+                    controls
+                        .set_frontlight(shell.state.frontlight_percent, shell.state.warmth_percent);
                     shell.state.battery_percent = controls.battery_percent();
                     shell.render(&mut display, RefreshMode::Full);
                 }
