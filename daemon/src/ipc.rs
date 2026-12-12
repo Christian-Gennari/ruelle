@@ -22,6 +22,7 @@ fn ok_response(message: impl Into<String>) -> DaemonResponse {
         sync: None,
         sync_progress: None,
         wifi_networks: Vec::new(),
+        update: None,
     }
 }
 
@@ -48,6 +49,7 @@ pub fn handle_request<R: RadioGate>(
                 sync: None,
                 sync_progress: client.current_progress(),
                 wifi_networks: Vec::new(),
+                update: None,
             }
         }
         DaemonRequest::CancelSync => {
@@ -65,6 +67,7 @@ pub fn handle_request<R: RadioGate>(
                 sync: None,
                 sync_progress: None,
                 wifi_networks: Vec::new(),
+                update: None,
             },
             Err(e) => DaemonResponse::Error {
                 message: e.to_string(),
@@ -87,6 +90,7 @@ pub fn handle_request<R: RadioGate>(
                     sync: None,
                     sync_progress: None,
                     wifi_networks: Vec::new(),
+                    update: None,
                 },
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
@@ -109,6 +113,7 @@ pub fn handle_request<R: RadioGate>(
                     sync: Some(summary),
                     sync_progress: None,
                     wifi_networks: Vec::new(),
+                    update: None,
                 }
             }
             Err(e) => DaemonResponse::Error {
@@ -159,6 +164,36 @@ pub fn handle_request<R: RadioGate>(
             )),
             Err(message) => DaemonResponse::Error { message },
         },
+        DaemonRequest::CheckUpdate => {
+            match crate::update::check(radio, env!("CARGO_PKG_VERSION")) {
+                Ok(info) => {
+                    let message = if info.available {
+                        format!("Ruelle {} available", info.latest)
+                    } else {
+                        "Ruelle is up to date".to_string()
+                    };
+                    DaemonResponse::Ok {
+                        message,
+                        pair: None,
+                        pair_poll: None,
+                        sync: None,
+                        sync_progress: None,
+                        wifi_networks: Vec::new(),
+                        update: Some(info),
+                    }
+                }
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::InstallUpdate { version } => match crate::update::install(
+            radio,
+            &paths.data_dir,
+            env!("CARGO_PKG_VERSION"),
+            &version,
+        ) {
+            Ok(message) => ok_response(message),
+            Err(message) => DaemonResponse::Error { message },
+        },
         DaemonRequest::RevertToNickel => match boot::request_revert(&paths.data_dir) {
             Ok(()) => {
                 ok_response("Ruelle takeover disabled; stock Kobo Nickel will start on next boot.")
@@ -177,6 +212,7 @@ pub fn handle_request<R: RadioGate>(
                 sync: None,
                 sync_progress: None,
                 wifi_networks: nets,
+                update: None,
             },
             Err(message) => DaemonResponse::Error { message },
         },
@@ -192,6 +228,7 @@ pub fn handle_request<R: RadioGate>(
                 sync: None,
                 sync_progress: None,
                 wifi_networks: nets,
+                update: None,
             },
             Err(message) => DaemonResponse::Error { message },
         },
@@ -206,6 +243,7 @@ pub fn handle_request<R: RadioGate>(
                         sync: None,
                         sync_progress: None,
                         wifi_networks: saved,
+                        update: None,
                     }
                 }
                 Err(message) => DaemonResponse::Error { message },
@@ -300,6 +338,7 @@ pub fn serve_loop<R: RadioGate + Send + 'static>(
                     sync: None,
                     sync_progress: progress,
                     wifi_networks: Vec::new(),
+                    update: None,
                 };
                 let _ = write_response(&mut stream, &resp);
             }

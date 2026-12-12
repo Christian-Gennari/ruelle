@@ -231,6 +231,68 @@ fn boot_shim_restarts_device_when_shell_requests_restart() {
     );
 }
 
+/// After an in-app update the shell exits 4: the shim must start the new
+/// shim from storage (which runs the new shell) without restarting the Kobo.
+#[test]
+fn boot_shim_relaunches_new_files_after_an_in_app_update() {
+    let dir = tempdir().unwrap();
+    let ruelle_dir = dir.path().join("ruelle");
+    let bin_dir = ruelle_dir.join("bin");
+    let scripts_dir = ruelle_dir.join("scripts");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&scripts_dir).unwrap();
+    fs::create_dir_all(dir.path().join("Books")).unwrap();
+    fs::write(ruelle_dir.join("enabled"), "1\n").unwrap();
+    // The "installed" shim is the real one; the relaunched run finds a new
+    // shell that records itself and returns to Nickel.
+    fs::copy(
+        repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh"),
+        scripts_dir.join("ruelle-boot.sh"),
+    )
+    .unwrap();
+    let runs = dir.path().join("runs.log");
+    let shell_bin = bin_dir.join("ruelle-shell");
+    fs::write(
+        &shell_bin,
+        format!(
+            "#!/bin/sh\nif [ -f \"{runs}\" ]; then echo new >> \"{runs}\"; rm -f \"$RUELLE_DIR/enabled\"; exit 0; fi\necho old >> \"{runs}\"\nexit 4\n",
+            runs = runs.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shell_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let reboot_log = dir.path().join("reboot.log");
+    let reboot_stub = dir.path().join("fake-reboot.sh");
+    fs::write(
+        &reboot_stub,
+        format!("#!/bin/sh\necho reboot >> \"{}\"\n", reboot_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&reboot_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let status = Command::new("sh")
+        .arg(repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh"))
+        .env("RUELLE_DIR", &ruelle_dir)
+        .env("RUELLE_BIN_DIR", &bin_dir)
+        .env("RUELLE_SCRIPTS_DIR", &scripts_dir)
+        .env("RUELLE_BOOKS_DIR", dir.path().join("Books"))
+        .env("RUELLE_SOCKET_PATH", dir.path().join("ruelled.sock"))
+        .env("RUELLE_REBOOT_CMD", &reboot_stub)
+        .status()
+        .expect("run ruelle-boot.sh");
+
+    assert!(status.success());
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "old\nnew\n");
+    assert!(
+        !reboot_log.exists(),
+        "an in-app update never restarts the Kobo"
+    );
+    assert!(
+        !ruelle_dir.join("crash-log").exists(),
+        "a relaunch is not a crash"
+    );
+}
+
 fn shim_fixture(shell_script: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let dir = tempdir().unwrap();
     let ruelle_dir = dir.path().join("ruelle");

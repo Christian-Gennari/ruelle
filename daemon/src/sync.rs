@@ -140,12 +140,12 @@ impl RadioGate for NoopRadioGate {
 
 /// RAII guard guaranteeing `RadioGate::power_off()` runs whenever a sync
 /// session exits (normal return or error).
-struct RadioGuard<'a, R: RadioGate> {
+pub(crate) struct RadioGuard<'a, R: RadioGate> {
     gate: &'a mut R,
 }
 
 impl<'a, R: RadioGate> RadioGuard<'a, R> {
-    fn acquire(gate: &'a mut R) -> Result<Self> {
+    pub(crate) fn acquire(gate: &'a mut R) -> Result<Self> {
         gate.power_on().map_err(SyncError::Radio)?;
         Ok(Self { gate })
     }

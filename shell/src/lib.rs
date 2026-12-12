@@ -106,6 +106,8 @@ pub enum Action {
     WarmthDelta(i8),
     ExportMarkdown,
     ConnectUsb,
+    CheckForUpdate,
+    InstallUpdate,
     ReindexBooks,
     TogglePairUrlEdit,
     StartPair,
@@ -204,6 +206,10 @@ pub enum ShellSignal {
         book_id: String,
     },
     RequestUsbConnect,
+    RequestCheckUpdate,
+    RequestInstallUpdate {
+        version: String,
+    },
     RequestReindexBooks,
     RequestExportMarkdown,
     RequestRevertToNickel,
@@ -1646,6 +1652,25 @@ impl Shell {
                     .set_status("Handing storage over to USB — eject safely on your computer…");
                 self.pending_signals.push(ShellSignal::RequestUsbConnect);
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::CheckForUpdate => {
+                self.state.update_state = ruelle_core::UpdateState::Checking;
+                self.state.clear_status();
+                self.pending_signals.push(ShellSignal::RequestCheckUpdate);
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::InstallUpdate => {
+                if let ruelle_core::UpdateState::Available { version, .. } =
+                    self.state.update_state.clone()
+                {
+                    self.state.update_state = ruelle_core::UpdateState::Installing {
+                        version: version.clone(),
+                    };
+                    self.state.clear_status();
+                    self.pending_signals
+                        .push(ShellSignal::RequestInstallUpdate { version });
+                    self.render(display, RefreshMode::Partial);
+                }
             }
             Action::ReindexBooks => {
                 self.state
@@ -3266,5 +3291,44 @@ mod tests {
             .find(|b| b.id == "b-unread")
             .expect("unread row preserved");
         assert!(unread.needs_download);
+    }
+
+    #[test]
+    fn software_update_is_tappable_on_the_clara_and_installs_the_offered_version() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        let tap = |shell: &Shell, action: Action| {
+            let r = shell
+                .hit_zones
+                .iter()
+                .find(|z| z.action == action)
+                .unwrap_or_else(|| panic!("{action:?} on Settings"))
+                .rect;
+            assert!(r.y + r.height <= 1448, "control fits the Clara screen");
+            InputEvent::TouchUp {
+                x: (r.x + r.width / 2) as i32,
+                y: (r.y + r.height / 2) as i32,
+            }
+        };
+        let check = tap(&shell, Action::CheckForUpdate);
+        assert!(shell.handle_input(check, &mut display));
+        assert_eq!(shell.take_signals(), vec![ShellSignal::RequestCheckUpdate]);
+        assert_eq!(shell.state.update_state, ruelle_core::UpdateState::Checking);
+
+        shell.state.update_state = ruelle_core::UpdateState::Available {
+            version: "0.3.3".into(),
+            size_bytes: 9_400_000,
+        };
+        shell.apply_action(Action::OpenSettings, &mut display);
+        let install = tap(&shell, Action::InstallUpdate);
+        assert!(shell.handle_input(install, &mut display));
+        assert_eq!(
+            shell.take_signals(),
+            vec![ShellSignal::RequestInstallUpdate {
+                version: "0.3.3".into()
+            }]
+        );
     }
 }

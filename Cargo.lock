@@ -282,6 +282,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -786,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "libc",
@@ -805,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-hil-tool"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "png",
@@ -814,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-platform"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "serde",
@@ -822,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -831,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-shell"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -847,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-sim"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "png",
  "ruelle-core",
@@ -858,15 +868,18 @@ dependencies = [
 
 [[package]]
 name = "ruelled"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
+ "flate2",
  "libc",
+ "ring",
  "ruelle-core",
  "ruelle-protocol",
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "ureq",
  "uuid",
@@ -1080,6 +1093,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]
