@@ -4287,30 +4287,75 @@ impl Shell {
             );
         }
 
-        // Colophon.
+        // Colophon: the installed version and the software update control
+        // (#89). It lives here, not in its own row, so Settings still fits
+        // the Clara's shorter screen.
         let bottom = self.content_bottom(m, h, false);
         let cy = bottom - m.px(28.0);
         if cy > y + m.px(28.0) {
+            use ruelle_core::UpdateState;
+            let (link, action) = match &self.state.update_state {
+                UpdateState::Idle => ("Check for update".to_string(), Some(Action::CheckForUpdate)),
+                UpdateState::Checking => ("Checking".to_string(), None),
+                UpdateState::UpToDate => ("Up to date".to_string(), Some(Action::CheckForUpdate)),
+                UpdateState::Available {
+                    version,
+                    size_bytes,
+                } => (
+                    format!(
+                        "Install {version} · {}",
+                        ruelle_core::format_bytes(*size_bytes)
+                    ),
+                    Some(Action::InstallUpdate),
+                ),
+                UpdateState::Installing { version } => (format!("Installing {version}"), None),
+                UpdateState::Failed => (
+                    "Update failed · Retry".to_string(),
+                    Some(Action::CheckForUpdate),
+                ),
+            };
             let text = format!("Ruelle {}", env!("CARGO_PKG_VERSION"));
             let cs = m.sp(26.0);
             let tw = measure_text(&self.fonts.serif_italic, &text, cs);
+            let lw = measure_text(&self.fonts.sans_bold, &link, m.sp(24.0));
+            let gap = m.px(28.0);
             let gh = m.px(26.0);
-            let total = gh * 0.91 + m.px(16.0) + tw;
+            let total = gh * 0.91 + m.px(16.0) + tw + gap + lw;
             let sx = w / 2.0 - total / 2.0;
             if is_color {
                 self.brand_glyph(pixmap, sx + gh * 0.455, cy - gh, gh, true);
             } else {
                 draw_ruelle_glyph(pixmap, sx, cy - gh, gh, ink::muted());
             }
+            let tx = sx + gh * 0.91 + m.px(16.0);
             draw_text(
                 pixmap,
                 &self.fonts.serif_italic,
                 &text,
                 cs,
-                sx + gh * 0.91 + m.px(16.0),
+                tx,
                 cy,
                 ink::muted(),
             );
+            let lx = tx + tw + gap;
+            if action.is_some() {
+                self.text_link(pixmap, m, &link, lx, cy);
+            } else {
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &link,
+                    m.sp(24.0),
+                    lx,
+                    cy,
+                    ink::muted(),
+                );
+            }
+            if let Some(action) = action {
+                // A tall target: the whole colophon line.
+                let hit_h = m.px(72.0);
+                self.register_hit(margin, cy - hit_h + m.px(20.0), max_w, hit_h, action);
+            }
         }
     }
 

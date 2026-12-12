@@ -10,6 +10,9 @@
 #      and returns immediately so stock Kobo Nickel boots normally.
 #   4. If the user selects Settings -> Return to Kobo Nickel, ruelle-shell exits 0
 #      after removing `enabled`; this shim stops ruelled and hands off to Nickel.
+#   6. If ruelle-shell exits 4 (an in-app update installed new files), this
+#      shim stops ruelled and execs the new shim from storage, without
+#      restarting the Kobo.
 #   5. If ruelle-shell exits 3 (restart requested, e.g. a KoboRoot.tgz update was
 #      copied over USB), this shim stops ruelled, syncs, and restarts the Kobo.
 #      BusyBox init ignores `reboot` while rcS is still running this shim, so the
@@ -96,9 +99,11 @@ seal_onboard() {
   [ "$RUELLE_DIR" = "/mnt/onboard/.adds/ruelle" ] || return 0
   cd / 2>/dev/null || true
   sync
-  mount -o remount,ro "$ONBOARD_MOUNT" 2>/dev/null && return 0
-  umount "$ONBOARD_MOUNT" 2>/dev/null && return 0
-  return 1
+  mount -o remount,ro "$ONBOARD_MOUNT" 2>/dev/null || umount "$ONBOARD_MOUNT" 2>/dev/null || true
+  # Trust /proc/mounts, not the exit codes: sealed means unmounted or ro.
+  awk -v mp="$ONBOARD_MOUNT" '
+    $2 == mp { mounted = 1; n = split($4, o, ","); for (i = 1; i <= n; i++) if (o[i] == "ro") ro = 1 }
+    END { exit !(!mounted || ro) }' /proc/mounts
 }
 
 unseal_onboard() {
@@ -254,6 +259,22 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
       flush_logs_to_onboard
     fi
     break
+  fi
+
+  # Relaunch requested (an in-app update installed new Ruelle files, #89):
+  # stop services and start the new boot shim from storage, which stages the
+  # new binaries and scripts. The Kobo itself does not restart, so the
+  # storage partition stays mounted and is never left dirty.
+  if [ "$status" -eq 4 ]; then
+    cleanup_daemon
+    sync
+    NEW_SHIM="$SCRIPTS_DIR/ruelle-boot.sh"
+    if [ -f "$NEW_SHIM" ]; then
+      echo "$(date) relaunching after an update" >> "$RUN_LOG_DIR/shell.log"
+      flush_logs_to_onboard
+      exec /bin/sh "$NEW_SHIM"
+    fi
+    continue
   fi
 
   # Non-zero exit -> evaluate crash-loop guard

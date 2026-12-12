@@ -110,6 +110,13 @@ fn run() -> Result<(), String> {
     // 9. Settings screen (Nostos pairing, Auto-progress sync, Frontlight, Sleep, Storage, USB, Export, Revert)
     shell.apply_action(Action::OpenSettings, &mut display);
     display.save_png(&out_dir.join("10-settings.png"))?;
+    shell.state.update_state = ruelle_core::UpdateState::Available {
+        version: "0.3.3".into(),
+        size_bytes: 9_400_000,
+    };
+    shell.render(&mut display, RefreshMode::Partial);
+    display.save_png(&out_dir.join("22-settings-update.png"))?;
+    shell.state.update_state = ruelle_core::UpdateState::Idle;
 
     // 9a. Storage manager (Settings -> Storage)
     shell.apply_action(Action::OpenStorage, &mut display);

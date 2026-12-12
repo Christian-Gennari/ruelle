@@ -11,10 +11,12 @@ set -eu
 
 ACTION="${1:-session}"
 MOUNT_POINT="${RUELLE_ONBOARD_MOUNT:-/mnt/onboard}"
+PROC_MOUNTS="${RUELLE_PROC_MOUNTS:-/proc/mounts}"
+DRIVERS_DIR="${RUELLE_DRIVERS_DIR:-/drivers}"
 if [ -n "${RUELLE_ONBOARD_DEV:-}" ]; then
   BLOCK_DEV="$RUELLE_ONBOARD_DEV"
 else
-  BLOCK_DEV="$(awk -v mp="$MOUNT_POINT" '$2 == mp { print $1; exit }' /proc/mounts 2>/dev/null || true)"
+  BLOCK_DEV="$(awk -v mp="$MOUNT_POINT" '$2 == mp { print $1; exit }' "$PROC_MOUNTS" 2>/dev/null || true)"
   if [ -z "$BLOCK_DEV" ]; then
     if [ "${PLATFORM:-}" = "mt8113t-ntx" ] || [ -b /dev/mmcblk0p12 ]; then
       BLOCK_DEV="/dev/mmcblk0p12"
@@ -57,23 +59,36 @@ find_existing_lun() {
   return 1
 }
 
+# True while the mount point, or the storage partition anywhere, is mounted.
+# Reads /proc/mounts directly: Kobo BusyBox builds do not all have
+# `mountpoint`, and a missing applet must never read as "not mounted".
+onboard_mounted() {
+  awk -v mp="$MOUNT_POINT" -v dev="$BLOCK_DEV" \
+    '$2 == mp || $1 == dev { found = 1 } END { exit !found }' "$PROC_MOUNTS"
+}
+
 unmount_and_bind() {
   sync
   # Never lazy-unmount (umount -l): the kernel would keep writing the FAT
   # while the computer writes the same partition, which damages it, and a
   # Kobo that finds damaged storage at boot formats it. Refuse instead.
-  if mountpoint -q "$MOUNT_POINT" 2>/dev/null; then
+  if onboard_mounted; then
     if ! umount "$MOUNT_POINT"; then
       echo "storage is busy; not sharing it with the computer" >&2
       fuser -m "$MOUNT_POINT" >&2 2>/dev/null || true
       return 1
     fi
   fi
+  # Share the partition only when the Kobo has really let go of it.
+  if onboard_mounted; then
+    echo "storage is still mounted; not sharing it with the computer" >&2
+    return 1
+  fi
 
   # 1. Legacy i.MX6 / Sunxi Kobo USB mass storage module
   for ko in \
-    "/drivers/${PLATFORM:-}/usb/gadget/g_file_storage.ko" \
-    "/drivers/${PLATFORM:-}/usb/gadget/g_mass_storage.ko"; do
+    "$DRIVERS_DIR/${PLATFORM:-}/usb/gadget/g_file_storage.ko" \
+    "$DRIVERS_DIR/${PLATFORM:-}/usb/gadget/g_mass_storage.ko"; do
     if [ -f "$ko" ]; then
       insmod "$ko" file="$BLOCK_DEV" stall=0 removable=1 idVendor=0x2237 idProduct=0x4234 || true
       return 0
@@ -185,7 +200,7 @@ unbind_and_remount() {
   fi
 
   mkdir -p "$MOUNT_POINT"
-  if ! mountpoint -q "$MOUNT_POINT" 2>/dev/null; then
+  if ! onboard_mounted; then
     mount -t vfat -o noatime,nodiratime,shortname=mixed,utf8 "$BLOCK_DEV" "$MOUNT_POINT" || \
       mount "$BLOCK_DEV" "$MOUNT_POINT"
   fi

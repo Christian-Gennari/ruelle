@@ -39,6 +39,23 @@ pub enum Screen {
     Wifi,
 }
 
+/// In-app Ruelle update state shown in Settings (#89).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        size_bytes: u64,
+    },
+    Installing {
+        version: String,
+    },
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WifiEditField {
     #[default]
@@ -622,6 +639,7 @@ pub struct AppState {
     pub pair_status: Option<String>,
     pub pair_editing_url: bool,
     pub wifi_networks: Vec<WifiNetworkDto>,
+    pub update_state: UpdateState,
     pub wifi_ssid_draft: String,
     pub wifi_password_draft: String,
     pub wifi_editing: WifiEditField,
@@ -810,6 +828,7 @@ impl AppState {
             pair_status: None,
             pair_editing_url: false,
             wifi_networks: Vec::new(),
+            update_state: UpdateState::Idle,
             wifi_ssid_draft: String::new(),
             wifi_password_draft: String::new(),
             wifi_editing: WifiEditField::None,
@@ -1198,6 +1217,7 @@ impl AppState {
             pair_status: None,
             pair_editing_url: false,
             wifi_networks: Vec::new(),
+            update_state: UpdateState::Idle,
             wifi_ssid_draft: String::new(),
             wifi_password_draft: String::new(),
             wifi_editing: WifiEditField::None,

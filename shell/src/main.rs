@@ -116,7 +116,9 @@ fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonRespon
         | DaemonRequest::StartPair { .. }
         | DaemonRequest::PollPair { .. }
         | DaemonRequest::ExportMarkdown { .. }
-        | DaemonRequest::ReindexBooks => 30 * 60,
+        | DaemonRequest::ReindexBooks
+        | DaemonRequest::CheckUpdate
+        | DaemonRequest::InstallUpdate { .. } => 30 * 60,
         _ => 5 * 60,
     });
     let mut stream =
@@ -142,6 +144,9 @@ fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonRespon
 /// boot shim performs the restart itself (stock rcS then installs any
 /// `.kobo/KoboRoot.tgz` update, exactly as after a Nickel USB session).
 const EXIT_RESTART: i32 = 3;
+/// Exit code that asks `ruelle-boot.sh` to start the freshly installed Ruelle
+/// (in-app update, #89) without restarting the Kobo.
+const EXIT_RELAUNCH: i32 = 4;
 const KOBO_UPDATE_PACKAGE: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
 
 enum KoboExit {
@@ -149,6 +154,8 @@ enum KoboExit {
     Normal,
     /// Restart the device (e.g. to install a KoboRoot.tgz update).
     Restart,
+    /// Start the newly installed Ruelle without restarting the Kobo.
+    Relaunch,
 }
 
 fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, String> {
@@ -570,6 +577,56 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                     }
                                     shell.render(&mut display, RefreshMode::Partial);
                                 }
+                                ShellSignal::RequestCheckUpdate => {
+                                    use ruelle_core::UpdateState;
+                                    match send_daemon_ipc(&socket_path, &DaemonRequest::CheckUpdate)
+                                    {
+                                        Ok(DaemonResponse::Ok {
+                                            update: Some(info), ..
+                                        }) => {
+                                            shell.state.update_state = if info.available {
+                                                UpdateState::Available {
+                                                    version: info.latest,
+                                                    size_bytes: info.size_bytes,
+                                                }
+                                            } else {
+                                                UpdateState::UpToDate
+                                            };
+                                        }
+                                        Ok(DaemonResponse::Ok { message, .. })
+                                        | Ok(DaemonResponse::Error { message }) => {
+                                            shell.state.update_state = UpdateState::Failed;
+                                            shell.state.set_status(message);
+                                        }
+                                        Err(e) => {
+                                            shell.state.update_state = UpdateState::Failed;
+                                            shell.state.set_status(e);
+                                        }
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                ShellSignal::RequestInstallUpdate { version } => {
+                                    use ruelle_core::UpdateState;
+                                    match send_daemon_ipc(
+                                        &socket_path,
+                                        &DaemonRequest::InstallUpdate { version },
+                                    ) {
+                                        Ok(DaemonResponse::Ok { .. }) => {
+                                            let _ =
+                                                shell.state.store.checkpoint_and_integrity_check();
+                                            return Ok(KoboExit::Relaunch);
+                                        }
+                                        Ok(DaemonResponse::Error { message }) => {
+                                            shell.state.update_state = UpdateState::Failed;
+                                            shell.state.set_status(message);
+                                        }
+                                        Err(e) => {
+                                            shell.state.update_state = UpdateState::Failed;
+                                            shell.state.set_status(e);
+                                        }
+                                    }
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
                                 ShellSignal::RequestReindexBooks => {
                                     match send_daemon_ipc(
                                         &socket_path,
@@ -746,6 +803,7 @@ fn main() {
         match run_kobo_loop(db, sock) {
             Ok(KoboExit::Normal) => {}
             Ok(KoboExit::Restart) => std::process::exit(EXIT_RESTART),
+            Ok(KoboExit::Relaunch) => std::process::exit(EXIT_RELAUNCH),
             Err(e) => {
                 eprintln!("ruelle-shell fatal: {e}");
                 std::process::exit(1);

@@ -431,6 +431,21 @@ pub enum DaemonRequest {
         ssid: String,
         password: String,
     },
+    /// Ask the Ruelle website whether a newer Ruelle exists (explicit tap).
+    CheckUpdate,
+    /// Download, verify and install this Ruelle version (explicit tap).
+    InstallUpdate {
+        version: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInfoDto {
+    pub current: String,
+    pub latest: String,
+    pub available: bool,
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,6 +491,8 @@ pub enum DaemonResponse {
         sync_progress: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         wifi_networks: Vec<WifiNetworkDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update: Option<UpdateInfoDto>,
     },
     Error {
         message: String,
