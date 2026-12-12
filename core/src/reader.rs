@@ -72,14 +72,25 @@ pub enum Typeface {
     Sans,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FooterProgressMode {
+    #[default]
+    Book,
+    Chapter,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TypographySettings {
     pub font_size_px: f32,
     pub line_height: f32,
     pub margin_px: u32,
     pub typeface: Typeface,
+    /// Pages between full e-ink flashes. `0` means only on chapter boundaries.
     pub full_refresh_interval: u32,
     pub night_mode: bool,
+    pub footer_progress: FooterProgressMode,
 }
 
 impl Default for TypographySettings {
@@ -92,6 +103,7 @@ impl Default for TypographySettings {
             typeface: Typeface::Serif,
             full_refresh_interval: 6,
             night_mode: false,
+            footer_progress: FooterProgressMode::Book,
         }
     }
 }
@@ -109,6 +121,7 @@ impl TypographySettings {
             typeface: self.typeface,
             full_refresh_interval: self.full_refresh_interval,
             night_mode: self.night_mode,
+            footer_progress: self.footer_progress,
         }
     }
 
@@ -137,6 +150,59 @@ impl TypographySettings {
             1.30
         };
     }
+
+    pub fn toggle_footer_progress(&mut self) {
+        self.footer_progress = match self.footer_progress {
+            FooterProgressMode::Book => FooterProgressMode::Chapter,
+            FooterProgressMode::Chapter => FooterProgressMode::Book,
+        };
+    }
+
+    pub fn set_full_refresh_interval(&mut self, pages: u32) {
+        self.full_refresh_interval = pages;
+    }
+}
+
+/// Case-insensitive, accent-insensitive folding for search matching
+/// (e.g. `"Hölderlin"` and `"Holderlin"` both fold to `"holderlin"`).
+pub fn fold_for_search(input: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(input.len());
+    for c in input.nfd() {
+        if is_combining_mark(c) {
+            continue;
+        }
+        match c {
+            'ø' | 'Ø' => out.push('o'),
+            'ł' | 'Ł' => out.push('l'),
+            'đ' | 'Đ' | 'ð' | 'Ð' => out.push('d'),
+            'ß' => out.push_str("ss"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            'þ' | 'Þ' => out.push_str("th"),
+            _ => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +504,8 @@ pub struct AnchorSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageParagraph {
     pub paragraph_index: usize,
+    /// Character offset of `text` inside `chapter.paragraphs[paragraph_index]`.
+    pub start_char: usize,
     pub text: String,
 }
 
@@ -526,6 +594,7 @@ impl Paginator {
                     .enumerate()
                     .map(|(i, p)| PageParagraph {
                         paragraph_index: i,
+                        start_char: 0,
                         text: p.clone(),
                     })
                     .collect();
@@ -564,6 +633,8 @@ impl Paginator {
                     lines.push(String::new());
                 }
                 let mut rest: &[String] = &lines;
+                let mut para_chars: Option<Vec<char>> = None;
+                let mut char_cursor = 0usize;
                 while !rest.is_empty() {
                     let fit = if y > frame.last_baseline {
                         0
@@ -586,13 +657,17 @@ impl Paginator {
                         continue;
                     }
                     let (now, later) = rest.split_at(take);
+                    let whole = later.is_empty() && now.len() == lines.len();
+                    let chunk_text = if whole { para.clone() } else { now.join(" ") };
+                    let start_char = if whole { 0 } else { char_cursor };
+                    if !whole && !later.is_empty() {
+                        let chars = para_chars.get_or_insert_with(|| para.chars().collect());
+                        char_cursor = advance_para_char_offset(chars, char_cursor, &chunk_text);
+                    }
                     cur.push(PageParagraph {
                         paragraph_index: p_idx,
-                        text: if later.is_empty() && now.len() == lines.len() {
-                            para.clone()
-                        } else {
-                            now.join(" ")
-                        },
+                        start_char,
+                        text: chunk_text,
                     });
                     rest = later;
                     if rest.is_empty() {
@@ -616,6 +691,270 @@ impl Paginator {
         }
         pages
     }
+}
+
+fn advance_para_char_offset(para_chars: &[char], from: usize, chunk: &str) -> usize {
+    let mut i = from;
+    let n = para_chars.len();
+    while i < n && para_chars[i].is_whitespace() {
+        i += 1;
+    }
+    for ch in chunk.chars() {
+        if ch.is_whitespace() {
+            while i < n && para_chars[i].is_whitespace() {
+                i += 1;
+            }
+        } else {
+            while i < n && para_chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i < n && para_chars[i] == ch {
+                i += 1;
+            }
+        }
+    }
+    while i < n && para_chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookSearchHit {
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub paragraph_index: usize,
+    pub char_offset: usize,
+    pub page_index: usize,
+    pub excerpt_before: String,
+    pub excerpt_match: String,
+    pub excerpt_after: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BookSearchResults {
+    pub query: String,
+    pub hits: Vec<BookSearchHit>,
+    pub total_hits: usize,
+}
+
+/// Fast, in-memory case- and accent-insensitive full-text search across an open
+/// book (`"Holderlin"` matches `"Hölderlin"`). Materializes up to `max_hits`
+/// excerpts while still counting `total_hits`.
+pub fn search_book(
+    doc: &BookDocument,
+    pages: &[RenderedPage],
+    query: &str,
+    max_hits: usize,
+) -> BookSearchResults {
+    let trimmed = query.trim();
+    let folded_query = fold_for_search(trimmed);
+    if folded_query.is_empty() {
+        return BookSearchResults::default();
+    }
+    let query_is_ascii = folded_query.is_ascii();
+    let mut results = BookSearchResults {
+        query: trimmed.to_string(),
+        hits: Vec::new(),
+        total_hits: 0,
+    };
+
+    let mut folded_buf = String::new();
+    let mut byte_spans: Vec<(usize, usize)> = Vec::new();
+    let mut page_cursor = 0usize;
+
+    for chapter in &doc.chapters {
+        for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
+            if para.is_empty() {
+                continue;
+            }
+            if para.is_ascii() {
+                if !query_is_ascii {
+                    continue;
+                }
+                folded_buf.clear();
+                folded_buf.push_str(para);
+                folded_buf.make_ascii_lowercase();
+                let mut pos = 0usize;
+                while let Some(rel) = folded_buf[pos..].find(&folded_query) {
+                    let start = pos + rel;
+                    let end = start + folded_query.len();
+                    results.total_hits += 1;
+                    if results.hits.len() < max_hits {
+                        let char_offset = start; // ASCII: bytes == chars
+                        let page_index = find_page_for_offset(
+                            pages,
+                            &mut page_cursor,
+                            chapter.index,
+                            p_idx,
+                            char_offset,
+                        );
+                        let (before, matched, after) = build_excerpt(para, start, end);
+                        results.hits.push(BookSearchHit {
+                            chapter_index: chapter.index,
+                            chapter_title: chapter.title.clone(),
+                            paragraph_index: p_idx,
+                            char_offset,
+                            page_index,
+                            excerpt_before: before,
+                            excerpt_match: matched,
+                            excerpt_after: after,
+                        });
+                    }
+                    pos = end.max(start + 1);
+                }
+            } else {
+                fold_with_byte_spans(para, &mut folded_buf, &mut byte_spans);
+                let mut pos = 0usize;
+                while let Some(rel) = folded_buf[pos..].find(&folded_query) {
+                    let start = pos + rel;
+                    let end = start + folded_query.len();
+                    results.total_hits += 1;
+                    if results.hits.len() < max_hits && start < byte_spans.len() && end > start {
+                        let orig_start = byte_spans[start].0;
+                        let orig_end = byte_spans[end - 1].1.min(para.len());
+                        let char_offset = para[..orig_start].chars().count();
+                        let page_index = find_page_for_offset(
+                            pages,
+                            &mut page_cursor,
+                            chapter.index,
+                            p_idx,
+                            char_offset,
+                        );
+                        let (before, matched, after) = build_excerpt(para, orig_start, orig_end);
+                        results.hits.push(BookSearchHit {
+                            chapter_index: chapter.index,
+                            chapter_title: chapter.title.clone(),
+                            paragraph_index: p_idx,
+                            char_offset,
+                            page_index,
+                            excerpt_before: before,
+                            excerpt_match: matched,
+                            excerpt_after: after,
+                        });
+                    }
+                    pos = end.max(start + 1);
+                }
+            }
+        }
+    }
+
+    results
+}
+
+fn fold_with_byte_spans(input: &str, out: &mut String, spans: &mut Vec<(usize, usize)>) {
+    use unicode_normalization::char::decompose_canonical;
+    out.clear();
+    spans.clear();
+    let mut push_piece = |s: &str, orig_start: usize, orig_end: usize| {
+        out.push_str(s);
+        for _ in 0..s.len() {
+            spans.push((orig_start, orig_end));
+        }
+    };
+    let mut tmp = [0u8; 4];
+    for (orig_start, ch) in input.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        decompose_canonical(ch, |c| {
+            if is_combining_mark(c) {
+                return;
+            }
+            match c {
+                'ø' | 'Ø' => push_piece("o", orig_start, orig_end),
+                'ł' | 'Ł' => push_piece("l", orig_start, orig_end),
+                'đ' | 'Đ' | 'ð' | 'Ð' => push_piece("d", orig_start, orig_end),
+                'ß' => push_piece("ss", orig_start, orig_end),
+                'æ' | 'Æ' => push_piece("ae", orig_start, orig_end),
+                'œ' | 'Œ' => push_piece("oe", orig_start, orig_end),
+                'þ' | 'Þ' => push_piece("th", orig_start, orig_end),
+                _ => {
+                    for lc in c.to_lowercase() {
+                        let enc = lc.encode_utf8(&mut tmp);
+                        push_piece(enc, orig_start, orig_end);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn find_page_for_offset(
+    pages: &[RenderedPage],
+    cursor: &mut usize,
+    chapter_idx: usize,
+    para_idx: usize,
+    char_offset: usize,
+) -> usize {
+    if pages.is_empty() {
+        return 0;
+    }
+    while *cursor + 1 < pages.len() && pages[*cursor].chapter_index < chapter_idx {
+        *cursor += 1;
+    }
+    let mut first_para_page: Option<usize> = None;
+    let mut best_page: Option<usize> = None;
+    let mut i = *cursor;
+    while i < pages.len() && pages[i].chapter_index == chapter_idx {
+        let mut saw_after = false;
+        for pp in &pages[i].paragraphs {
+            if pp.paragraph_index == para_idx {
+                if first_para_page.is_none() {
+                    first_para_page = Some(i);
+                }
+                if pp.start_char <= char_offset {
+                    best_page = Some(i);
+                }
+            } else if pp.paragraph_index > para_idx {
+                saw_after = true;
+                break;
+            }
+        }
+        if saw_after {
+            break;
+        }
+        i += 1;
+    }
+    if let Some(fp) = first_para_page {
+        *cursor = fp;
+    }
+    best_page.or(first_para_page).unwrap_or(*cursor)
+}
+
+fn build_excerpt(para: &str, orig_start: usize, orig_end: usize) -> (String, String, String) {
+    let before_slice = &para[..orig_start];
+    let matched = para[orig_start..orig_end].to_string();
+    let after_slice = &para[orig_end..];
+
+    const BEFORE_CHARS: usize = 42;
+    const AFTER_CHARS: usize = 72;
+
+    let before_chars: Vec<(usize, char)> = before_slice.char_indices().collect();
+    let before = if before_chars.len() > BEFORE_CHARS {
+        let cut_idx = before_chars[before_chars.len() - BEFORE_CHARS].0;
+        let tail = &before_slice[cut_idx..];
+        let trimmed = tail
+            .find(char::is_whitespace)
+            .map(|sp| tail[sp..].trim_start())
+            .unwrap_or(tail);
+        format!("…{trimmed}")
+    } else {
+        before_slice.to_string()
+    };
+
+    let after_chars: Vec<(usize, char)> = after_slice.char_indices().collect();
+    let after = if after_chars.len() > AFTER_CHARS {
+        let cut_idx = after_chars[AFTER_CHARS].0;
+        let head = &after_slice[..cut_idx];
+        let trimmed = head
+            .rfind(char::is_whitespace)
+            .map(|sp| head[..sp].trim_end())
+            .unwrap_or(head);
+        format!("{trimmed}…")
+    } else {
+        after_slice.to_string()
+    };
+
+    (before, matched, after)
 }
 
 fn epub_page_locator(spine_index: usize, paragraph_index: usize) -> String {
@@ -834,6 +1173,177 @@ fn record_spine_item(e: &quick_xml::events::BytesStart<'_>, spine: &mut Vec<Stri
             }
         }
     }
+}
+
+/// Lazily extract the embedded cover image bytes (JPEG or PNG) from an EPUB file
+/// for the sleep screen (#78). Returns `None` if the book is not an EPUB, has no
+/// cover image, or the image exceeds the safety cap.
+pub fn extract_epub_cover<P: AsRef<Path>>(path: P) -> Option<Vec<u8>> {
+    const MAX_COVER_BYTES: u64 = 8 * 1024 * 1024;
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let container_xml = read_zip_string(&mut archive, "META-INF/container.xml").ok()?;
+    let opf_path = parse_container_rootfile(&container_xml)?;
+    let opf_xml = read_zip_string(&mut archive, &opf_path).ok()?;
+    let opf_dir = Path::new(&opf_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let cover_href = find_opf_cover_href(&opf_xml)?;
+    let candidates = [
+        join_zip_path(&opf_dir, &cover_href),
+        join_zip_path(&opf_dir, &percent_decode_href(&cover_href)),
+    ];
+    for candidate in candidates {
+        let normalized = candidate.trim_start_matches('/');
+        if let Ok(mut entry) = archive.by_name(normalized) {
+            if entry.size() == 0 || entry.size() > MAX_COVER_BYTES {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(entry.size() as usize);
+            if entry
+                .by_ref()
+                .take(MAX_COVER_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes.len() as u64 <= MAX_COVER_BYTES
+            {
+                return Some(bytes);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn find_opf_cover_href(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut cover_meta_id: Option<String> = None;
+    let mut epub3_cover_href: Option<String> = None;
+    let mut image_items: Vec<(String, String, String)> = Vec::new();
+
+    let mut inspect_item = |e: &quick_xml::events::BytesStart<'_>| {
+        let mut id = None;
+        let mut href = None;
+        let mut media_type = None;
+        let mut properties = None;
+        for attr in e.attributes().flatten() {
+            let Ok(v) = attr.unescape_value() else {
+                continue;
+            };
+            match attr.key.as_ref() {
+                b"id" => id = Some(v.into_owned()),
+                b"href" => href = Some(v.into_owned()),
+                b"media-type" => media_type = Some(v.into_owned()),
+                b"properties" => properties = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let Some(href) = href else {
+            return;
+        };
+        let mt = media_type.unwrap_or_default().to_ascii_lowercase();
+        let is_raster = mt == "image/jpeg" || mt == "image/jpg" || mt == "image/png";
+        if is_raster
+            && properties
+                .as_deref()
+                .is_some_and(|p| p.split_whitespace().any(|tok| tok == "cover-image"))
+        {
+            epub3_cover_href = Some(href.clone());
+        }
+        if is_raster {
+            image_items.push((id.unwrap_or_default(), href, mt));
+        }
+    };
+
+    let mut inspect_meta = |e: &quick_xml::events::BytesStart<'_>| {
+        let mut name = None;
+        let mut content = None;
+        for attr in e.attributes().flatten() {
+            let Ok(v) = attr.unescape_value() else {
+                continue;
+            };
+            match attr.key.as_ref() {
+                b"name" => name = Some(v.into_owned()),
+                b"content" => content = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        if name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("cover"))
+        {
+            if let Some(c) = content {
+                if !c.is_empty() {
+                    cover_meta_id = Some(c);
+                }
+            }
+        }
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                if name == b"item" {
+                    inspect_item(&e);
+                } else if name == b"meta" {
+                    inspect_meta(&e);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if let Some(href) = epub3_cover_href {
+        return Some(href);
+    }
+    if let Some(ref meta_id) = cover_meta_id {
+        if let Some((_, href, _)) = image_items.iter().find(|(id, _, _)| id == meta_id) {
+            return Some(href.clone());
+        }
+    }
+    // Fallback: manifest image whose id or filename clearly denotes the cover.
+    image_items
+        .iter()
+        .find(|(id, href, _)| {
+            let id_l = id.to_ascii_lowercase();
+            let file_l = Path::new(href)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            id_l == "cover"
+                || id_l == "cover-image"
+                || id_l.contains("cover")
+                || file_l == "cover"
+                || file_l.contains("cover")
+        })
+        .map(|(_, href, _)| href.clone())
+}
+
+fn percent_decode_href(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_ncx_nav_points(xml: &str) -> Vec<(String, String)> {
@@ -1555,5 +2065,179 @@ mod pagination_fit_tests {
         }
         // 400 words / 3 per line = 134 lines -> spread over >= 14 pages.
         assert!(pages.len() >= 14, "{}", pages.len());
+    }
+
+    #[test]
+    fn search_book_matches_accents_case_insensitively_and_maps_split_pages() {
+        let long_para = format!(
+            "{} Friedrich Hölderlin wrote of quiet rivers and steep mountain paths. {}",
+            words(60, "intro"),
+            words(60, "outro")
+        );
+        let mut doc = BookDocument::from_paragraphs(
+            "Essays",
+            "Author",
+            "Chapter I",
+            vec!["Nothing to see on the first paragraph.".into(), long_para],
+        );
+        doc.chapters.push(Chapter {
+            index: 1,
+            spine_index: 1,
+            title: "Chapter II".into(),
+            href: "ch2.xhtml".into(),
+            paragraphs: vec!["Søren Kierkegaard and café conversations about HÖLDERLIN.".into()],
+        });
+        let typo = TypographySettings {
+            font_size_px: 10.0,
+            line_height: 1.0,
+            ..TypographySettings::default()
+        };
+        let frame = PageFrame {
+            first_baseline: 10.0,
+            last_baseline: 100.0,
+            paragraph_gap: 5.0,
+        };
+        let layout = Layout {
+            measure: &ThreeWords,
+            frame,
+        };
+        let pages = Paginator::paginate_with(&doc, 600, 800, &typo, Some(layout));
+
+        let res = search_book(&doc, &pages, "Holderlin", 50);
+        assert_eq!(res.total_hits, 2);
+        assert_eq!(res.hits.len(), 2);
+        assert_eq!(res.hits[0].excerpt_match, "Hölderlin");
+        assert_eq!(res.hits[0].chapter_title, "Chapter I");
+        // Split paragraph: "Hölderlin" is well past the first page of paragraph 1.
+        assert!(
+            res.hits[0].page_index >= 1,
+            "expected hit on later page of split paragraph, got {}",
+            res.hits[0].page_index
+        );
+        assert_eq!(res.hits[1].excerpt_match, "HÖLDERLIN");
+        assert_eq!(res.hits[1].chapter_title, "Chapter II");
+
+        let cafe = search_book(&doc, &pages, "cafe", 50);
+        assert_eq!(cafe.total_hits, 1);
+        assert_eq!(cafe.hits[0].excerpt_match, "café");
+
+        let soren = search_book(&doc, &pages, "soren", 50);
+        assert_eq!(soren.total_hits, 1);
+        assert_eq!(soren.hits[0].excerpt_match, "Søren");
+    }
+
+    #[test]
+    fn search_book_is_fast_on_three_megabyte_book() {
+        // ~3 MB synthetic War and Peace-sized text.
+        let chunk = "Prince Andrei looked up at the lofty infinite sky above Austerlitz and reflected on the vanity of earthly ambition while the smoke drifted quietly over the field. ";
+        let para = chunk.repeat(4); // ~660 bytes
+        let mut chapters = Vec::new();
+        for ch in 0..30 {
+            let mut paragraphs = Vec::with_capacity(160);
+            for p in 0..160 {
+                if ch == 15 && p == 80 {
+                    paragraphs.push(
+                        "Natasha stood by the window listening to Friedrich Hölderlin in the moonlight."
+                            .into(),
+                    );
+                } else {
+                    paragraphs.push(para.clone());
+                }
+            }
+            chapters.push(Chapter {
+                index: ch,
+                spine_index: ch,
+                title: format!("Book {}", ch + 1),
+                href: format!("ch{ch}.xhtml"),
+                paragraphs,
+            });
+        }
+        let total_bytes: usize = chapters
+            .iter()
+            .flat_map(|c| c.paragraphs.iter())
+            .map(String::len)
+            .sum();
+        assert!(total_bytes > 3_000_000, "expected >3MB, got {total_bytes}");
+        let doc = BookDocument {
+            title: "War and Peace".into(),
+            author: "Leo Tolstoy".into(),
+            format: BookFormat::Epub,
+            file_sha256: String::new(),
+            file_size: total_bytes as u64,
+            toc: Vec::new(),
+            chapters,
+        };
+        let start = std::time::Instant::now();
+        let res = search_book(&doc, &[], "Holderlin", 200);
+        let elapsed = start.elapsed();
+        assert_eq!(res.total_hits, 1);
+        assert_eq!(res.hits[0].chapter_index, 15);
+        assert!(
+            elapsed.as_secs_f32() < 1.0,
+            "3MB search took {:?}, must be < 1s",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn extract_epub_cover_supports_epub3_and_epub2_metadata() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Minimal valid 1x1 PNG bytes
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let write_epub = |path: &Path, opf: &str, include_image: bool| {
+            let file = File::create(path).expect("create epub");
+            let mut z = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("META-INF/container.xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/content.opf", opts).unwrap();
+            z.write_all(opf.as_bytes()).unwrap();
+            if include_image {
+                z.start_file("OEBPS/images/cover.png", opts).unwrap();
+                z.write_all(&png_bytes).unwrap();
+            }
+            z.finish().unwrap();
+        };
+
+        // EPUB 3 properties="cover-image"
+        let epub3 = dir.path().join("epub3.epub");
+        write_epub(
+            &epub3,
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id="c1" href="images/cover.png" media-type="image/png" properties="cover-image"/></manifest><spine/></package>"#,
+            true,
+        );
+        assert_eq!(
+            extract_epub_cover(&epub3).as_deref(),
+            Some(png_bytes.as_slice())
+        );
+
+        // EPUB 2 <meta name="cover" content="cover-id"/>
+        let epub2 = dir.path().join("epub2.epub");
+        write_epub(
+            &epub2,
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata><meta name="cover" content="img-main"/></metadata><manifest><item id="img-main" href="images/cover.png" media-type="image/png"/></manifest><spine/></package>"#,
+            true,
+        );
+        assert_eq!(
+            extract_epub_cover(&epub2).as_deref(),
+            Some(png_bytes.as_slice())
+        );
+
+        // No cover image -> None
+        let nocover = dir.path().join("nocover.epub");
+        write_epub(
+            &nocover,
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest></manifest><spine/></package>"#,
+            false,
+        );
+        assert_eq!(extract_epub_cover(&nocover), None);
     }
 }

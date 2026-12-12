@@ -573,6 +573,23 @@ impl RuelleStore {
         Ok(())
     }
 
+    /// Record that a book was opened on this device so "Sort: Recent" reflects
+    /// the last-opened order across restarts without marking progress dirty.
+    pub fn touch_book_opened(&self, book_id: &str) -> Result<String> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE books SET updated_at = ?2 WHERE id = ?1",
+            params![book_id, now],
+        )?;
+        tx.execute(
+            "UPDATE progress SET updated_at = ?2 WHERE book_id = ?1",
+            params![book_id, now],
+        )?;
+        tx.commit()?;
+        Ok(now)
+    }
+
     /// Record a remote reading position from Nostos without silently teleporting
     /// the local reader if the local device already has a position. If no local
     /// progress exists yet, initializes local progress directly.
@@ -1087,6 +1104,38 @@ impl RuelleStore {
              SET highlight_colour = ?2, updated_at = ?3, dirty = 1
              WHERE note_id = ?1",
             params![note_id, colour_to_str(colour), now],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_annotation_anchor(
+        &self,
+        note_id: &str,
+        selected_text: &str,
+        cfi_range: Option<&str>,
+        source_anchor_kind: SourceAnchorKind,
+        source_anchor_value: Option<&str>,
+        context_before: Option<&str>,
+        context_after: Option<&str>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE annotations
+             SET selected_text = ?2, cfi_range = ?3, source_anchor_kind = ?4,
+                 source_anchor_value = ?5, context_before = ?6, context_after = ?7,
+                 updated_at = ?8, dirty = 1
+             WHERE note_id = ?1",
+            params![
+                note_id,
+                selected_text,
+                cfi_range,
+                anchor_kind_to_str(source_anchor_kind),
+                source_anchor_value,
+                context_before,
+                context_after,
+                now,
+            ],
         )?;
         Ok(())
     }

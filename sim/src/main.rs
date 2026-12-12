@@ -107,9 +107,13 @@ fn run() -> Result<(), String> {
     display.save_png(&out_dir.join("19-keyboard-accents.png"))?;
     shell.apply_action(Action::DismissAccents, &mut display);
 
-    // 9. Settings screen (Nostos pairing, Auto-progress sync, Frontlight, USB, Export, Revert)
+    // 9. Settings screen (Nostos pairing, Auto-progress sync, Frontlight, Sleep, Storage, USB, Export, Revert)
     shell.apply_action(Action::OpenSettings, &mut display);
     display.save_png(&out_dir.join("10-settings.png"))?;
+
+    // 9a. Storage manager (Settings -> Storage)
+    shell.apply_action(Action::OpenStorage, &mut display);
+    display.save_png(&out_dir.join("20-storage.png"))?;
 
     // 9b. Notes: the commonplace book of every highlight and margin note
     shell.apply_action(Action::OpenNotes, &mut display);
@@ -129,6 +133,13 @@ fn run() -> Result<(), String> {
     shell.apply_action(Action::ToggleTypography, &mut display);
     shell.apply_action(Action::ToggleToc, &mut display);
     display.save_png(&out_dir.join("17-reader-contents.png"))?;
+
+    // 9d. In-book search
+    shell.apply_action(Action::OpenBookSearch, &mut display);
+    for ch in "retire".chars() {
+        shell.apply_action(Action::KeyChar(ch), &mut display);
+    }
+    display.save_png(&out_dir.join("21-book-search.png"))?;
     shell.apply_action(Action::OpenLibrary, &mut display);
 
     // 10. Sleep screen (full refresh before suspend)
@@ -146,7 +157,7 @@ fn run() -> Result<(), String> {
     display.save_png(&out_dir.join("18-usb.png"))?;
 
     println!(
-        "ruelle-sim [{}] rendered 19 screens to {} (full={}, partial={}, fast={})",
+        "ruelle-sim [{}] rendered 21 screens to {} (full={}, partial={}, fast={})",
         profile.slug(),
         out_dir.display(),
         display.metrics.full_count,

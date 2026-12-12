@@ -7,8 +7,8 @@ pub mod store;
 
 use chrono::Utc;
 use reader::{
-    BookDocument, BookFormat, Layout, LineMeasure, PageFrame, Paginator, RenderedPage,
-    TypographySettings,
+    BookDocument, BookFormat, BookSearchResults, Layout, LineMeasure, PageFrame, Paginator,
+    RenderedPage, TypographySettings,
 };
 use ruelle_protocol::{
     extract_wikilink_topics, normalize_topic_name, HighlightColour, NoteKind, SourceAnchorKind,
@@ -29,11 +29,13 @@ pub enum Screen {
     Topics,
     TopicDetail,
     Reader,
+    BookSearch,
     TopicPicker,
     NoteComposer,
     Notes,
     Sync,
     Settings,
+    Storage,
     Wifi,
 }
 
@@ -54,6 +56,124 @@ pub enum LibraryFilter {
     Highlights,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibrarySort {
+    #[default]
+    Recent,
+    Title,
+    Author,
+}
+
+impl LibrarySort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::Title => "title",
+            Self::Author => "author",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "title" => Self::Title,
+            "author" => Self::Author,
+            _ => Self::Recent,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Title => "Title",
+            Self::Author => "Author",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Recent => Self::Title,
+            Self::Title => Self::Author,
+            Self::Author => Self::Recent,
+        }
+    }
+}
+
+/// Sleep screen display mode (#78).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SleepScreenMode {
+    #[default]
+    BookCover,
+    RuelleDesign,
+}
+
+impl SleepScreenMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BookCover => "book_cover",
+            Self::RuelleDesign => "ruelle_design",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ruelle_design" | "ruelle" => Self::RuelleDesign,
+            _ => Self::BookCover,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BookCover => "Book cover",
+            Self::RuelleDesign => "Ruelle design",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::BookCover => Self::RuelleDesign,
+            Self::RuelleDesign => Self::BookCover,
+        }
+    }
+}
+
+/// Which Nostos library books manual sync downloads automatically (#82).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadPolicy {
+    #[default]
+    All,
+    ReadingOnly,
+}
+
+impl DownloadPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::ReadingOnly => "reading",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reading" | "reading_only" => Self::ReadingOnly,
+            _ => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All books",
+            Self::ReadingOnly => "Only books I am reading",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::All => Self::ReadingOnly,
+            Self::ReadingOnly => Self::All,
+        }
+    }
+}
+
 /// Filter for the Notes view (every highlight and margin note across books).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotesFilter {
@@ -70,15 +190,23 @@ pub struct Book {
     pub author: String,
     pub format: BookFormat,
     pub file_path: Option<String>,
+    pub file_size: u64,
+    pub reading_status: String,
+    pub shelf_tags: Vec<String>,
     pub percent: u8,
     pub current_page: usize,
     pub total_pages: usize,
     pub chapter_title: String,
     pub remote_percent: Option<u8>,
     pub remote_locator: Option<String>,
+    /// RFC 3339 timestamp of last open / progress update (for Recent sort and Storage).
+    pub last_opened_at: String,
     /// Shared so cloning a `Book` (the renderer does, every frame) is cheap.
     pub document: Arc<BookDocument>,
     pub pages: Arc<Vec<RenderedPage>>,
+    /// Inclusive `(first_page, last_page)` bounds per chapter index, computed
+    /// once per pagination for O(1) footer chapter-progress lookup.
+    pub chapter_page_ranges: Arc<Vec<(usize, usize)>>,
     /// `false` while only the library metadata is in memory. The EPUB/PDF is
     /// parsed and paginated on open (`AppState::ensure_book_loaded`), so start
     /// up and post-sync reloads stay fast however many books are downloaded.
@@ -89,6 +217,8 @@ pub struct Book {
     /// resolved to. Repeated changes reuse it instead of rounding down to a
     /// page start each time; a page turn makes it stale.
     pub reflow_anchor: Option<((usize, usize, usize), usize)>,
+    /// Previous page to jump back to after a non-adjacent jump (in-memory only).
+    pub jump_back_page: Option<usize>,
     /// The file could not be opened and an error page is shown instead: never
     /// save progress or highlights against it.
     pub open_failed: bool,
@@ -121,6 +251,16 @@ fn lazy_book(
     typography: &TypographySettings,
 ) -> Book {
     let downloaded = sb.file_path.is_some();
+    let last_opened_at = prog
+        .as_ref()
+        .map(|p| p.updated_at.clone())
+        .unwrap_or_else(|| sb.updated_at.clone());
+    let file_size = sb
+        .file_path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+        .filter(|&len| len > 0)
+        .unwrap_or(sb.file_size);
     let mut book = Book {
         document: Arc::new(placeholder_document(&sb.title, &sb.author, downloaded)),
         id: sb.id,
@@ -132,16 +272,22 @@ fn lazy_book(
             BookFormat::Epub
         },
         file_path: sb.file_path,
+        file_size,
+        reading_status: sb.reading_status,
+        shelf_tags: sb.shelf_tags,
         percent: prog.as_ref().map(|p| p.percent).unwrap_or(0),
         current_page: 0,
         total_pages: 1,
         chapter_title: String::new(),
         remote_percent: prog.as_ref().and_then(|p| p.remote_percent),
         remote_locator: prog.as_ref().and_then(|p| p.remote_locator.clone()),
+        last_opened_at,
         pages: Arc::new(Vec::new()),
+        chapter_page_ranges: Arc::new(Vec::new()),
         loaded: !downloaded,
         saved_progress: prog,
         reflow_anchor: None,
+        jump_back_page: None,
         open_failed: false,
         needs_download: !downloaded,
     };
@@ -177,6 +323,11 @@ impl Book {
             typo,
             layout,
         ));
+        self.chapter_page_ranges = Arc::new(compute_chapter_page_ranges(
+            &self.pages,
+            &self.document.toc,
+            self.document.chapters.len(),
+        ));
         self.total_pages = self.pages.len().max(1);
         if let Some(anchor) = anchor {
             if let Some(i) = page_start_keys(&self.pages)
@@ -190,9 +341,39 @@ impl Book {
         if self.current_page >= self.total_pages {
             self.current_page = self.total_pages - 1;
         }
+        if let Some(back) = self.jump_back_page {
+            self.jump_back_page = Some(back.min(self.total_pages - 1));
+        }
         if let Some(p) = self.pages.get(self.current_page) {
             self.chapter_title = p.chapter_title.clone();
         }
+    }
+
+    /// Inclusive `(first_page, last_page)` of the current chapter, computed
+    /// once per pagination (O(1) lookup per frame).
+    pub fn current_chapter_bounds(&self) -> (usize, usize) {
+        let ch = self.active_page().map(|p| p.chapter_index).unwrap_or(0);
+        self.chapter_page_ranges
+            .get(ch)
+            .copied()
+            .unwrap_or((0, self.total_pages.saturating_sub(1)))
+    }
+
+    /// Returns `(pages_left, chapter_percent)` for the current chapter.
+    pub fn chapter_progress(&self) -> (usize, u8) {
+        let (first, last) = self.current_chapter_bounds();
+        let cur = self.current_page.clamp(first, last);
+        let pages_left = last.saturating_sub(cur);
+        let span = last.saturating_sub(first);
+        let pct = ((cur - first) * 100)
+            .checked_div(span)
+            .map_or(100, |p| p.min(100) as u8);
+        (pages_left, pct)
+    }
+
+    /// Full-text in-memory search across the loaded book (#75).
+    pub fn search(&self, query: &str, max_hits: usize) -> BookSearchResults {
+        reader::search_book(&self.document, &self.pages, query, max_hits)
     }
 
     /// Open at the saved position after pagination. Progress pulled from
@@ -245,6 +426,84 @@ impl Book {
             .map(|p| p.paragraphs.iter().map(|pp| pp.text.clone()).collect())
             .unwrap_or_default()
     }
+
+    pub fn is_downloaded(&self) -> bool {
+        !self.needs_download
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.percent >= 100 || self.reading_status.eq_ignore_ascii_case("finished")
+    }
+
+    /// A book currently being read or tagged `"kobo"` is never removed
+    /// automatically (#82).
+    pub fn is_protected_from_auto_removal(&self) -> bool {
+        let reading = self.reading_status.eq_ignore_ascii_case("reading")
+            || (self.percent > 0 && self.percent < 100);
+        let kobo_tagged = self
+            .shelf_tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("kobo"));
+        reading || kobo_tagged
+    }
+}
+
+/// Compute inclusive `(first_page, last_page)` per `chapter_index` once per
+/// pagination, grouping untitled continuation files under their TOC section.
+fn compute_chapter_page_ranges(
+    pages: &[RenderedPage],
+    toc: &[reader::TocEntry],
+    chapter_count: usize,
+) -> Vec<(usize, usize)> {
+    let max_ch = pages
+        .iter()
+        .map(|p| p.chapter_index)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0)
+        .max(chapter_count)
+        .max(1);
+    let mut raw: Vec<Option<(usize, usize)>> = vec![None; max_ch];
+    for (pi, p) in pages.iter().enumerate() {
+        if let Some(slot) = raw.get_mut(p.chapter_index) {
+            match slot {
+                Some((_, last)) => *last = pi,
+                None => *slot = Some((pi, pi)),
+            }
+        }
+    }
+    let last_global = pages.len().saturating_sub(1);
+    let mut out: Vec<(usize, usize)> = raw
+        .iter()
+        .map(|opt| opt.unwrap_or((0, last_global)))
+        .collect();
+
+    // Merge continuation chapters that share a TOC section.
+    if !toc.is_empty() {
+        for (i, entry) in toc.iter().enumerate() {
+            let start_ch = entry.chapter_index.min(max_ch);
+            let end_ch = toc
+                .get(i + 1)
+                .map(|next| next.chapter_index.min(max_ch))
+                .unwrap_or(max_ch);
+            if start_ch >= end_ch {
+                continue;
+            }
+            let mut section: Option<(usize, usize)> = None;
+            for r in raw[start_ch..end_ch].iter().flatten() {
+                section = Some(match section {
+                    Some((a, b)) => (a.min(r.0), b.max(r.1)),
+                    None => *r,
+                });
+            }
+            if let Some(bounds) = section {
+                for slot in &mut out[start_ch..end_ch] {
+                    *slot = bounds;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +523,10 @@ pub struct Highlight {
     /// paragraph numbers repeat in every chapter.
     pub chapter_index: usize,
     pub paragraph_index: usize,
+    /// Optional sub-paragraph character span `[start_char..end_char)` inside
+    /// `chapter.paragraphs[paragraph_index]`. `None` highlights the whole paragraph.
+    pub start_char: Option<usize>,
+    pub end_char: Option<usize>,
     pub selected_text: String,
     pub note: String,
     pub colour: HighlightColour,
@@ -276,6 +539,10 @@ pub struct AppState {
     pub store: RuelleStore,
     pub screen: Screen,
     pub library_filter: LibraryFilter,
+    pub library_sort: LibrarySort,
+    pub library_search_open: bool,
+    pub library_search_query: String,
+    pub library_search_keyboard_open: bool,
     pub notes_filter: NotesFilter,
     pub books: Vec<Book>,
     pub active_book_index: usize,
@@ -297,7 +564,18 @@ pub struct AppState {
     pub typography_sheet_open: bool,
     pub highlights_panel_open: bool,
     pub annotation_sheet_open: bool,
+    /// Preview page chosen on the reader overlay progress bar before confirming (#73).
+    pub scrubber_preview_page: Option<usize>,
+    /// True while the "Go to page" number keypad is open inside the reader overlay (#73).
+    pub goto_page_open: bool,
+    pub goto_page_draft: String,
     pub typography: TypographySettings,
+
+    // Book search (#75)
+    pub book_search_query: String,
+    pub book_search_results: BookSearchResults,
+    pub book_search_page: usize,
+    pub book_search_keyboard_open: bool,
 
     // Topic picker & margin note composer buffers
     pub topic_search_query: String,
@@ -312,8 +590,13 @@ pub struct AppState {
     pub nostos_server_url: String,
     pub device_name: String,
     pub auto_sync_progress: bool,
+    pub sleep_screen_mode: SleepScreenMode,
+    pub download_policy: DownloadPolicy,
     pub last_sync_label: String,
     pub sync_steps: Vec<String>,
+    pub sync_in_progress: bool,
+    pub sync_progress_label: Option<String>,
+    pub sync_low_space_message: Option<String>,
     pub wifi_active: bool,
     pub revert_confirmation_armed: bool,
     pub viewport_w: u32,
@@ -329,6 +612,8 @@ pub struct AppState {
     pub notes_page: usize,
     pub topics_page: usize,
     pub topic_detail_page: usize,
+    pub storage_page: usize,
+    pub storage_selected_book_ids: Vec<String>,
     pub kbd_shift: bool,
     pub kbd_symbols: bool,
     pub status_banner: Option<String>,
@@ -356,7 +641,10 @@ impl AppState {
     }
 
     pub fn from_store(store: RuelleStore, viewport_w: u32, viewport_h: u32) -> store::Result<Self> {
-        let typography = TypographySettings::default();
+        let typography = store
+            .get_kv("typography")?
+            .and_then(|json| serde_json::from_str::<TypographySettings>(&json).ok())
+            .unwrap_or_default();
         let topic_kinds = store.list_topic_kinds()?;
         let stored_topics = store.list_topics(None)?;
         let topics: Vec<Topic> = stored_topics
@@ -388,11 +676,21 @@ impl AppState {
                     a.cfi_range.as_deref(),
                     &selected,
                 );
+                let (start_char, end_char) = resolve_highlight_span(
+                    &books,
+                    &a.book_id,
+                    chapter_idx,
+                    para_idx,
+                    a.cfi_range.as_deref(),
+                    &selected,
+                );
                 Highlight {
                     id: a.note_id,
                     book_id: a.book_id,
                     chapter_index: chapter_idx,
                     paragraph_index: para_idx,
+                    start_char,
+                    end_char,
                     selected_text: selected,
                     note: a.content,
                     colour: a.highlight_colour,
@@ -419,6 +717,21 @@ impl AppState {
             .as_deref()
             .map(HighlightColour::from_name)
             .unwrap_or_default();
+        let library_sort = store
+            .get_kv("library_sort")?
+            .as_deref()
+            .map(LibrarySort::from_name)
+            .unwrap_or_default();
+        let sleep_screen_mode = store
+            .get_kv("sleep_screen_mode")?
+            .as_deref()
+            .map(SleepScreenMode::from_name)
+            .unwrap_or_default();
+        let download_policy = store
+            .get_kv("download_policy")?
+            .as_deref()
+            .map(DownloadPolicy::from_name)
+            .unwrap_or_default();
 
         let screen = if books.is_empty() && !nostos_connected {
             Screen::FirstRun
@@ -430,6 +743,10 @@ impl AppState {
             store,
             screen,
             library_filter: LibraryFilter::All,
+            library_sort,
+            library_search_open: false,
+            library_search_query: String::new(),
+            library_search_keyboard_open: true,
             notes_filter: NotesFilter::All,
             books,
             active_book_index: 0,
@@ -447,7 +764,14 @@ impl AppState {
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: false,
+            scrubber_preview_page: None,
+            goto_page_open: false,
+            goto_page_draft: String::new(),
             typography,
+            book_search_query: String::new(),
+            book_search_results: BookSearchResults::default(),
+            book_search_page: 0,
+            book_search_keyboard_open: true,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
             note_draft: String::new(),
@@ -458,8 +782,13 @@ impl AppState {
             nostos_server_url: server_url,
             device_name,
             auto_sync_progress,
+            sleep_screen_mode,
+            download_policy,
             last_sync_label,
             sync_steps: Vec::new(),
+            sync_in_progress: false,
+            sync_progress_label: None,
+            sync_low_space_message: None,
             wifi_active: false,
             revert_confirmation_armed: false,
             viewport_w,
@@ -471,6 +800,8 @@ impl AppState {
             notes_page: 0,
             topics_page: 0,
             topic_detail_page: 0,
+            storage_page: 0,
+            storage_selected_book_ids: Vec::new(),
             kbd_shift: false,
             kbd_symbols: false,
             status_banner: None,
@@ -597,15 +928,37 @@ impl AppState {
                 "reading",
                 38u8,
                 Some(44u8),
+                "2026-12-06T12:04:00Z",
             ),
-            ("b-essays", &essays_doc, "reading", 14u8, None),
-            ("b-odyssey", &odyssey_doc, "reading", 76u8, None),
-            ("b-notes-on-craft", &bringhurst_doc, "finished", 100u8, None),
+            (
+                "b-essays",
+                &essays_doc,
+                "reading",
+                14u8,
+                None,
+                "2026-12-06T12:03:00Z",
+            ),
+            (
+                "b-odyssey",
+                &odyssey_doc,
+                "reading",
+                76u8,
+                None,
+                "2026-12-06T12:02:00Z",
+            ),
+            (
+                "b-notes-on-craft",
+                &bringhurst_doc,
+                "finished",
+                100u8,
+                None,
+                "2026-12-06T12:01:00Z",
+            ),
         ];
 
         let mut books = Vec::new();
         let typo = TypographySettings::default();
-        for (id, doc, status, pct, remote_pct) in seed_books {
+        for (id, doc, status, pct, remote_pct, opened_at) in seed_books {
             store
                 .upsert_book(&StoredBook {
                     id: id.into(),
@@ -618,7 +971,7 @@ impl AppState {
                     cover_sha256: None,
                     shelf_tags: vec![],
                     reading_status: status.into(),
-                    updated_at: "2026-12-06T12:00:00Z".into(),
+                    updated_at: opened_at.into(),
                     deleted: false,
                 })
                 .expect("seed book");
@@ -630,7 +983,7 @@ impl AppState {
                     page_index: 0,
                     total_pages: 1,
                     percent: pct,
-                    updated_at: "2026-12-06T12:00:00Z".into(),
+                    updated_at: opened_at.into(),
                     remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
                     remote_percent: remote_pct,
                     remote_updated_at: remote_pct.map(|_| "2026-12-06T14:20:00Z".into()),
@@ -644,17 +997,27 @@ impl AppState {
                 author: doc.author.clone(),
                 format: BookFormat::Epub,
                 file_path: None,
+                file_size: 1_240_000,
+                reading_status: status.into(),
+                shelf_tags: if id == "b-meditations" {
+                    vec!["kobo".into()]
+                } else {
+                    vec![]
+                },
                 percent: pct,
                 current_page: 0,
                 total_pages: 1,
                 chapter_title: doc.chapters[0].title.clone(),
                 remote_percent: remote_pct,
                 remote_locator: remote_pct.map(|_| "epubcfi(/6/4!/4/6)".into()),
+                last_opened_at: opened_at.into(),
                 document: Arc::new(doc.clone()),
                 pages: Arc::new(Vec::new()),
+                chapter_page_ranges: Arc::new(Vec::new()),
                 loaded: true,
                 saved_progress: None,
                 reflow_anchor: None,
+                jump_back_page: None,
                 open_failed: false,
                 needs_download: false,
             };
@@ -698,6 +1061,14 @@ impl AppState {
         let mut highlights = Vec::new();
         for (id, book_id, para, quote, note, colour, tids, dirty) in seed_anns {
             let topic_ids: Vec<String> = tids.into_iter().map(str::to_string).collect();
+            let (start_char, end_char) =
+                resolve_highlight_span(&books, book_id, 0, para, None, quote);
+            let cfi = format!(
+                "epubcfi(/6/2!/4/{},/1:{},/1:{})",
+                (para + 1) * 2,
+                start_char.unwrap_or(0),
+                end_char.unwrap_or_else(|| quote.chars().count())
+            );
             store
                 .upsert_annotation(&StoredAnnotation {
                     note_id: id.into(),
@@ -706,11 +1077,7 @@ impl AppState {
                     selected_text: Some(quote.into()),
                     content: note.into(),
                     highlight_colour: colour,
-                    cfi_range: Some(format!(
-                        "epubcfi(/6/2!/4/{},/1:0,/1:{})",
-                        (para + 1) * 2,
-                        quote.len()
-                    )),
+                    cfi_range: Some(cfi.clone()),
                     source_anchor_kind: SourceAnchorKind::EpubCfi,
                     source_anchor_value: Some(format!("epubcfi(/6/2!/4/{})", (para + 1) * 2)),
                     context_before: None,
@@ -730,14 +1097,12 @@ impl AppState {
                 book_id: book_id.into(),
                 chapter_index: 0,
                 paragraph_index: para,
+                start_char,
+                end_char,
                 selected_text: quote.into(),
                 note: note.into(),
                 colour,
-                cfi_range: Some(format!(
-                    "epubcfi(/6/2!/4/{},/1:0,/1:{})",
-                    (para + 1) * 2,
-                    quote.len()
-                )),
+                cfi_range: Some(cfi),
                 topic_ids,
                 synced: !dirty,
             });
@@ -760,6 +1125,10 @@ impl AppState {
             store,
             screen: Screen::FirstRun,
             library_filter: LibraryFilter::All,
+            library_sort: LibrarySort::Recent,
+            library_search_open: false,
+            library_search_query: String::new(),
+            library_search_keyboard_open: true,
             notes_filter: NotesFilter::All,
             books,
             active_book_index: 0,
@@ -777,7 +1146,14 @@ impl AppState {
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: true,
+            scrubber_preview_page: None,
+            goto_page_open: false,
+            goto_page_draft: String::new(),
             typography: typo,
+            book_search_query: String::new(),
+            book_search_results: BookSearchResults::default(),
+            book_search_page: 0,
+            book_search_keyboard_open: true,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
             note_draft: String::new(),
@@ -788,6 +1164,8 @@ impl AppState {
             nostos_server_url: "https://app.nostos.page".into(),
             device_name: "Kobo Libra".into(),
             auto_sync_progress: true,
+            sleep_screen_mode: SleepScreenMode::BookCover,
+            download_policy: DownloadPolicy::All,
             last_sync_label: "2h ago".into(),
             sync_steps: vec![
                 "Wi-Fi connected".into(),
@@ -796,6 +1174,9 @@ impl AppState {
                 "Synced reading progress for 4 books".into(),
                 "Wi-Fi powered off.".into(),
             ],
+            sync_in_progress: false,
+            sync_progress_label: None,
+            sync_low_space_message: None,
             wifi_active: false,
             revert_confirmation_armed: false,
             viewport_w: 1072,
@@ -807,6 +1188,8 @@ impl AppState {
             notes_page: 0,
             topics_page: 0,
             topic_detail_page: 0,
+            storage_page: 0,
+            storage_selected_book_ids: Vec::new(),
             kbd_shift: false,
             kbd_symbols: false,
             status_banner: None,
@@ -833,6 +1216,7 @@ impl AppState {
         }
         let id = Uuid::now_v7().to_string();
         let file_path = path.as_ref().to_string_lossy().into_owned();
+        let now = Utc::now().to_rfc3339();
         let stored = StoredBook {
             id: id.clone(),
             title: doc.title.clone(),
@@ -844,7 +1228,7 @@ impl AppState {
             cover_sha256: None,
             shelf_tags: vec![],
             reading_status: "unread".into(),
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: now.clone(),
             deleted: false,
         };
         self.store.upsert_book(&stored).map_err(|e| e.to_string())?;
@@ -855,6 +1239,9 @@ impl AppState {
             author: doc.author.clone(),
             format: doc.format,
             file_path: Some(file_path),
+            file_size: doc.file_size,
+            reading_status: "unread".into(),
+            shelf_tags: vec![],
             percent: 0,
             current_page: 0,
             total_pages: 1,
@@ -865,11 +1252,14 @@ impl AppState {
                 .unwrap_or_default(),
             remote_percent: None,
             remote_locator: None,
+            last_opened_at: now,
             document: Arc::new(doc),
             pages: Arc::new(Vec::new()),
+            chapter_page_ranges: Arc::new(Vec::new()),
             loaded: true,
             saved_progress: None,
             reflow_anchor: None,
+            jump_back_page: None,
             open_failed: false,
             needs_download: false,
         };
@@ -1007,11 +1397,21 @@ impl AppState {
                     a.cfi_range.as_deref(),
                     &selected,
                 );
+                let (start_char, end_char) = resolve_highlight_span(
+                    &self.books,
+                    &a.book_id,
+                    chapter_idx,
+                    para_idx,
+                    a.cfi_range.as_deref(),
+                    &selected,
+                );
                 Highlight {
                     id: a.note_id,
                     book_id: a.book_id,
                     chapter_index: chapter_idx,
                     paragraph_index: para_idx,
+                    start_char,
+                    end_char,
                     selected_text: selected,
                     note: a.content,
                     colour: a.highlight_colour,
@@ -1032,6 +1432,26 @@ impl AppState {
         }
         self.nostos_connected = self.store.get_kv("paired")?.as_deref() == Some("1");
         self.auto_sync_progress = self.store.get_kv("auto_sync_progress")?.as_deref() != Some("0");
+        self.library_sort = self
+            .store
+            .get_kv("library_sort")?
+            .as_deref()
+            .map(LibrarySort::from_name)
+            .unwrap_or_default();
+        self.sleep_screen_mode = self
+            .store
+            .get_kv("sleep_screen_mode")?
+            .as_deref()
+            .map(SleepScreenMode::from_name)
+            .unwrap_or_default();
+        self.download_policy = self
+            .store
+            .get_kv("download_policy")?
+            .as_deref()
+            .map(DownloadPolicy::from_name)
+            .unwrap_or_default();
+        self.storage_selected_book_ids
+            .retain(|id| self.books.iter().any(|b| &b.id == id && b.is_downloaded()));
 
         let still_there = prev_book_id
             .as_ref()
@@ -1062,6 +1482,7 @@ impl AppState {
         let Some(book_idx) = self.books.iter().position(|b| b.id == hl.book_id) else {
             return false;
         };
+        let same_book = self.screen == Screen::Reader && self.active_book_index == book_idx;
         self.ensure_book_loaded(book_idx);
         self.active_book_index = book_idx;
         if let Some(book) = self.books.get_mut(book_idx) {
@@ -1071,6 +1492,10 @@ impl AppState {
                         .iter()
                         .any(|pp| pp.paragraph_index == hl.paragraph_index)
             }) {
+                let from = book.current_page;
+                if same_book && page_idx.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
+                    book.jump_back_page = Some(from);
+                }
                 book.current_page = page_idx;
                 book.chapter_title = book.pages[page_idx].chapter_title.clone();
             }
@@ -1081,6 +1506,9 @@ impl AppState {
         self.toc_open = false;
         self.typography_sheet_open = false;
         self.highlights_panel_open = false;
+        self.scrubber_preview_page = None;
+        self.goto_page_open = false;
+        self.goto_page_draft.clear();
         self.annotation_sheet_open = true;
         true
     }
@@ -1156,20 +1584,88 @@ impl AppState {
                 hl.cfi_range.as_deref(),
                 &hl.selected_text,
             );
+            (hl.start_char, hl.end_char) = resolve_highlight_span(
+                &self.books,
+                &hl.book_id,
+                hl.chapter_index,
+                hl.paragraph_index,
+                hl.cfi_range.as_deref(),
+                &hl.selected_text,
+            );
         }
     }
 
     pub fn open_book(&mut self, idx: usize) {
         if idx < self.books.len() {
+            let switched = idx != self.active_book_index;
             self.ensure_book_loaded(idx);
             self.active_book_index = idx;
+            let book_id = self.books[idx].id.clone();
+            let now = self
+                .store
+                .touch_book_opened(&book_id)
+                .unwrap_or_else(|_| Utc::now().to_rfc3339());
+            self.books[idx].last_opened_at = now;
             self.screen = Screen::Reader;
             self.reader_overlay_open = false;
             self.toc_open = false;
             self.typography_sheet_open = false;
             self.highlights_panel_open = false;
             self.annotation_sheet_open = false;
+            self.scrubber_preview_page = None;
+            self.goto_page_open = false;
+            self.goto_page_draft.clear();
+            if switched {
+                self.book_search_query.clear();
+                self.book_search_results = BookSearchResults::default();
+                self.book_search_page = 0;
+            }
         }
+    }
+
+    pub fn open_book_search(&mut self) {
+        self.reader_overlay_open = false;
+        self.toc_open = false;
+        self.typography_sheet_open = false;
+        self.highlights_panel_open = false;
+        self.scrubber_preview_page = None;
+        self.goto_page_open = false;
+        self.goto_page_draft.clear();
+        self.screen = Screen::BookSearch;
+        self.book_search_keyboard_open = true;
+        if !self.book_search_query.trim().is_empty() {
+            self.run_book_search();
+        }
+    }
+
+    pub fn run_book_search(&mut self) {
+        let query = self.book_search_query.clone();
+        self.book_search_results = self
+            .active_book()
+            .map(|b| b.search(&query, 250))
+            .unwrap_or_default();
+        self.book_search_page = 0;
+    }
+
+    pub fn clear_book_search(&mut self) {
+        self.book_search_query.clear();
+        self.book_search_results = BookSearchResults::default();
+        self.book_search_page = 0;
+        self.book_search_keyboard_open = true;
+    }
+
+    pub fn select_book_search_hit(&mut self, hit_idx: usize) -> bool {
+        let Some(page_index) = self
+            .book_search_results
+            .hits
+            .get(hit_idx)
+            .map(|h| h.page_index)
+        else {
+            return false;
+        };
+        self.screen = Screen::Reader;
+        self.jump_to_page(page_index);
+        true
     }
 
     pub fn next_page(&mut self) -> bool {
@@ -1196,19 +1692,68 @@ impl AppState {
         true
     }
 
-    pub fn jump_to_chapter(&mut self, chapter_index: usize) {
+    /// Minimum page distance that triggers the "Back to p. N" chip (#74).
+    pub const JUMP_BACK_THRESHOLD: usize = 3;
+
+    /// Jump to `target_page` (0-indexed) in the active book, recording the
+    /// previous page for the "Back to p. N" chip when moving at least 3 pages.
+    pub fn jump_to_page(&mut self, target_page: usize) -> bool {
         let Some(book) = self.books.get_mut(self.active_book_index) else {
-            return;
+            return false;
         };
-        if let Some(pos) = book
-            .pages
-            .iter()
-            .position(|p| p.chapter_index == chapter_index)
-        {
-            book.current_page = pos;
-            self.toc_open = false;
-            self.reader_overlay_open = false;
-            self.persist_active_progress();
+        let target = target_page.min(book.total_pages.saturating_sub(1));
+        let from = book.current_page;
+        if target == from {
+            return false;
+        }
+        if target.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
+            book.jump_back_page = Some(from);
+        }
+        book.current_page = target;
+        self.reader_overlay_open = false;
+        self.toc_open = false;
+        self.typography_sheet_open = false;
+        self.highlights_panel_open = false;
+        self.scrubber_preview_page = None;
+        self.goto_page_open = false;
+        self.goto_page_draft.clear();
+        self.persist_active_progress();
+        true
+    }
+
+    /// Return to the saved pre-jump page and clear the chip (#74).
+    pub fn jump_back(&mut self) -> bool {
+        let Some(book) = self.books.get_mut(self.active_book_index) else {
+            return false;
+        };
+        let Some(target) = book.jump_back_page.take() else {
+            return false;
+        };
+        book.current_page = target.min(book.total_pages.saturating_sub(1));
+        self.persist_active_progress();
+        true
+    }
+
+    pub fn dismiss_jump_back(&mut self) {
+        if let Some(book) = self.books.get_mut(self.active_book_index) {
+            book.jump_back_page = None;
+        }
+    }
+
+    pub fn jump_to_chapter(&mut self, chapter_index: usize) {
+        let pos = self.books.get(self.active_book_index).and_then(|book| {
+            book.pages
+                .iter()
+                .position(|p| p.chapter_index == chapter_index)
+        });
+        if let Some(pos) = pos {
+            if !self.jump_to_page(pos) {
+                self.toc_open = false;
+                self.reader_overlay_open = false;
+                self.scrubber_preview_page = None;
+                self.goto_page_open = false;
+                self.goto_page_draft.clear();
+            }
         }
     }
 
@@ -1220,8 +1765,12 @@ impl AppState {
             return false;
         };
         book.remote_locator = None;
+        let from = book.current_page;
         let target_page = ((remote_pct as usize * book.total_pages.saturating_sub(1)) / 100)
             .min(book.total_pages.saturating_sub(1));
+        if target_page.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
+            book.jump_back_page = Some(from);
+        }
         book.current_page = target_page;
         book.percent = remote_pct;
         if let Some(page) = book.pages.get(book.current_page) {
@@ -1239,6 +1788,10 @@ impl AppState {
         if let Some(p) = book.pages.get(book.current_page) {
             book.chapter_title = p.chapter_title.clone();
         }
+        if book.loaded && !book.open_failed && !book.needs_download && book.total_pages > 1 {
+            let denom = book.total_pages.saturating_sub(1).max(1);
+            book.percent = ((book.current_page * 100) / denom).min(100) as u8;
+        }
         // A book that is not on the Kobo shows a one-page placeholder; saving
         // "page 1 of 1" would push 0 % to Nostos over the real position.
         if book.file_path.is_none() || !book.loaded || book.open_failed {
@@ -1253,6 +1806,8 @@ impl AppState {
         let denom = book.total_pages.saturating_sub(1).max(1);
         let pct = ((book.current_page * 100) / denom).min(100) as u8;
         book.percent = pct;
+        let now = Utc::now().to_rfc3339();
+        book.last_opened_at = now.clone();
         let _ = self.store.save_progress(&StoredProgress {
             book_id: book.id.clone(),
             locator,
@@ -1260,7 +1815,7 @@ impl AppState {
             page_index: book.current_page,
             total_pages: book.total_pages,
             percent: pct,
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: now,
             remote_locator: book.remote_locator.clone(),
             remote_percent: book.remote_percent,
             remote_updated_at: None,
@@ -1305,8 +1860,42 @@ impl AppState {
             .map(|t| t.name.as_str())
     }
 
+    pub fn set_library_sort(&mut self, sort: LibrarySort) {
+        self.library_sort = sort;
+        self.library_page = 0;
+        let _ = self.store.set_kv("library_sort", sort.as_str());
+    }
+
+    pub fn cycle_library_sort(&mut self) {
+        self.set_library_sort(self.library_sort.next());
+    }
+
+    pub fn open_library_search(&mut self) {
+        self.library_search_open = true;
+        self.library_search_keyboard_open = true;
+        self.library_page = 0;
+        self.kbd_shift = false;
+        self.kbd_symbols = false;
+    }
+
+    pub fn close_library_search(&mut self) {
+        self.library_search_open = false;
+        self.library_search_query.clear();
+        self.library_search_keyboard_open = true;
+        self.library_page = 0;
+        self.kbd_shift = false;
+        self.kbd_symbols = false;
+    }
+
+    pub fn clear_library_search(&mut self) {
+        self.library_search_query.clear();
+        self.library_page = 0;
+    }
+
     pub fn filtered_books(&self) -> Vec<(usize, &Book)> {
-        self.books
+        let needle = reader::fold_for_search(self.library_search_query.trim());
+        let mut list: Vec<(usize, &Book)> = self
+            .books
             .iter()
             .enumerate()
             .filter(|(_, b)| match self.library_filter {
@@ -1315,7 +1904,45 @@ impl AppState {
                 LibraryFilter::Unread => b.percent == 0,
                 LibraryFilter::Highlights => self.highlights_for_book(&b.id) > 0,
             })
-            .collect()
+            .filter(|(_, b)| {
+                needle.is_empty()
+                    || reader::fold_for_search(&b.title).contains(&needle)
+                    || reader::fold_for_search(&b.author).contains(&needle)
+            })
+            .collect();
+
+        match self.library_sort {
+            LibrarySort::Recent => {
+                list.sort_by(|(ia, a), (ib, b)| {
+                    b.last_opened_at
+                        .cmp(&a.last_opened_at)
+                        .then_with(|| ia.cmp(ib))
+                });
+            }
+            LibrarySort::Title => {
+                list.sort_by(|(ia, a), (ib, b)| {
+                    reader::fold_for_search(&a.title)
+                        .cmp(&reader::fold_for_search(&b.title))
+                        .then_with(|| {
+                            reader::fold_for_search(&a.author)
+                                .cmp(&reader::fold_for_search(&b.author))
+                        })
+                        .then_with(|| ia.cmp(ib))
+                });
+            }
+            LibrarySort::Author => {
+                list.sort_by(|(ia, a), (ib, b)| {
+                    reader::fold_for_search(&a.author)
+                        .cmp(&reader::fold_for_search(&b.author))
+                        .then_with(|| {
+                            reader::fold_for_search(&a.title)
+                                .cmp(&reader::fold_for_search(&b.title))
+                        })
+                        .then_with(|| ia.cmp(ib))
+                });
+            }
+        }
+        list
     }
 
     /// Highlight indices for the Notes view, newest first, matching the
@@ -1418,6 +2045,30 @@ impl AppState {
         selected_text: String,
         note: String,
         colour: HighlightColour,
+        topic_ids: Vec<String>,
+    ) -> usize {
+        self.add_highlight_span(
+            book_id,
+            (chapter_index, paragraph_index),
+            None,
+            selected_text,
+            note,
+            colour,
+            topic_ids,
+        )
+    }
+
+    /// Add a highlight covering either a sub-paragraph character span (`Some((start, end))`)
+    /// or the whole paragraph (`None`), generating an exact EPUB CFI anchor (#76).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_highlight_span(
+        &mut self,
+        book_id: String,
+        (chapter_index, paragraph_index): (usize, usize),
+        span: Option<(usize, usize)>,
+        selected_text: String,
+        note: String,
+        colour: HighlightColour,
         mut topic_ids: Vec<String>,
     ) -> usize {
         for linked_name in extract_wikilink_topics(&note) {
@@ -1427,21 +2078,40 @@ impl AppState {
             }
         }
 
-        let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
-            b.document.build_anchor(
-                chapter_index,
-                paragraph_index,
-                0,
-                selected_text.chars().count(),
-            )
-        });
+        let (start_char, end_char, anchor) = match span {
+            Some((s, e)) => {
+                let (s, e) = if s <= e { (s, e) } else { (e, s) };
+                let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
+                    b.document
+                        .build_anchor(chapter_index, paragraph_index, s, e)
+                });
+                (Some(s), Some(e), anchor)
+            }
+            None => {
+                let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
+                    b.document.build_anchor(
+                        chapter_index,
+                        paragraph_index,
+                        0,
+                        selected_text.chars().count(),
+                    )
+                });
+                (None, None, anchor)
+            }
+        };
+
+        let final_selected = anchor
+            .as_ref()
+            .map(|a| a.selected_text.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(selected_text);
 
         let stored = self
             .store
             .create_annotation(NewAnnotation {
                 book_id: book_id.clone(),
                 kind: NoteKind::Note,
-                selected_text: Some(selected_text.clone()),
+                selected_text: Some(final_selected.clone()),
                 content: note.clone(),
                 highlight_colour: colour,
                 cfi_range: anchor.as_ref().and_then(|a| a.cfi_range.clone()),
@@ -1463,7 +2133,9 @@ impl AppState {
             book_id,
             chapter_index,
             paragraph_index,
-            selected_text,
+            start_char,
+            end_char,
+            selected_text: final_selected,
             note,
             colour,
             cfi_range: stored.cfi_range,
@@ -1474,6 +2146,65 @@ impl AppState {
         self.active_highlight_index = Some(idx);
         self.annotation_sheet_open = true;
         idx
+    }
+
+    /// Update the active highlight to a refined sub-paragraph character span (#76).
+    pub fn update_active_highlight_span(
+        &mut self,
+        (chapter_index, paragraph_index): (usize, usize),
+        span: Option<(usize, usize)>,
+    ) -> bool {
+        let Some(idx) = self.active_highlight_index else {
+            return false;
+        };
+        let Some(book_id) = self.highlights.get(idx).map(|h| h.book_id.clone()) else {
+            return false;
+        };
+        let Some(book) = self.books.iter().find(|b| b.id == book_id) else {
+            return false;
+        };
+        let para_len = book
+            .document
+            .chapters
+            .get(chapter_index)
+            .and_then(|c| c.paragraphs.get(paragraph_index))
+            .map(|p| p.chars().count())
+            .unwrap_or(0);
+        let (s, e, stored_span) = match span {
+            Some((a, b)) => {
+                let lo = a.min(b).min(para_len);
+                let hi = a.max(b).min(para_len);
+                if lo >= hi {
+                    return false;
+                }
+                let whole = lo == 0 && hi == para_len;
+                (lo, hi, if whole { None } else { Some((lo, hi)) })
+            }
+            None => (0, para_len, None),
+        };
+        let anchor = book
+            .document
+            .build_anchor(chapter_index, paragraph_index, s, e);
+        if let Some(hl) = self.highlights.get_mut(idx) {
+            hl.chapter_index = chapter_index;
+            hl.paragraph_index = paragraph_index;
+            hl.start_char = stored_span.map(|(x, _)| x);
+            hl.end_char = stored_span.map(|(_, y)| y);
+            hl.selected_text = anchor.selected_text.clone();
+            hl.cfi_range = anchor.cfi_range.clone();
+            hl.synced = false;
+            let _ = self.store.update_annotation_anchor(
+                &hl.id,
+                &anchor.selected_text,
+                anchor.cfi_range.as_deref(),
+                anchor.source_anchor_kind,
+                anchor.source_anchor_value.as_deref(),
+                anchor.context_before.as_deref(),
+                anchor.context_after.as_deref(),
+            );
+            return true;
+        }
+        false
     }
 
     pub fn set_active_highlight_colour(&mut self, colour: HighlightColour) {
@@ -1538,10 +2269,232 @@ impl AppState {
         self.annotation_sheet_open = false;
     }
 
+    fn persist_typography(&self) {
+        if let Ok(json) = serde_json::to_string(&self.typography) {
+            let _ = self.store.set_kv("typography", &json);
+        }
+    }
+
     pub fn adjust_typography(&mut self, f: impl FnOnce(&mut TypographySettings)) {
         f(&mut self.typography);
+        self.persist_typography();
         self.repaginate_all();
     }
+
+    pub fn toggle_footer_progress(&mut self) {
+        self.typography.toggle_footer_progress();
+        self.persist_typography();
+    }
+
+    pub fn set_full_refresh_interval(&mut self, pages: u32) {
+        self.typography.set_full_refresh_interval(pages);
+        self.persist_typography();
+    }
+
+    pub fn toggle_sleep_screen_mode(&mut self) {
+        self.sleep_screen_mode = self.sleep_screen_mode.toggle();
+        let _ = self
+            .store
+            .set_kv("sleep_screen_mode", self.sleep_screen_mode.as_str());
+    }
+
+    pub fn set_download_policy(&mut self, policy: DownloadPolicy) {
+        self.download_policy = policy;
+        let _ = self
+            .store
+            .set_kv("download_policy", self.download_policy.as_str());
+    }
+
+    pub fn toggle_download_policy(&mut self) {
+        self.set_download_policy(self.download_policy.toggle());
+    }
+
+    /// Downloaded books sorted largest-first (with title tie-breaker) for the
+    /// Storage manager (#82).
+    pub fn downloaded_books(&self) -> Vec<(usize, &Book)> {
+        let mut out: Vec<(usize, &Book)> = self
+            .books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.is_downloaded())
+            .collect();
+        out.sort_by(|(_, a), (_, b)| {
+            b.file_size
+                .cmp(&a.file_size)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        out
+    }
+
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.books
+            .iter()
+            .filter(|b| b.is_downloaded())
+            .map(|b| b.file_size)
+            .sum()
+    }
+
+    pub fn storage_probe_path(&self) -> std::path::PathBuf {
+        for b in &self.books {
+            if let Some(ref p) = b.file_path {
+                if let Some(parent) = Path::new(p).parent() {
+                    if parent.exists() {
+                        return parent.to_path_buf();
+                    }
+                }
+            }
+        }
+        let onboard = Path::new("/mnt/onboard");
+        if onboard.exists() {
+            onboard.to_path_buf()
+        } else {
+            std::path::PathBuf::from(".")
+        }
+    }
+
+    pub fn toggle_storage_select(&mut self, book_id: &str) {
+        if let Some(pos) = self
+            .storage_selected_book_ids
+            .iter()
+            .position(|id| id == book_id)
+        {
+            self.storage_selected_book_ids.remove(pos);
+        } else if self
+            .books
+            .iter()
+            .any(|b| b.id == book_id && b.is_downloaded())
+        {
+            self.storage_selected_book_ids.push(book_id.to_string());
+        }
+    }
+
+    /// Remove local files for the given book IDs while keeping the book rows,
+    /// reading progress, highlights, and notes intact (#82).
+    pub fn remove_downloaded_books(&mut self, ids: &[String]) -> usize {
+        let mut removed = 0usize;
+        let scaled = self.scaled_typography();
+        let (vw, vh) = (self.viewport_w, self.viewport_h);
+        for id in ids {
+            let Some(book) = self.books.iter_mut().find(|b| &b.id == id) else {
+                continue;
+            };
+            if !book.is_downloaded() {
+                continue;
+            }
+            if let Some(path) = book.file_path.take() {
+                let p = Path::new(&path);
+                if p.exists() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            let _ = self.store.clear_book_file(&book.id);
+            book.needs_download = true;
+            book.loaded = true;
+            book.open_failed = false;
+            book.document = Arc::new(placeholder_document(&book.title, &book.author, false));
+            book.repaginate(vw, vh, &scaled);
+            removed += 1;
+        }
+        self.storage_selected_book_ids
+            .retain(|id| !ids.iter().any(|r| r == id));
+        if removed > 0 {
+            self.sync_low_space_message = None;
+        }
+        removed
+    }
+
+    /// Count finished downloaded books eligible for one-tap removal (skipping
+    /// books currently being read or tagged `"kobo"`).
+    pub fn removable_finished_count(&self) -> usize {
+        self.books
+            .iter()
+            .filter(|b| b.is_downloaded() && b.is_finished() && !b.is_protected_from_auto_removal())
+            .count()
+    }
+
+    /// One-tap `"Remove finished books"` (#82). Never removes books currently
+    /// being read or tagged `"kobo"`.
+    pub fn remove_finished_downloads(&mut self) -> usize {
+        let ids: Vec<String> = self
+            .books
+            .iter()
+            .filter(|b| b.is_downloaded() && b.is_finished() && !b.is_protected_from_auto_removal())
+            .map(|b| b.id.clone())
+            .collect();
+        self.remove_downloaded_books(&ids)
+    }
+
+    /// Book to feature on the sleep screen (#78): the open book when reading,
+    /// otherwise the most recently opened/read book in the library.
+    pub fn sleep_screen_book(&self) -> Option<&Book> {
+        if self.screen == Screen::Reader {
+            if let Some(book) = self.active_book() {
+                return Some(book);
+            }
+        }
+        self.books
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| {
+                a.last_opened_at
+                    .cmp(&b.last_opened_at)
+                    .then_with(|| {
+                        (*ia == self.active_book_index).cmp(&(*ib == self.active_book_index))
+                    })
+                    .then_with(|| ib.cmp(ia))
+            })
+            .map(|(_, b)| b)
+            .or_else(|| self.active_book())
+    }
+}
+
+/// Human-readable byte count for the Storage manager (`"520 KB"`, `"1.4 MB"`, `"6.4 GB"`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        if b >= 100.0 * MB {
+            format!("{:.0} MB", b / MB)
+        } else {
+            format!("{:.1} MB", b / MB)
+        }
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Free and total bytes on the filesystem containing `path`, using `statvfs`.
+/// Walks up to the first existing ancestor if `path` does not exist yet.
+pub fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let free = (stat.f_bavail as u64).saturating_mul(frsize);
+    #[allow(clippy::unnecessary_cast)]
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    Some((free, total))
 }
 
 /// Chapter and paragraph of a stored highlight: by its text when the book
@@ -1673,6 +2626,79 @@ fn resolve_highlight_position(
         }
     }
     best.unwrap_or(fallback)
+}
+
+/// Resolve a highlight's sub-paragraph character range `(start_char, end_char)`
+/// inside `chapter.paragraphs[para_idx]`. Returns `(None, None)` when the
+/// highlight covers the entire paragraph (or the book text is not loaded yet).
+fn resolve_highlight_span(
+    books: &[Book],
+    book_id: &str,
+    chapter_idx: usize,
+    para_idx: usize,
+    cfi_range: Option<&str>,
+    selected_text: &str,
+) -> (Option<usize>, Option<usize>) {
+    let Some(book) = books
+        .iter()
+        .find(|b| b.id == book_id && (b.loaded || b.file_path.is_none()))
+    else {
+        return (None, None);
+    };
+    let Some(para) = book
+        .document
+        .chapters
+        .get(chapter_idx)
+        .and_then(|c| c.paragraphs.get(para_idx))
+    else {
+        return (None, None);
+    };
+    let para_chars = para.chars().count();
+    if para_chars == 0 {
+        return (None, None);
+    }
+
+    if let Some((s, e)) = cfi_range.and_then(parse_cfi_char_span) {
+        if s < e && e <= para_chars {
+            if s == 0 && e == para_chars {
+                return (None, None);
+            }
+            return (Some(s), Some(e));
+        }
+    }
+
+    let trimmed = selected_text.trim();
+    if !trimmed.is_empty() && trimmed.chars().count() < para_chars {
+        if let Some(byte_start) = para.find(trimmed) {
+            let start = para[..byte_start].chars().count();
+            let end = start + trimmed.chars().count();
+            if start < end && end <= para_chars {
+                return (Some(start), Some(end));
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Parse `, /1:{start}, /1:{end})` character offsets from an EPUB range CFI.
+fn parse_cfi_char_span(cfi: &str) -> Option<(usize, usize)> {
+    let mut parts = cfi.split(",/1:");
+    let _prefix = parts.next()?;
+    let start_str = parts.next()?;
+    let end_str = parts.next()?;
+    let start: usize = start_str
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let end: usize = end_str
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    Some((start, end))
 }
 
 /// Best guess from a stored locator alone: an EPUB CFI names the spine item

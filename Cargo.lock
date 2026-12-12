@@ -786,9 +786,10 @@ dependencies = [
 
 [[package]]
 name = "ruelle-core"
-version = "0.2.13"
+version = "0.3.0"
 dependencies = [
  "chrono",
+ "libc",
  "lopdf",
  "quick-xml",
  "ruelle-protocol",
@@ -797,13 +798,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-normalization",
  "uuid",
  "zip",
 ]
 
 [[package]]
 name = "ruelle-hil-tool"
-version = "0.2.13"
+version = "0.3.0"
 dependencies = [
  "libc",
  "png",
@@ -812,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-platform"
-version = "0.2.13"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -820,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-protocol"
-version = "0.2.13"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -829,20 +831,23 @@ dependencies = [
 
 [[package]]
 name = "ruelle-shell"
-version = "0.2.13"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "chrono",
+ "png",
  "ruelle-core",
  "ruelle-platform",
  "ruelle-protocol",
  "serde_json",
+ "tempfile",
  "tiny-skia",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "ruelle-sim"
-version = "0.2.13"
+version = "0.3.0"
 dependencies = [
  "png",
  "ruelle-core",
@@ -853,9 +858,10 @@ dependencies = [
 
 [[package]]
 name = "ruelled"
-version = "0.2.13"
+version = "0.3.0"
 dependencies = [
  "chrono",
+ "libc",
  "ruelle-core",
  "ruelle-protocol",
  "serde",
@@ -1623,4 +1629,19 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
+dependencies = [
+ "zune-core",
 ]

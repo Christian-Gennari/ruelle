@@ -11,6 +11,20 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
+use std::sync::{mpsc, Arc};
+use std::thread;
+
+fn ok_response(message: impl Into<String>) -> DaemonResponse {
+    DaemonResponse::Ok {
+        message: message.into(),
+        pair: None,
+        pair_poll: None,
+        sync: None,
+        sync_progress: None,
+        wifi_networks: Vec::new(),
+    }
+}
+
 pub fn handle_request<R: RadioGate>(
     req: DaemonRequest,
     client: &SyncClient,
@@ -32,8 +46,13 @@ pub fn handle_request<R: RadioGate>(
                 pair: None,
                 pair_poll: None,
                 sync: None,
+                sync_progress: client.current_progress(),
                 wifi_networks: Vec::new(),
             }
+        }
+        DaemonRequest::CancelSync => {
+            client.request_cancel();
+            ok_response("Cancelling sync…")
         }
         DaemonRequest::StartPair {
             server_url,
@@ -44,6 +63,7 @@ pub fn handle_request<R: RadioGate>(
                 pair: Some(pair),
                 pair_poll: None,
                 sync: None,
+                sync_progress: None,
                 wifi_networks: Vec::new(),
             },
             Err(e) => DaemonResponse::Error {
@@ -65,6 +85,7 @@ pub fn handle_request<R: RadioGate>(
                     pair: None,
                     pair_poll: Some(poll),
                     sync: None,
+                    sync_progress: None,
                     wifi_networks: Vec::new(),
                 },
                 Err(e) => DaemonResponse::Error {
@@ -73,26 +94,30 @@ pub fn handle_request<R: RadioGate>(
             }
         }
         DaemonRequest::SyncNow { reason } => match client.sync_all(radio, store, reason) {
-            Ok(summary) => DaemonResponse::Ok {
-                message: "Sync complete".into(),
-                pair: None,
-                pair_poll: None,
-                sync: Some(summary),
-                wifi_networks: Vec::new(),
-            },
+            Ok(summary) => {
+                let message = if summary.cancelled {
+                    format!("Sync cancelled ({} downloaded)", summary.books_downloaded)
+                } else if let Some(ref notice) = summary.low_space_notice {
+                    notice.clone()
+                } else {
+                    "Sync complete".into()
+                };
+                DaemonResponse::Ok {
+                    message,
+                    pair: None,
+                    pair_poll: None,
+                    sync: Some(summary),
+                    sync_progress: None,
+                    wifi_networks: Vec::new(),
+                }
+            }
             Err(e) => DaemonResponse::Error {
                 message: e.to_string(),
             },
         },
         DaemonRequest::DownloadBook { book_id } => {
             match client.download_book(radio, store, &book_id) {
-                Ok(path) => DaemonResponse::Ok {
-                    message: format!("Downloaded to {}", path.display()),
-                    pair: None,
-                    pair_poll: None,
-                    sync: None,
-                    wifi_networks: Vec::new(),
-                },
+                Ok(path) => ok_response(format!("Downloaded to {}", path.display())),
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
                 },
@@ -100,13 +125,7 @@ pub fn handle_request<R: RadioGate>(
         }
         DaemonRequest::ExportMarkdown { output_path } => match store.export_highlights_markdown() {
             Ok(md) => match fs::write(&output_path, md) {
-                Ok(()) => DaemonResponse::Ok {
-                    message: format!("Exported highlights to {output_path}"),
-                    pair: None,
-                    pair_poll: None,
-                    sync: None,
-                    wifi_networks: Vec::new(),
-                },
+                Ok(()) => ok_response(format!("Exported highlights to {output_path}")),
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
                 },
@@ -116,13 +135,7 @@ pub fn handle_request<R: RadioGate>(
             },
         },
         DaemonRequest::Unpair => match client.unpair(store) {
-            Ok(()) => DaemonResponse::Ok {
-                message: "Device unpaired".into(),
-                pair: None,
-                pair_poll: None,
-                sync: None,
-                wifi_networks: Vec::new(),
-            },
+            Ok(()) => ok_response("Device unpaired"),
             Err(e) => DaemonResponse::Error {
                 message: e.to_string(),
             },
@@ -132,44 +145,24 @@ pub fn handle_request<R: RadioGate>(
                 .unwrap_or_else(|_| ScriptUsbStorageDriver::DEFAULT_SCRIPT.into());
             let mut driver = ScriptUsbStorageDriver::new(script);
             match run_usb_handoff(store, paths, &mut driver) {
-                Ok(report) => DaemonResponse::Ok {
-                    message: format!(
-                        "USB session complete: {} scanned ({} new, {} updated)",
-                        report.scanned_files, report.new_books, report.updated_books
-                    ),
-                    pair: None,
-                    pair_poll: None,
-                    sync: None,
-                    wifi_networks: Vec::new(),
-                },
+                Ok(report) => ok_response(format!(
+                    "USB session complete: {} scanned ({} new, {} updated)",
+                    report.scanned_files, report.new_books, report.updated_books
+                )),
                 Err(message) => DaemonResponse::Error { message },
             }
         }
         DaemonRequest::ReindexBooks => match reindex_books_dir(store, &paths.books_dir) {
-            Ok(report) => DaemonResponse::Ok {
-                message: format!(
-                    "Indexed {} books ({} new, {} updated, {} skipped)",
-                    report.scanned_files,
-                    report.new_books,
-                    report.updated_books,
-                    report.skipped_files
-                ),
-                pair: None,
-                pair_poll: None,
-                sync: None,
-                wifi_networks: Vec::new(),
-            },
+            Ok(report) => ok_response(format!(
+                "Indexed {} books ({} new, {} updated, {} skipped)",
+                report.scanned_files, report.new_books, report.updated_books, report.skipped_files
+            )),
             Err(message) => DaemonResponse::Error { message },
         },
         DaemonRequest::RevertToNickel => match boot::request_revert(&paths.data_dir) {
-            Ok(()) => DaemonResponse::Ok {
-                message: "Ruelle takeover disabled; stock Kobo Nickel will start on next boot."
-                    .into(),
-                pair: None,
-                pair_poll: None,
-                sync: None,
-                wifi_networks: Vec::new(),
-            },
+            Ok(()) => {
+                ok_response("Ruelle takeover disabled; stock Kobo Nickel will start on next boot.")
+            }
             Err(message) => DaemonResponse::Error { message },
         },
         DaemonRequest::WifiListSaved => match radio.saved_networks() {
@@ -182,6 +175,7 @@ pub fn handle_request<R: RadioGate>(
                 pair: None,
                 pair_poll: None,
                 sync: None,
+                sync_progress: None,
                 wifi_networks: nets,
             },
             Err(message) => DaemonResponse::Error { message },
@@ -196,6 +190,7 @@ pub fn handle_request<R: RadioGate>(
                 pair: None,
                 pair_poll: None,
                 sync: None,
+                sync_progress: None,
                 wifi_networks: nets,
             },
             Err(message) => DaemonResponse::Error { message },
@@ -209,6 +204,7 @@ pub fn handle_request<R: RadioGate>(
                         pair: None,
                         pair_poll: None,
                         sync: None,
+                        sync_progress: None,
                         wifi_networks: saved,
                     }
                 }
@@ -216,6 +212,14 @@ pub fn handle_request<R: RadioGate>(
             }
         }
     }
+}
+
+fn write_response(stream: &mut UnixStream, resp: &DaemonResponse) -> std::io::Result<()> {
+    let encoded = serde_json::to_string(resp)
+        .unwrap_or_else(|_| "{\"status\":\"error\",\"message\":\"serialization failure\"}".into());
+    stream.write_all(encoded.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()
 }
 
 /// Handle a single newline-delimited JSON IPC request on an accepted stream.
@@ -236,11 +240,84 @@ pub fn serve_one<R: RadioGate>(
             message: format!("invalid request json: {e}"),
         },
     };
-    let encoded = serde_json::to_string(&resp)
-        .unwrap_or_else(|_| "{\"status\":\"error\",\"message\":\"serialization failure\"}".into());
-    stream.write_all(encoded.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()
+    write_response(&mut stream, &resp)
+}
+
+/// Run the daemon IPC accept loop with a serialized worker for radio/store
+/// operations so `CancelSync` and `Status` (live download progress) answer
+/// immediately while a large sync is running (#82).
+pub fn serve_loop<R: RadioGate + Send + 'static>(
+    listener: UnixListener,
+    client: Arc<SyncClient>,
+    mut radio: R,
+    mut store: RuelleStore,
+    paths: DaemonPaths,
+) {
+    let (tx, rx) = mpsc::channel::<(DaemonRequest, UnixStream)>();
+    let worker_client = Arc::clone(&client);
+    thread::spawn(move || {
+        while let Ok((req, mut stream)) = rx.recv() {
+            let resp = handle_request(req, &worker_client, &mut radio, &mut store, &paths);
+            if let Err(e) = write_response(&mut stream, &resp) {
+                eprintln!("ruelled ipc write error: {e}");
+            }
+        }
+    });
+
+    for incoming in listener.incoming() {
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ruelled ipc accept error: {e}");
+                continue;
+            }
+        };
+        let mut reader = match stream.try_clone() {
+            Ok(s) => BufReader::new(s),
+            Err(e) => {
+                eprintln!("ruelled ipc clone error: {e}");
+                continue;
+            }
+        };
+        let mut line = String::new();
+        if let Err(e) = reader.read_line(&mut line) {
+            eprintln!("ruelled ipc read error: {e}");
+            continue;
+        }
+        match serde_json::from_str::<DaemonRequest>(line.trim()) {
+            Ok(DaemonRequest::CancelSync) => {
+                client.request_cancel();
+                let _ = write_response(&mut stream, &ok_response("Cancelling sync…"));
+            }
+            Ok(DaemonRequest::Status) => {
+                let progress = client.current_progress();
+                let resp = DaemonResponse::Ok {
+                    message: progress
+                        .clone()
+                        .unwrap_or_else(|| format!("ruelled v{}", env!("CARGO_PKG_VERSION"))),
+                    pair: None,
+                    pair_poll: None,
+                    sync: None,
+                    sync_progress: progress,
+                    wifi_networks: Vec::new(),
+                };
+                let _ = write_response(&mut stream, &resp);
+            }
+            Ok(req) => {
+                if tx.send((req, stream)).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = write_response(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: format!("invalid request json: {e}"),
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// Client helper used by `ruelle-shell` (and tests) to send a request over the

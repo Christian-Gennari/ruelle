@@ -1,14 +1,15 @@
 //! Every Ruelle screen, drawn with the page furniture from [`crate::ui`].
 
 use crate::draw::{
-    draw_chevron, draw_hline, draw_pen_mark, draw_ruelle_glyph, draw_ruelle_mark, draw_text,
-    draw_text_centered, fill_circle, fill_rect, ink, measure_text, stroke_rect, truncate_to_width,
+    decode_image_to_pixmap, draw_chevron, draw_hline, draw_pen_mark, draw_pixmap_fit,
+    draw_ruelle_glyph, draw_ruelle_mark, draw_search_icon, draw_text, draw_text_centered,
+    fill_circle, fill_rect, ink, measure_text, stroke_circle, stroke_rect, truncate_to_width,
     wrap_clamped, wrap_text,
 };
 use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
 use crate::{Action, Metrics, Shell};
-use ruelle_core::reader::Typeface;
-use ruelle_core::{LibraryFilter, NotesFilter, Screen, WifiEditField};
+use ruelle_core::reader::{BookFormat, FooterProgressMode, Typeface};
+use ruelle_core::{LibraryFilter, NotesFilter, Screen, SleepScreenMode, WifiEditField};
 use ruelle_platform::Rect;
 use ruelle_protocol::{normalize_topic_name, HighlightColour};
 use tiny_skia::{Color, Pixmap};
@@ -444,25 +445,179 @@ impl Shell {
     // =====================================================================
     // Library
     // =====================================================================
-    pub(crate) fn draw_library(&mut self, pixmap: &mut Pixmap, m: Metrics, _is_color: bool) {
+    pub(crate) fn draw_library(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
         let max_w = w - margin * 2.0;
 
-        let mut y = self.running_head(pixmap, m, Head::Section("Library"), HeadRight::Full);
-        let bottom = self.content_bottom(m, h, true);
-        self.bottom_nav(pixmap, m, Screen::Library);
+        let search_open = self.state.library_search_open;
+        let search_has_query = !self.state.library_search_query.trim().is_empty();
+        let search_active = search_open || search_has_query;
+        let show_keyboard = search_open && self.state.library_search_keyboard_open;
+
+        let mut y = self.running_head(
+            pixmap,
+            m,
+            Head::Section("Library"),
+            HeadRight::FullWithSearch {
+                action: Action::ToggleLibrarySearch,
+                active: search_active,
+            },
+        );
+        let bottom = if show_keyboard {
+            let kbd_top = h - m.keyboard_h();
+            if self.state.status_banner.is_some() {
+                kbd_top - m.px(BANNER_H)
+            } else {
+                kbd_top
+            }
+        } else {
+            self.bottom_nav(pixmap, m, Screen::Library);
+            self.content_bottom(m, h, true)
+        };
 
         if self.state.books.is_empty() {
-            self.draw_library_empty(pixmap, m, y, bottom, _is_color);
+            self.draw_library_empty(pixmap, m, y, bottom, is_color);
             return;
         }
 
+        // Inline search bar (#83): opens with keyboard, updates results as you type.
+        if search_open {
+            let row_h = m.px(TAP_H);
+            let mid = y + row_h * 0.5;
+            let icon_r = m.px(11.0);
+            draw_search_icon(
+                pixmap,
+                margin + icon_r,
+                mid,
+                icon_r,
+                ink::muted(),
+                m.px(3.0),
+            );
+
+            let lf = m.sp(22.0);
+            let lbase = mid + lf * 0.36;
+            let mut rx = w - margin;
+
+            // Done (closes search and clears query)
+            let done_w = measure_text(&self.fonts.sans_bold, "Done", lf);
+            rx -= done_w;
+            self.text_link(pixmap, m, "Done", rx, lbase);
+            self.register_hit(
+                rx - m.px(16.0),
+                y,
+                done_w + m.px(32.0),
+                row_h,
+                Action::CloseLibrarySearch,
+            );
+
+            // Toggle keyboard visibility so reader can see more result rows
+            let kb_label = if show_keyboard { "Hide" } else { "Keys" };
+            let kb_w = measure_text(&self.fonts.sans_bold, kb_label, lf);
+            rx -= m.px(28.0) + kb_w;
+            self.text_link(pixmap, m, kb_label, rx, lbase);
+            self.register_hit(
+                rx - m.px(14.0),
+                y,
+                kb_w + m.px(28.0),
+                row_h,
+                Action::ToggleLibrarySearchKeyboard,
+            );
+
+            // One-tap Clear when query is non-empty
+            if !self.state.library_search_query.is_empty() {
+                let clr_w = measure_text(&self.fonts.sans_bold, "Clear", lf);
+                rx -= m.px(28.0) + clr_w;
+                self.text_link(pixmap, m, "Clear", rx, lbase);
+                self.register_hit(
+                    rx - m.px(14.0),
+                    y,
+                    clr_w + m.px(28.0),
+                    row_h,
+                    Action::ClearLibrarySearch,
+                );
+            }
+
+            let field_x = margin + m.px(42.0);
+            let field_w = (rx - m.px(24.0) - field_x).max(m.px(120.0));
+            let qs = m.sp(34.0);
+            let qbase = y + row_h * 0.62;
+            let query = self.state.library_search_query.clone();
+            if query.is_empty() {
+                self.text_fit(
+                    pixmap,
+                    &self.fonts.serif_italic.clone(),
+                    "Search title or author…",
+                    qs,
+                    field_x,
+                    qbase,
+                    field_w,
+                    ink::faint(),
+                );
+                if show_keyboard {
+                    fill_rect(
+                        pixmap,
+                        field_x,
+                        qbase - qs * 0.76,
+                        m.px(3.0),
+                        qs * 0.94,
+                        ink::ink(),
+                    );
+                }
+            } else {
+                let mut shown = query;
+                while measure_text(&self.fonts.serif, &shown, qs) > field_w - m.px(16.0)
+                    && !shown.is_empty()
+                {
+                    let mut chars = shown.chars();
+                    chars.next();
+                    shown = chars.as_str().to_string();
+                }
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif,
+                    &shown,
+                    qs,
+                    field_x,
+                    qbase,
+                    ink::ink(),
+                );
+                if show_keyboard {
+                    let cx = field_x + measure_text(&self.fonts.serif, &shown, qs) + m.px(4.0);
+                    fill_rect(
+                        pixmap,
+                        cx,
+                        qbase - qs * 0.76,
+                        m.px(3.0),
+                        qs * 0.94,
+                        ink::ink(),
+                    );
+                }
+            }
+            if !show_keyboard {
+                self.register_hit(
+                    margin,
+                    y,
+                    (rx - m.px(16.0) - margin).max(m.px(80.0)),
+                    row_h,
+                    Action::ToggleLibrarySearchKeyboard,
+                );
+            }
+            fill_rect(
+                pixmap,
+                margin,
+                y + row_h - m.px(4.0),
+                max_w,
+                if show_keyboard { m.px(4.0) } else { m.px(2.0) },
+                ink::ink(),
+            );
+            y += row_h;
+        }
+
         // Continue reading: the open book, else the first one in progress.
-        // It is shown on the first page only, but every page's book count
-        // depends on it, so the page total stays the same on every page.
-        let hero_book = if self.state.library_filter == LibraryFilter::All {
+        // Hidden while searching so matching books appear immediately above the keyboard.
+        let hero_book = if self.state.library_filter == LibraryFilter::All && !search_active {
             let active = self.state.active_book_index;
             match self.state.books.get(active) {
                 Some(b) if b.percent > 0 && b.percent < 100 => Some(active),
@@ -571,16 +726,32 @@ impl Shell {
             y += m.px(8.0);
         }
 
-        let filtered: Vec<(usize, String, String, u8)> = self
+        let filtered: Vec<(usize, String, String, u8, bool)> = self
             .state
             .filtered_books()
             .into_iter()
-            .map(|(i, b)| (i, b.title.clone(), b.author.clone(), b.percent))
+            .map(|(i, b)| {
+                (
+                    i,
+                    b.title.clone(),
+                    b.author.clone(),
+                    b.percent,
+                    b.needs_download,
+                )
+            })
             .collect();
-        let count = match self.state.books.len() {
-            1 => "1 book".to_string(),
-            n => format!("{n} books"),
+        let count = if search_has_query {
+            match filtered.len() {
+                1 => "1 match".to_string(),
+                n => format!("{n} matches"),
+            }
+        } else {
+            match self.state.books.len() {
+                1 => "1 book".to_string(),
+                n => format!("{n} books"),
+            }
         };
+        let sort_label = format!("Sort: {}", self.state.library_sort.label());
         let current = self.state.library_filter;
         let tabs: Vec<(String, bool, Action)> = [
             (LibraryFilter::All, "All"),
@@ -591,20 +762,46 @@ impl Shell {
         .into_iter()
         .map(|(f, l)| (l.to_string(), current == f, Action::SetLibraryFilter(f)))
         .collect();
-        y = self.tabs(pixmap, m, y, &tabs, Some(&count));
+        y = self.tabs_with_control(
+            pixmap,
+            m,
+            y,
+            &tabs,
+            Some((&sort_label, Action::CycleLibrarySort)),
+            Some(&count),
+        );
 
         if filtered.is_empty() {
-            let cy = (y + bottom) / 2.0 - m.px(60.0);
+            let cy = (y + bottom) / 2.0 - m.px(48.0);
+            let msg = if search_has_query {
+                let q = truncate_to_width(
+                    &self.fonts.serif_italic,
+                    self.state.library_search_query.trim(),
+                    m.sp(36.0),
+                    max_w * 0.5,
+                );
+                format!("No books match “{q}”.")
+            } else {
+                "No books match this filter.".to_string()
+            };
             draw_text_centered(
                 pixmap,
                 &self.fonts.serif_italic,
-                "No books match this filter.",
+                &msg,
                 m.sp(36.0),
                 w / 2.0,
                 cy,
                 ink::muted(),
             );
             let bw = m.px(380.0);
+            let (btn_label, btn_action) = if search_has_query {
+                ("Clear search", Action::ClearLibrarySearch)
+            } else {
+                (
+                    "Show all books",
+                    Action::SetLibraryFilter(LibraryFilter::All),
+                )
+            };
             self.button_secondary(
                 pixmap,
                 m,
@@ -612,9 +809,12 @@ impl Shell {
                 cy + m.px(44.0),
                 bw,
                 m.px(BUTTON_H),
-                "Show all books",
-                Some(Action::SetLibraryFilter(LibraryFilter::All)),
+                btn_label,
+                Some(btn_action),
             );
+            if show_keyboard {
+                self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+            }
             return;
         }
 
@@ -624,7 +824,8 @@ impl Shell {
         let cols = (((max_w + gap) / (min_cover + gap)).floor() as usize).max(2);
         let cover_w = (max_w - gap * (cols as f32 - 1.0)) / cols as f32;
         let ts = m.sp(26.0);
-        let below_cover = m.px(12.0) + ts * 1.2 + m.px(16.0) + m.px(28.0);
+        let status_extra = if search_active { m.px(14.0) } else { 0.0 };
+        let below_cover = m.px(12.0) + ts * 1.2 + m.px(16.0) + status_extra + m.px(28.0);
         let grid_top = y + m.px(16.0);
         let pager_h = m.px(TAP_H);
         let avail = bottom - grid_top - pager_h + m.px(28.0);
@@ -660,7 +861,7 @@ impl Shell {
         }
         let page = self.state.library_page;
         let (rows, cover_h) = fit(if page == 0 { avail_first } else { avail_rest });
-        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0);
+        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0) + status_extra;
         let row_h = cell_h + m.px(28.0);
         let per_page = rows * cols;
         let start = if page == 0 {
@@ -671,7 +872,9 @@ impl Shell {
         .min(filtered.len());
         let end = (start + per_page).min(filtered.len());
 
-        for (n, (idx, title, author, percent)) in filtered[start..end].iter().enumerate() {
+        for (n, (idx, title, author, percent, needs_download)) in
+            filtered[start..end].iter().enumerate()
+        {
             let col = n % cols;
             let row = n / cols;
             let x = margin + col as f32 * (cover_w + gap);
@@ -699,15 +902,41 @@ impl Shell {
                 ink::ink(),
             );
             let py = tb + m.px(16.0);
-            if *percent >= 100 {
-                let fw = self.caps(
+            if *needs_download {
+                self.ring(
                     pixmap,
-                    "Finished",
-                    m.sp(14.0),
-                    x,
+                    m,
+                    x + m.px(4.5),
+                    py + m.px(3.5),
+                    m.px(4.5),
+                    ink::muted(),
+                );
+                let label = if *percent > 0 {
+                    format!("In Nostos · {}% · tap to download", percent)
+                } else {
+                    "In Nostos · tap to download".to_string()
+                };
+                let fit_label = truncate_to_width(
+                    &self.fonts.sans_bold,
+                    &label.to_uppercase(),
+                    m.sp(13.0),
+                    (cover_w - m.px(18.0)) / 1.16,
+                );
+                self.caps(
+                    pixmap,
+                    &fit_label,
+                    m.sp(13.0),
+                    x + m.px(15.0),
                     py + m.px(8.0),
                     ink::muted(),
                 );
+            } else if *percent >= 100 {
+                let label = if search_active {
+                    "On Kobo · Finished"
+                } else {
+                    "Finished"
+                };
+                let fw = self.caps(pixmap, label, m.sp(13.5), x, py + m.px(8.0), ink::muted());
                 fill_circle(
                     pixmap,
                     x + fw + m.px(10.0),
@@ -727,6 +956,14 @@ impl Shell {
                         m.px(4.0),
                     );
                 }
+                if search_active {
+                    let label = if *percent > 0 {
+                        format!("On Kobo · {}%", percent)
+                    } else {
+                        "On Kobo".to_string()
+                    };
+                    self.caps(pixmap, &label, m.sp(13.0), x, py + m.px(20.0), ink::muted());
+                }
             }
             self.register_hit(x, cy, cover_w, cell_h, Action::OpenBook(*idx));
         }
@@ -740,6 +977,10 @@ impl Shell {
             Action::LibraryPrevPage,
             Action::LibraryNextPage,
         );
+
+        if show_keyboard {
+            self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+        }
     }
 
     fn draw_library_empty(
@@ -1412,8 +1653,10 @@ impl Shell {
         let sheet_h = m.px(620.0);
 
         // Tap zones: top 10% overlay, left 22% back, right 78% forward.
-        self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
+        // When the reader menu or annotation sheet is open, page taps dismiss
+        // the modal rather than turning pages behind it.
         if self.state.annotation_sheet_open {
+            self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
             self.register_hit(
                 0.0,
                 h * 0.10,
@@ -1421,7 +1664,8 @@ impl Shell {
                 (h - sheet_h - h * 0.10).max(m.px(80.0)),
                 Action::CloseAnnotationSheet,
             );
-        } else {
+        } else if !self.state.reader_overlay_open && !self.word_select_mode {
+            self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
             self.register_hit(0.0, h * 0.10, w * 0.22, h * 0.72, Action::PrevPage);
             self.register_hit(w * 0.22, h * 0.10, w * 0.78, h * 0.72, Action::NextPage);
         }
@@ -1432,7 +1676,10 @@ impl Shell {
         };
         let font_size = scaled_typo.font_size_px;
         let line_h = font_size * scaled_typo.line_height;
-        let remote_banner_pct = if !self.state.annotation_sheet_open {
+        let remote_banner_pct = if !self.state.annotation_sheet_open
+            && !self.word_select_mode
+            && !self.state.reader_overlay_open
+        {
             self.state.should_show_remote_progress_banner()
         } else {
             None
@@ -1441,6 +1688,8 @@ impl Shell {
         let footer_top = h - m.px(112.0);
         let bottom_limit = if self.state.annotation_sheet_open {
             h - sheet_h - m.px(32.0)
+        } else if self.word_select_mode {
+            footer_top - m.px(140.0)
         } else if remote_banner_pct.is_some() {
             footer_top - m.px(136.0)
         } else {
@@ -1460,27 +1709,142 @@ impl Shell {
             }
             let para_start_y = y - font_size * 0.85;
             let lines = wrap_text(&body_font, &pp.text, font_size, max_w);
-            let hl_match = self
+            let full_para_chars: Option<Vec<char>> = book
+                .document
+                .chapters
+                .get(page_chapter)
+                .and_then(|c| c.paragraphs.get(pp.paragraph_index))
+                .map(|p| p.chars().collect());
+
+            // Collect all highlights matching this paragraph (supports multiple & sub-paragraph spans).
+            let para_highlights: Vec<_> = self
                 .state
                 .highlights
                 .iter()
                 .enumerate()
-                .find(|(_, hl)| {
+                .filter(|(_, hl)| {
                     hl.book_id == book.id
                         && hl.chapter_index == page_chapter
                         && hl.paragraph_index == pp.paragraph_index
                 })
-                .map(|(i, hl)| (i, hl.colour));
+                .map(|(i, hl)| (i, hl.colour, hl.start_char.zip(hl.end_char)))
+                .collect();
 
+            let live_span = self
+                .active_selection
+                .filter(|s| {
+                    s.chapter_index == page_chapter && s.paragraph_index == pp.paragraph_index
+                })
+                .map(|s| s.char_range());
+
+            let mut line_char_start = pp.start_char;
             for line in &lines {
                 if y > bottom_limit {
                     break;
                 }
-                if let Some((_, pen)) = hl_match {
-                    let lw = measure_text(&body_font, line, font_size);
-                    draw_pen_mark(pixmap, margin, y, lw, font_size, pen, is_color, m.px(2.0));
+                let line_chars: Vec<(usize, char)> = line.char_indices().collect();
+                let line_char_len = line_chars.len();
+                let line_char_end = line_char_start + line_char_len;
+                let line_top = (y - font_size * 0.85).max(0.0);
+
+                // Record each word's hit box for long-press+drag and tap-word selection (#76).
+                let mut wi = 0usize;
+                while wi < line_char_len {
+                    while wi < line_char_len && line_chars[wi].1.is_whitespace() {
+                        wi += 1;
+                    }
+                    if wi >= line_char_len {
+                        break;
+                    }
+                    let w_start = wi;
+                    while wi < line_char_len && !line_chars[wi].1.is_whitespace() {
+                        wi += 1;
+                    }
+                    let w_end = wi;
+                    let b0 = line_chars[w_start].0;
+                    let b1 = if w_end < line_char_len {
+                        line_chars[w_end].0
+                    } else {
+                        line.len()
+                    };
+                    let wx = margin + measure_text(&body_font, &line[..b0], font_size);
+                    let wx_end = margin + measure_text(&body_font, &line[..b1], font_size);
+                    let pad = m.px(4.0);
+                    self.word_boxes.push(crate::WordBox {
+                        rect: Rect {
+                            x: (wx - pad).max(0.0) as u32,
+                            y: line_top as u32,
+                            width: ((wx_end - wx) + pad * 2.0).max(m.px(12.0)) as u32,
+                            height: line_h.max(1.0) as u32,
+                        },
+                        chapter_index: page_chapter,
+                        paragraph_index: pp.paragraph_index,
+                        start_char: line_char_start + w_start,
+                        end_char: line_char_start + w_end,
+                    });
                 }
+
+                // Helper to map a paragraph-relative char span onto this line's [sx, width].
+                let span_rect = |span: Option<(usize, usize)>| -> Option<(f32, f32)> {
+                    match span {
+                        None => {
+                            let lw = measure_text(&body_font, line, font_size);
+                            (lw > 0.0).then_some((margin, lw))
+                        }
+                        Some((hs, he)) => {
+                            let lo = hs.max(line_char_start);
+                            let hi = he.min(line_char_end);
+                            if lo >= hi {
+                                return None;
+                            }
+                            let local_lo = lo - line_char_start;
+                            let local_hi = hi - line_char_start;
+                            let b0 = line_chars[local_lo].0;
+                            let b1 = if local_hi < line_char_len {
+                                line_chars[local_hi].0
+                            } else {
+                                line.len()
+                            };
+                            let sx = margin + measure_text(&body_font, &line[..b0], font_size);
+                            let ex = margin + measure_text(&body_font, &line[..b1], font_size);
+                            Some((sx, (ex - sx).max(m.px(8.0))))
+                        }
+                    }
+                };
+
+                for &(hl_idx, pen, span) in &para_highlights {
+                    if let Some((sx, sw)) = span_rect(span) {
+                        draw_pen_mark(pixmap, sx, y, sw, font_size, pen, is_color, m.px(2.0));
+                        if !self.reader_has_modal() {
+                            self.register_hit(
+                                sx,
+                                line_top,
+                                sw,
+                                line_h,
+                                Action::OpenHighlight(hl_idx),
+                            );
+                        }
+                    }
+                }
+                if let Some((sx, sw)) = live_span.and_then(|s| span_rect(Some(s))) {
+                    draw_pen_mark(
+                        pixmap,
+                        sx,
+                        y,
+                        sw,
+                        font_size,
+                        self.state.active_pen,
+                        is_color,
+                        m.px(2.0),
+                    );
+                }
+
                 draw_text(pixmap, &body_font, line, font_size, margin, y, ink::ink());
+                if let Some(ref chars) = full_para_chars {
+                    line_char_start = advance_line_char_offset(chars, line_char_start, line);
+                } else {
+                    line_char_start = line_char_end + 1;
+                }
                 y += line_h;
             }
 
@@ -1495,18 +1859,60 @@ impl Shell {
                 pp.paragraph_index,
             ));
 
-            if let Some((hl_idx, _)) = hl_match {
-                if !self.reader_has_modal() {
-                    self.register_hit(
-                        margin,
-                        para_start_y,
-                        max_w,
-                        para_h,
-                        Action::OpenHighlight(hl_idx),
-                    );
-                }
-            }
             y += frame.paragraph_gap;
+        }
+
+        // Bottom prompt bar during tap-start -> tap-end word selection (#76).
+        if self.word_select_mode {
+            let bh = m.px(128.0);
+            let by = footer_top - bh - m.px(12.0);
+            fill_rect(pixmap, margin, by, max_w, bh, ink::paper());
+            stroke_rect(pixmap, margin, by, max_w, bh, ink::ink(), m.px(3.0));
+            let prompt = if self.active_selection.is_some() {
+                "Tap the last word to finish"
+            } else {
+                "Tap a first word, then a last word"
+            };
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                prompt,
+                m.sp(28.0),
+                margin + m.px(24.0),
+                by + m.px(44.0),
+                ink::ink(),
+            );
+            let act_y = by + m.px(64.0);
+            let act_h = m.px(56.0);
+            let mut rx = margin + max_w - m.px(20.0);
+            let ls = m.sp(22.0);
+            let base = act_y + act_h / 2.0 + ls * 0.34;
+            let cancel_w = measure_text(&self.fonts.sans_bold, "Cancel", ls) + m.px(28.0);
+            rx -= cancel_w;
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans_bold,
+                "Cancel",
+                ls,
+                rx + cancel_w / 2.0,
+                base,
+                ink::muted(),
+            );
+            self.register_hit(rx, act_y, cancel_w, act_h, Action::CancelWordSelection);
+
+            let para_label = "Whole paragraph";
+            let para_w = measure_text(&self.fonts.sans_bold, para_label, ls) + m.px(28.0);
+            rx -= para_w + m.px(16.0);
+            self.text_link(pixmap, m, para_label, rx + m.px(14.0), base);
+            self.register_hit(rx, act_y, para_w, act_h, Action::SelectWholeParagraph);
+
+            if self.active_selection.is_some() {
+                let word_label = "This word";
+                let ww = measure_text(&self.fonts.sans_bold, word_label, ls) + m.px(28.0);
+                rx -= ww + m.px(16.0);
+                self.text_link(pixmap, m, word_label, rx + m.px(14.0), base);
+                self.register_hit(rx, act_y, ww, act_h, Action::CommitWordSelection);
+            }
         }
 
         if let Some(remote_pct) = remote_banner_pct {
@@ -1558,26 +1964,130 @@ impl Shell {
             );
         }
 
-        // Footer: progress rule with your place, page and percent.
+        // Jump-back chip (#74): shown after a jump of >= 3 pages until next jump or dismissed.
+        if !self.state.annotation_sheet_open && !self.state.reader_overlay_open {
+            if let Some(back_page) = book.jump_back_page {
+                let chip_h = m.px(72.0);
+                let chip_y = if remote_banner_pct.is_some() {
+                    footer_top - m.px(120.0) - chip_h - m.px(16.0)
+                } else {
+                    footer_top - chip_h - m.px(16.0)
+                };
+                let label = format!("Back to p. {}", back_page + 1);
+                let ls = m.sp(24.0);
+                let lw = measure_text(&self.fonts.sans_bold, &label, ls);
+                let pad_x = m.px(24.0);
+                let chev_w = m.px(24.0);
+                let close_w = m.px(68.0);
+                let chip_w = (pad_x + chev_w + lw + pad_x + close_w).min(max_w);
+                let chip_x = (w - chip_w) / 2.0;
+                fill_rect(pixmap, chip_x, chip_y, chip_w, chip_h, ink::paper());
+                stroke_rect(
+                    pixmap,
+                    chip_x,
+                    chip_y,
+                    chip_w,
+                    chip_h,
+                    ink::ink(),
+                    m.px(3.0),
+                );
+                let mid = chip_y + chip_h / 2.0;
+                draw_chevron(
+                    pixmap,
+                    chip_x + pad_x + m.px(4.0),
+                    mid,
+                    m.px(18.0),
+                    true,
+                    ink::ink(),
+                    m.px(3.0),
+                );
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &label,
+                    ls,
+                    chip_x + pad_x + chev_w,
+                    mid + ls * 0.34,
+                    ink::ink(),
+                );
+                let sep_x = chip_x + chip_w - close_w;
+                fill_rect(
+                    pixmap,
+                    sep_x,
+                    chip_y + m.px(14.0),
+                    m.px(2.0),
+                    chip_h - m.px(28.0),
+                    ink::wash(),
+                );
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    "×",
+                    m.sp(30.0),
+                    sep_x + close_w / 2.0,
+                    mid + m.sp(30.0) * 0.30,
+                    ink::muted(),
+                );
+                self.register_hit(chip_x, chip_y, chip_w - close_w, chip_h, Action::JumpBack);
+                self.register_hit(sep_x, chip_y, close_w, chip_h, Action::DismissJumpBack);
+            }
+        }
+
+        // Footer: progress rule with your place — tap to toggle Book vs Chapter (#72).
         if !self.state.annotation_sheet_open {
             let fy = footer_top + m.px(40.0);
-            self.progress_rule(
-                pixmap,
-                m,
-                margin,
-                fy,
-                max_w,
-                book.percent,
-                ink::ink(),
-                ink::wash(),
-            );
             let fs = m.sp(18.0);
             let fb = fy + m.px(46.0);
-            let page = format!("p. {} of {}", book.current_page + 1, book.total_pages);
-            self.caps(pixmap, &page, fs, margin, fb, ink::faint());
-            let pct = format!("{}%", book.percent);
-            let pw = self.caps_width(&pct, fs);
-            self.caps(pixmap, &pct, fs, w - margin - pw, fb, ink::faint());
+            match self.state.typography.footer_progress {
+                FooterProgressMode::Book => {
+                    self.progress_rule(
+                        pixmap,
+                        m,
+                        margin,
+                        fy,
+                        max_w,
+                        book.percent,
+                        ink::ink(),
+                        ink::wash(),
+                    );
+                    let page = format!("p. {} of {}", book.current_page + 1, book.total_pages);
+                    self.caps(pixmap, &page, fs, margin, fb, ink::faint());
+                    let pct = format!("{}%", book.percent);
+                    let pw = self.caps_width(&pct, fs);
+                    self.caps(pixmap, &pct, fs, w - margin - pw, fb, ink::faint());
+                }
+                FooterProgressMode::Chapter => {
+                    let (pages_left, ch_pct) = book.chapter_progress();
+                    self.progress_rule(
+                        pixmap,
+                        m,
+                        margin,
+                        fy,
+                        max_w,
+                        ch_pct,
+                        ink::ink(),
+                        ink::wash(),
+                    );
+                    let left_label = match pages_left {
+                        0 => "Last page of chapter".to_string(),
+                        1 => "1 page left in chapter".to_string(),
+                        n => format!("{n} pages left in chapter"),
+                    };
+                    self.caps(pixmap, &left_label, fs, margin, fb, ink::faint());
+                    let pct = format!("{ch_pct}%");
+                    let pw = self.caps_width(&pct, fs);
+                    self.caps(pixmap, &pct, fs, w - margin - pw, fb, ink::faint());
+                }
+            }
+            if !self.reader_has_modal() {
+                self.register_hit(
+                    0.0,
+                    footer_top,
+                    w,
+                    (h - footer_top).max(m.px(TAP_H)),
+                    Action::ToggleFooterProgress,
+                );
+            }
         }
 
         if self.state.reader_overlay_open {
@@ -1602,8 +2112,14 @@ impl Shell {
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
         let bar_h = m.px(HEAD_BAR);
+
+        // Any tap on the exposed page outside the top bar or open panel closes
+        // the overlay without turning the page (#71).
+        self.register_hit(0.0, 0.0, w, h, Action::CloseReaderOverlay);
+
         fill_rect(pixmap, 0.0, 0.0, w, bar_h, ink::paper());
         draw_hline(pixmap, 0.0, bar_h - m.px(4.0), w, ink::ink(), m.px(4.0));
+        self.register_hit(0.0, 0.0, w, bar_h, Action::Noop);
 
         let ls = m.sp(22.0);
         let base = bar_h / 2.0 + ls * 0.36;
@@ -1637,9 +2153,10 @@ impl Shell {
                 self.state.highlights_panel_open,
             ),
             ("Contents", Action::ToggleToc, self.state.toc_open),
+            ("Search", Action::OpenBookSearch, false),
         ];
         let mut rx = w - margin;
-        let gap = m.px(40.0);
+        let gap = m.px(28.0);
         for (label, action, active) in items {
             let tw = self.caps_width(label, ls);
             let x = rx - tw;
@@ -1694,17 +2211,29 @@ impl Shell {
             let ph = (m.px(156.0) + rows_h + pager_h).min(max_ph);
             fill_rect(pixmap, margin, panel_top, pw, ph, ink::paper());
             stroke_rect(pixmap, margin, panel_top, pw, ph, ink::ink(), m.px(4.0));
+            self.register_hit(margin, panel_top, pw, ph, Action::Noop);
             let inner = margin + m.px(36.0);
             let iw = pw - m.px(72.0);
             let ts = m.sp(52.0);
+            let title_base = panel_top + m.px(92.0);
             draw_text(
                 pixmap,
                 &self.fonts.display,
                 "Highlights",
                 ts,
                 inner,
-                panel_top + m.px(92.0),
+                title_base,
                 ink::ink(),
+            );
+            let done_w = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
+            let done_x = inner + iw - done_w;
+            self.text_link(pixmap, m, "Done", done_x, title_base - m.px(4.0));
+            self.register_hit(
+                done_x - m.px(32.0),
+                panel_top,
+                done_w + m.px(68.0),
+                m.px(122.0),
+                Action::CloseReaderOverlay,
             );
             let mut y = panel_top + m.px(122.0);
             draw_hline(pixmap, inner, y, inner + iw, ink::ink(), m.px(4.0));
@@ -1833,16 +2362,28 @@ impl Shell {
             let ph = (m.px(156.0) + shown as f32 * row_h + pager_h).min(max_ph);
             fill_rect(pixmap, margin, panel_top, pw, ph, ink::paper());
             stroke_rect(pixmap, margin, panel_top, pw, ph, ink::ink(), m.px(4.0));
+            self.register_hit(margin, panel_top, pw, ph, Action::Noop);
             let inner = margin + m.px(36.0);
             let iw = pw - m.px(72.0);
+            let title_base = panel_top + m.px(92.0);
             draw_text(
                 pixmap,
                 &self.fonts.display,
                 "Contents",
                 m.sp(52.0),
                 inner,
-                panel_top + m.px(92.0),
+                title_base,
                 ink::ink(),
+            );
+            let done_w = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
+            let done_x = inner + iw - done_w;
+            self.text_link(pixmap, m, "Done", done_x, title_base - m.px(4.0));
+            self.register_hit(
+                done_x - m.px(32.0),
+                panel_top,
+                done_w + m.px(68.0),
+                m.px(122.0),
+                Action::CloseReaderOverlay,
             );
             let mut y = panel_top + m.px(122.0);
             draw_hline(pixmap, inner, y, inner + iw, ink::ink(), m.px(4.0));
@@ -1926,13 +2467,24 @@ impl Shell {
         }
 
         if self.state.typography_sheet_open {
-            let sh = m.px(470.0);
+            let sh = m.px(616.0);
             let sy = h - sh;
             fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
             draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
             draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+            self.register_hit(0.0, sy, w, sh, Action::Noop);
             let mut y = sy + m.px(60.0);
             self.caps(pixmap, "Type & light", m.sp(20.0), margin, y, ink::ink());
+            let done_w = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
+            let done_x = w - margin - done_w;
+            self.text_link(pixmap, m, "Done", done_x, y);
+            self.register_hit(
+                done_x - m.px(36.0),
+                sy,
+                done_w + margin + m.px(36.0),
+                m.px(88.0),
+                Action::CloseReaderOverlay,
+            );
             y += m.px(28.0);
             let typo = self.state.typography.clone();
             let gap = m.px(32.0);
@@ -1983,7 +2535,7 @@ impl Shell {
                 "Line spacing",
                 Some(Action::CycleLineHeight),
             );
-            y += m.px(TAP_H) + m.px(36.0);
+            y += m.px(TAP_H) + m.px(32.0);
             let light = format!("{}%", self.state.frontlight_percent);
             let warm = format!("{}%", self.state.warmth_percent);
             self.stepper(
@@ -2008,6 +2560,333 @@ impl Shell {
                 Action::WarmthDelta(-10),
                 Action::WarmthDelta(10),
             );
+            y += m.px(TAP_H) + m.px(44.0);
+
+            // Full refresh frequency (#77)
+            self.caps(pixmap, "Full refresh", m.sp(18.0), margin, y, ink::muted());
+            y += m.px(18.0);
+            let choices: [(&str, u32); 4] = [
+                ("Every page", 1),
+                ("6 pages", 6),
+                ("12 pages", 12),
+                ("Chapters", 0),
+            ];
+            let opt_gap = m.px(12.0);
+            let opt_w = (pw - opt_gap * 3.0) / 4.0;
+            let opt_h = m.px(76.0);
+            let os = m.sp(22.0);
+            for (i, (label, pages)) in choices.into_iter().enumerate() {
+                let x = margin + i as f32 * (opt_w + opt_gap);
+                let selected = typo.full_refresh_interval == pages;
+                if selected {
+                    stroke_rect(pixmap, x, y, opt_w, opt_h, ink::ink(), m.px(4.0));
+                    fill_circle(
+                        pixmap,
+                        x + opt_w - m.px(14.0),
+                        y + m.px(14.0),
+                        m.px(5.0),
+                        ink::ink(),
+                    );
+                } else {
+                    stroke_rect(pixmap, x, y, opt_w, opt_h, ink::rule(), m.px(2.0));
+                }
+                let font = if selected {
+                    &self.fonts.sans_bold
+                } else {
+                    &self.fonts.sans
+                };
+                draw_text_centered(
+                    pixmap,
+                    font,
+                    label,
+                    os,
+                    x + opt_w / 2.0,
+                    y + opt_h / 2.0 + os * 0.34,
+                    if selected { ink::ink() } else { ink::muted() },
+                );
+                self.register_hit(x, y, opt_w, opt_h, Action::SetFullRefreshInterval(pages));
+            }
+        } else if self.state.goto_page_open {
+            // "Go to page" number keypad sheet (#73)
+            let sh = m.px(576.0);
+            let sy = h - sh;
+            fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
+            draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+            draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+            self.register_hit(0.0, sy, w, sh, Action::Noop);
+
+            let mut y = sy + m.px(54.0);
+            self.caps(pixmap, "Go to page", m.sp(20.0), margin, y, ink::ink());
+            let range_lbl = format!("1 – {}", book.total_pages);
+            let rw = self.caps_width(&range_lbl, m.sp(18.0));
+            self.caps(
+                pixmap,
+                &range_lbl,
+                m.sp(18.0),
+                w - margin - rw,
+                y,
+                ink::muted(),
+            );
+            y += m.px(24.0);
+
+            // Input field + Go button
+            let field_h = m.px(84.0);
+            let go_w = m.px(160.0);
+            let gap = m.px(16.0);
+            let field_w = pw - go_w - gap;
+            stroke_rect(pixmap, margin, y, field_w, field_h, ink::ink(), m.px(3.0));
+            let draft = self.state.goto_page_draft.clone();
+            let parsed = draft.parse::<usize>().ok();
+            let valid_page = parsed.filter(|&n| n >= 1 && n <= book.total_pages);
+            let fs = m.sp(38.0);
+            let base = y + field_h / 2.0 + fs * 0.34;
+            if draft.is_empty() {
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    "Enter page number",
+                    m.sp(30.0),
+                    margin + m.px(24.0),
+                    y + field_h / 2.0 + m.sp(30.0) * 0.32,
+                    ink::faint(),
+                );
+            } else {
+                let shown = format!("{draft}|");
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &shown,
+                    fs,
+                    margin + m.px(24.0),
+                    base,
+                    ink::ink(),
+                );
+                let dw = measure_text(&self.fonts.sans_bold, &shown, fs);
+                let preview = if let Some(n) = valid_page {
+                    book.pages
+                        .get(n - 1)
+                        .map(|p| p.chapter_title.as_str())
+                        .unwrap_or("")
+                } else {
+                    "Out of range"
+                };
+                if !preview.is_empty() {
+                    let px_start = margin + m.px(44.0) + dw;
+                    let avail = (margin + field_w - m.px(20.0) - px_start).max(0.0);
+                    if avail > m.px(40.0) {
+                        self.text_fit(
+                            pixmap,
+                            &self.fonts.serif_italic.clone(),
+                            preview,
+                            m.sp(26.0),
+                            px_start,
+                            y + field_h / 2.0 + m.sp(26.0) * 0.32,
+                            avail,
+                            ink::muted(),
+                        );
+                    }
+                }
+            }
+            if valid_page.is_some() {
+                self.button_primary(
+                    pixmap,
+                    m,
+                    margin + field_w + gap,
+                    y,
+                    go_w,
+                    field_h,
+                    "Go",
+                    Action::ConfirmGoToPage,
+                );
+            } else {
+                self.button_secondary(
+                    pixmap,
+                    m,
+                    margin + field_w + gap,
+                    y,
+                    go_w,
+                    field_h,
+                    "Go",
+                    None,
+                );
+            }
+            y += field_h + m.px(24.0);
+
+            // 4x3 numeric keypad
+            let key_gap = m.px(14.0);
+            let key_w = (pw - key_gap * 2.0) / 3.0;
+            let key_h = m.px(80.0);
+            let rows: [[(&str, Action); 3]; 4] = [
+                [
+                    ("1", Action::GoToPageDigit('1')),
+                    ("2", Action::GoToPageDigit('2')),
+                    ("3", Action::GoToPageDigit('3')),
+                ],
+                [
+                    ("4", Action::GoToPageDigit('4')),
+                    ("5", Action::GoToPageDigit('5')),
+                    ("6", Action::GoToPageDigit('6')),
+                ],
+                [
+                    ("7", Action::GoToPageDigit('7')),
+                    ("8", Action::GoToPageDigit('8')),
+                    ("9", Action::GoToPageDigit('9')),
+                ],
+                [
+                    ("Cancel", Action::CloseGoToPage),
+                    ("0", Action::GoToPageDigit('0')),
+                    ("Delete", Action::GoToPageBackspace),
+                ],
+            ];
+            for row in rows {
+                for (c, (label, act)) in row.into_iter().enumerate() {
+                    let kx = margin + c as f32 * (key_w + key_gap);
+                    stroke_rect(pixmap, kx, y, key_w, key_h, ink::rule(), m.px(2.0));
+                    let is_digit = label.len() == 1;
+                    let ks = if is_digit { m.sp(38.0) } else { m.sp(26.0) };
+                    let font = if is_digit {
+                        &self.fonts.sans_bold
+                    } else {
+                        &self.fonts.sans
+                    };
+                    draw_text_centered(
+                        pixmap,
+                        font,
+                        label,
+                        ks,
+                        kx + key_w / 2.0,
+                        y + key_h / 2.0 + ks * 0.34,
+                        if is_digit { ink::ink() } else { ink::muted() },
+                    );
+                    self.register_hit(kx, y, key_w, key_h, act);
+                }
+                y += key_h + key_gap;
+            }
+        } else {
+            // Interactive progress bar scrubber at bottom of reader overlay (#73)
+            let sh = m.px(228.0);
+            let sy = h - sh;
+            fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
+            draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+            draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+            self.register_hit(0.0, sy, w, sh, Action::Noop);
+
+            let preview_page = self
+                .state
+                .scrubber_preview_page
+                .unwrap_or(book.current_page)
+                .min(book.total_pages.saturating_sub(1));
+            let has_pending_jump = self
+                .state
+                .scrubber_preview_page
+                .is_some_and(|p| p != book.current_page);
+            let preview_chapter = book
+                .pages
+                .get(preview_page)
+                .map(|p| p.chapter_title.as_str())
+                .unwrap_or(&book.chapter_title);
+
+            // Top row: preview text left, Go (when scrubbing) + Go to page right.
+            let btn_h = m.px(64.0);
+            let row_y = sy + m.px(26.0);
+            let goto_lbl = "Go to page";
+            let goto_w = measure_text(&self.fonts.sans_bold, goto_lbl, m.sp(24.0)) + m.px(36.0);
+            let go_w = if has_pending_jump { m.px(104.0) } else { 0.0 };
+            let btn_gap = if has_pending_jump { m.px(14.0) } else { 0.0 };
+            let right_reserved = goto_w + go_w + btn_gap + m.px(20.0);
+
+            let goto_x = w - margin - goto_w;
+            stroke_rect(pixmap, goto_x, row_y, goto_w, btn_h, ink::rule(), m.px(2.0));
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans_bold,
+                goto_lbl,
+                m.sp(24.0),
+                goto_x + goto_w / 2.0,
+                row_y + btn_h / 2.0 + m.sp(24.0) * 0.34,
+                ink::ink(),
+            );
+            self.register_hit(goto_x, row_y, goto_w, btn_h, Action::OpenGoToPage);
+
+            if has_pending_jump {
+                let go_x = goto_x - btn_gap - go_w;
+                self.button_primary(
+                    pixmap,
+                    m,
+                    go_x,
+                    row_y,
+                    go_w,
+                    btn_h,
+                    "Go",
+                    Action::ConfirmScrubberJump,
+                );
+            }
+
+            let preview_line = if preview_chapter.is_empty() {
+                format!("p. {} of {}", preview_page + 1, book.total_pages)
+            } else {
+                format!(
+                    "p. {} of {} · {}",
+                    preview_page + 1,
+                    book.total_pages,
+                    preview_chapter
+                )
+            };
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif.clone(),
+                &preview_line,
+                m.sp(28.0),
+                margin,
+                row_y + btn_h / 2.0 + m.sp(28.0) * 0.32,
+                (pw - right_reserved).max(m.px(120.0)),
+                ink::ink(),
+            );
+
+            // Interactive progress track
+            let track_y = sy + m.px(144.0);
+            let frac = if book.total_pages <= 1 {
+                0.0
+            } else {
+                (preview_page as f32 / (book.total_pages - 1) as f32).clamp(0.0, 1.0)
+            };
+            fill_rect(
+                pixmap,
+                margin,
+                track_y - m.px(2.0),
+                pw,
+                m.px(4.0),
+                ink::wash(),
+            );
+            fill_rect(
+                pixmap,
+                margin,
+                track_y - m.px(3.0),
+                pw * frac,
+                m.px(6.0),
+                ink::ink(),
+            );
+            let knob_x = margin + pw * frac;
+            let knob_r = m.px(16.0);
+            fill_circle(pixmap, knob_x, track_y, knob_r, ink::paper());
+            stroke_circle(pixmap, knob_x, track_y, knob_r, ink::ink(), m.px(4.0));
+            if has_pending_jump {
+                fill_circle(pixmap, knob_x, track_y, m.px(6.0), ink::ink());
+            }
+            self.scrubber_track = Some(Rect {
+                x: margin.max(0.0) as u32,
+                y: (track_y - m.px(42.0)).max(0.0) as u32,
+                width: pw.max(1.0) as u32,
+                height: m.px(84.0) as u32,
+            });
+
+            // Endpoints
+            let es = m.sp(18.0);
+            let eb = sy + m.px(198.0);
+            self.caps(pixmap, "1", es, margin, eb, ink::faint());
+            let end_lbl = format!("{}", book.total_pages);
+            let ew = self.caps_width(&end_lbl, es);
+            self.caps(pixmap, &end_lbl, es, w - margin - ew, eb, ink::faint());
         }
     }
 
@@ -2028,11 +2907,11 @@ impl Shell {
         fill_rect(pixmap, 0.0, sy, w, sheet_h, ink::paper());
         draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
 
-        // Header: label + sync state.
+        // Header: label + "Select words" refinement link + sync dot.
         let mut y = sy + m.px(56.0);
         self.caps(pixmap, "Highlight", m.sp(20.0), margin, y, ink::ink());
         let ss = m.sp(20.0);
-        if !hl.synced {
+        let right_edge = if !hl.synced {
             fill_circle(
                 pixmap,
                 w - margin - m.px(5.0),
@@ -2040,7 +2919,21 @@ impl Shell {
                 m.px(5.0),
                 ink::ink(),
             );
-        }
+            w - margin - m.px(28.0)
+        } else {
+            w - margin
+        };
+        let sw_label = "Select words";
+        let sw_w = measure_text(&self.fonts.sans_bold, sw_label, m.sp(24.0));
+        let sw_x = right_edge - sw_w;
+        self.text_link(pixmap, m, sw_label, sw_x, y);
+        self.register_hit(
+            sw_x - m.px(24.0),
+            sy,
+            sw_w + m.px(48.0),
+            m.px(80.0),
+            Action::StartWordSelection,
+        );
 
         // Pens.
         y += m.px(28.0);
@@ -2240,6 +3133,332 @@ impl Shell {
             bh,
             Action::DeleteActiveHighlight,
         );
+    }
+
+    // =====================================================================
+    // Search in open book (#75)
+    // =====================================================================
+    pub(crate) fn draw_book_search(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+
+        let kbd_open = self.state.book_search_keyboard_open;
+        let toggle_label = if kbd_open {
+            "Hide keyboard"
+        } else {
+            "Keyboard"
+        };
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Back to book", Action::CloseBookSearch),
+            HeadRight::Link(toggle_label, Action::ToggleBookSearchKeyboard),
+        );
+
+        let book_title = self
+            .state
+            .active_book()
+            .map(|b| b.title.clone())
+            .unwrap_or_default();
+        let mut y = top + m.px(44.0);
+        let label = if book_title.is_empty() {
+            "Search book".to_string()
+        } else {
+            format!("Search · {book_title}")
+        };
+        let label_fit = truncate_to_width(
+            &self.fonts.sans_bold,
+            &label.to_uppercase(),
+            m.sp(18.0),
+            max_w,
+        );
+        self.caps(pixmap, &label_fit, m.sp(18.0), margin, y, ink::muted());
+        y += m.px(12.0);
+
+        let query = self.state.book_search_query.clone();
+        let input_y = y;
+        let clear_w = if query.is_empty() { 0.0 } else { m.px(72.0) };
+        y = self.input_line(
+            pixmap,
+            m,
+            input_y,
+            &query,
+            "Type a word or phrase…",
+            kbd_open,
+        );
+        if !kbd_open {
+            self.register_hit(
+                margin,
+                input_y,
+                (max_w - clear_w).max(0.0),
+                y - input_y,
+                Action::ToggleBookSearchKeyboard,
+            );
+        }
+        if !query.is_empty() {
+            let cx = w - margin - clear_w;
+            let row_h = y - input_y;
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans_bold,
+                "×",
+                m.sp(38.0),
+                cx + clear_w / 2.0,
+                input_y + row_h / 2.0 + m.sp(38.0) * 0.30,
+                ink::muted(),
+            );
+            self.register_hit(cx, input_y, clear_w, row_h, Action::ClearBookSearch);
+        }
+
+        let total_hits = self.state.book_search_results.total_hits;
+        let shown_hits_total = self.state.book_search_results.hits.len();
+        y += m.px(36.0);
+        let summary = if query.trim().is_empty() {
+            "Search matches text without case or accents".to_string()
+        } else if total_hits == 0 {
+            format!("No matches for “{}”", query.trim())
+        } else if total_hits == 1 {
+            "1 match".to_string()
+        } else if total_hits > shown_hits_total {
+            format!("Showing first {shown_hits_total} of {total_hits} matches")
+        } else {
+            format!("{total_hits} matches")
+        };
+        self.caps(pixmap, &summary, m.sp(18.0), margin, y, ink::muted());
+        y += m.px(16.0);
+        draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(2.0));
+        y += m.px(12.0);
+
+        let bottom = if kbd_open {
+            h - m.keyboard_h() - m.px(8.0)
+        } else {
+            h - m.px(24.0)
+        };
+        let avail_h = (bottom - y).max(0.0);
+        let row_h = m.px(156.0);
+        let pager_h = m.px(TAP_H);
+
+        if query.trim().is_empty() {
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif_italic,
+                "Type below to search this book.",
+                m.sp(34.0),
+                w / 2.0,
+                y + avail_h * 0.45,
+                ink::muted(),
+            );
+        } else if shown_hits_total == 0 {
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif_italic,
+                "No passages matched.",
+                m.sp(34.0),
+                w / 2.0,
+                y + avail_h * 0.45,
+                ink::muted(),
+            );
+        } else {
+            let fits_no_pager = (avail_h / row_h).floor().max(1.0) as usize;
+            let per_page = if shown_hits_total > fits_no_pager {
+                ((avail_h - pager_h) / row_h).floor().max(1.0) as usize
+            } else {
+                fits_no_pager
+            };
+            let total_pages = shown_hits_total.div_ceil(per_page).max(1);
+            let page = self.state.book_search_page.min(total_pages - 1);
+            self.state.book_search_page = page;
+
+            let start = page * per_page;
+            let end = (start + per_page).min(shown_hits_total);
+            let slice: Vec<(usize, String, usize, String, String, String)> =
+                self.state.book_search_results.hits[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, hit)| {
+                        (
+                            start + offset,
+                            hit.chapter_title.clone(),
+                            hit.page_index,
+                            hit.excerpt_before.clone(),
+                            hit.excerpt_match.clone(),
+                            hit.excerpt_after.clone(),
+                        )
+                    })
+                    .collect();
+
+            for (hit_idx, chapter, page_index, before, matched, after) in slice {
+                let page_str = format!("p. {}", page_index + 1);
+                let ps = m.sp(22.0);
+                let pw_str = measure_text(&self.fonts.sans_bold, &page_str, ps);
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &page_str,
+                    ps,
+                    w - margin - pw_str,
+                    y + m.px(36.0),
+                    ink::muted(),
+                );
+                let ch_w = (max_w - pw_str - m.px(24.0)).max(m.px(120.0));
+                let ch_fit = truncate_to_width(&self.fonts.sans_bold, &chapter, m.sp(22.0), ch_w);
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &ch_fit,
+                    m.sp(22.0),
+                    margin,
+                    y + m.px(36.0),
+                    ink::muted(),
+                );
+
+                self.draw_bold_excerpt(
+                    pixmap,
+                    m,
+                    margin,
+                    y + m.px(82.0),
+                    max_w,
+                    m.sp(30.0),
+                    &before,
+                    &matched,
+                    &after,
+                );
+
+                draw_hline(
+                    pixmap,
+                    margin,
+                    y + row_h - m.px(2.0),
+                    w - margin,
+                    ink::wash(),
+                    m.px(2.0),
+                );
+                self.register_hit(
+                    margin,
+                    y,
+                    max_w,
+                    row_h,
+                    Action::SelectBookSearchHit(hit_idx),
+                );
+                y += row_h;
+            }
+
+            if total_pages > 1 {
+                self.pager(
+                    pixmap,
+                    m,
+                    bottom - pager_h,
+                    page,
+                    total_pages,
+                    Action::BookSearchPrevPage,
+                    Action::BookSearchNextPage,
+                );
+            }
+        }
+
+        if kbd_open {
+            self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+        }
+    }
+
+    /// Render a 2-line wrapped search excerpt with the matched substring in bold.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bold_excerpt(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        first_base: f32,
+        max_w: f32,
+        size: f32,
+        before: &str,
+        matched: &str,
+        after: &str,
+    ) {
+        // Split into atomic runs preserving exact boundaries around `matched`.
+        let mut tokens: Vec<(String, bool)> = Vec::new();
+        for (segment, bold) in [(before, false), (matched, true), (after, false)] {
+            if segment.is_empty() {
+                continue;
+            }
+            // Split segment into alternating whitespace and non-whitespace runs so
+            // bold matches inside words stay attached cleanly.
+            let mut cur = String::new();
+            let mut cur_ws: Option<bool> = None;
+            for ch in segment.chars() {
+                let ws = ch.is_whitespace();
+                if cur_ws == Some(ws) {
+                    cur.push(ch);
+                } else {
+                    if !cur.is_empty() {
+                        tokens.push((std::mem::take(&mut cur), bold));
+                    }
+                    cur.push(ch);
+                    cur_ws = Some(ws);
+                }
+            }
+            if !cur.is_empty() {
+                tokens.push((cur, bold));
+            }
+        }
+
+        let line_h = size * 1.32;
+        let mut line = 0usize;
+        let mut cx = x;
+        let bold_dx = m.px(0.9).max(0.6);
+
+        for (tok, is_bold) in tokens {
+            let is_ws = tok.chars().all(char::is_whitespace);
+            if is_ws && cx == x {
+                continue;
+            }
+            let font = if is_bold {
+                &self.fonts.display
+            } else {
+                &self.fonts.serif
+            };
+            let tw = measure_text(font, &tok, size);
+            if !is_ws && cx > x && cx + tw > x + max_w {
+                if line == 0 {
+                    line = 1;
+                    cx = x;
+                } else {
+                    let avail = (x + max_w - cx).max(0.0);
+                    if avail > m.px(20.0) {
+                        let clipped = truncate_to_width(font, &tok, size, avail);
+                        let base = first_base + line as f32 * line_h;
+                        draw_text(pixmap, font, &clipped, size, cx, base, ink::ink());
+                        if is_bold {
+                            draw_text(pixmap, font, &clipped, size, cx + bold_dx, base, ink::ink());
+                        }
+                    }
+                    break;
+                }
+            }
+            let base = first_base + line as f32 * line_h;
+            let avail = (x + max_w - cx).max(0.0);
+            if tw > avail && !is_ws {
+                let clipped = truncate_to_width(font, &tok, size, avail);
+                let cw = measure_text(font, &clipped, size);
+                draw_text(pixmap, font, &clipped, size, cx, base, ink::ink());
+                if is_bold {
+                    draw_text(pixmap, font, &clipped, size, cx + bold_dx, base, ink::ink());
+                    draw_hline(pixmap, cx, base + m.px(5.0), cx + cw, ink::ink(), m.px(2.0));
+                }
+                if line == 1 {
+                    break;
+                }
+                cx += cw;
+            } else {
+                draw_text(pixmap, font, &tok, size, cx, base, ink::ink());
+                if is_bold {
+                    draw_text(pixmap, font, &tok, size, cx + bold_dx, base, ink::ink());
+                    draw_hline(pixmap, cx, base + m.px(5.0), cx + tw, ink::ink(), m.px(2.0));
+                }
+                cx += tw;
+            }
+        }
     }
 
     // =====================================================================
@@ -2657,9 +3876,17 @@ impl Shell {
             planned.iter().map(|s| s.to_string()).collect()
         };
         let bh = m.px(BUTTON_H);
+        let notice = self.state.sync_low_space_message.clone();
+        let notice_h = if notice.is_some() { m.px(108.0) } else { 0.0 };
+        let progress_h = if self.state.sync_in_progress {
+            m.px(64.0)
+        } else {
+            0.0
+        };
         let actions_top = bottom - m.px(40.0) - m.px(TAP_H) - m.px(16.0) - bh;
+        let timeline_bottom = actions_top - m.px(24.0) - notice_h - progress_h;
         let row_h = m.px(92.0);
-        let max_rows = (((actions_top - m.px(24.0) - y) / row_h).floor() as usize).max(1);
+        let max_rows = (((timeline_bottom - y) / row_h).floor() as usize).max(1);
         let skip = steps.len().saturating_sub(max_rows);
         let shown: Vec<&String> = steps.iter().skip(skip).collect();
         let dot_x = margin + m.px(12.0);
@@ -2703,20 +3930,81 @@ impl Shell {
             y += row_h;
         }
 
-        self.button_primary(
-            pixmap,
-            m,
-            margin,
-            actions_top,
-            max_w,
-            bh,
-            "Sync now",
-            Action::RunSyncNow,
-        );
+        if let Some(ref msg) = notice {
+            let ny = actions_top - notice_h - m.px(12.0);
+            let box_h = notice_h - m.px(8.0);
+            stroke_rect(pixmap, margin, ny, max_w, box_h, ink::ink(), m.px(2.0));
+            let pad = m.px(20.0);
+            let lines = wrap_clamped(&self.fonts.sans_bold, msg, m.sp(24.0), max_w - pad * 2.0, 2);
+            let mut ty = ny + m.px(38.0);
+            for line in lines {
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &line,
+                    m.sp(24.0),
+                    margin + pad,
+                    ty,
+                    ink::ink(),
+                );
+                ty += m.sp(32.0);
+            }
+            self.register_hit(margin, ny, max_w, box_h, Action::OpenStorage);
+        }
+
+        if self.state.sync_in_progress {
+            let prog_label = self
+                .state
+                .sync_progress_label
+                .as_deref()
+                .unwrap_or("Syncing with Nostos…");
+            let py = actions_top - m.px(24.0);
+            self.text_fit(
+                pixmap,
+                &self.fonts.serif_italic.clone(),
+                prog_label,
+                m.sp(30.0),
+                margin,
+                py,
+                max_w,
+                ink::ink(),
+            );
+            self.button_secondary(
+                pixmap,
+                m,
+                margin,
+                actions_top,
+                max_w,
+                bh,
+                "Cancel sync",
+                Some(Action::CancelSync),
+            );
+        } else {
+            self.button_primary(
+                pixmap,
+                m,
+                margin,
+                actions_top,
+                max_w,
+                bh,
+                "Sync now",
+                Action::RunSyncNow,
+            );
+        }
         let ly = actions_top + bh + m.px(16.0);
         let base = ly + m.px(TAP_H) / 2.0 + m.sp(24.0) * 0.36;
         let ww = self.text_link(pixmap, m, "Wi-Fi networks", margin, base);
         self.register_hit(margin, ly, ww + m.px(24.0), m.px(TAP_H), Action::OpenWifi);
+        let sw = measure_text(&self.fonts.sans_bold, "Storage", m.sp(24.0));
+        let sx = (w - sw) / 2.0;
+        self.text_link(pixmap, m, "Storage", sx, base);
+        self.register_hit(
+            sx - m.px(16.0),
+            ly,
+            sw + m.px(32.0),
+            m.px(TAP_H),
+            Action::OpenStorage,
+        );
         let dw = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
         self.text_link(pixmap, m, "Done", w - margin - dw, base);
         self.register_hit(
@@ -2744,8 +4032,8 @@ impl Shell {
             Head::Back("Library", Action::OpenLibrary),
             HeadRight::Battery,
         );
-        let mut y = top + m.px(32.0);
-        let ts = m.sp(80.0);
+        let mut y = top + m.px(24.0);
+        let ts = m.sp(76.0);
         y += ts * 0.78;
         draw_text(
             pixmap,
@@ -2756,11 +4044,11 @@ impl Shell {
             y,
             ink::ink(),
         );
-        y += m.px(24.0);
+        y += m.px(20.0);
         y = self.double_rule(pixmap, m, y);
 
         // i. Nostos
-        y += m.px(52.0);
+        y += m.px(40.0);
         self.section_label(pixmap, m, margin, y, Some("i."), "Nostos");
         y += m.px(4.0);
         {
@@ -2845,7 +4133,7 @@ impl Shell {
         } else {
             "radio off".to_string()
         };
-        y += m.px(8.0);
+        y += m.px(4.0);
         draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
         y = self.leader_row(
             pixmap,
@@ -2859,10 +4147,10 @@ impl Shell {
             true,
         );
 
-        // iii. Light
-        y += m.px(52.0);
-        self.section_label(pixmap, m, margin, y, Some("iii."), "Light");
-        y += m.px(20.0);
+        // iii. Light & sleep
+        y += m.px(28.0);
+        self.section_label(pixmap, m, margin, y, Some("iii."), "Light & sleep");
+        y += m.px(12.0);
         {
             let gap = m.px(48.0);
             let col = (max_w - indent - gap) / 2.0;
@@ -2890,14 +4178,46 @@ impl Shell {
                 Action::WarmthDelta(-10),
                 Action::WarmthDelta(10),
             );
-            y += m.px(TAP_H) + m.px(16.0);
-            draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+            y += m.px(TAP_H) + m.px(4.0);
         }
+        let sleep_label = self.state.sleep_screen_mode.label();
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Sleep screen",
+            sleep_label,
+            Some(Action::ToggleSleepScreenMode),
+            false,
+        );
+        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
 
         // iv. Books & USB
-        y += m.px(52.0);
+        y += m.px(28.0);
         self.section_label(pixmap, m, margin, y, Some("iv."), "Books & USB");
-        y += m.px(4.0);
+        y += m.px(2.0);
+        let storage_summary = {
+            let used = ruelle_core::format_bytes(self.state.downloaded_bytes());
+            if let Some((free, _)) = ruelle_core::disk_space_bytes(&self.state.storage_probe_path())
+            {
+                format!("{used} · {} free", ruelle_core::format_bytes(free))
+            } else {
+                used
+            }
+        };
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Storage",
+            &storage_summary,
+            Some(Action::OpenStorage),
+            true,
+        );
         let books = match self.state.books.len() {
             1 => "1 book".to_string(),
             n => format!("{n} books"),
@@ -2937,11 +4257,11 @@ impl Shell {
         );
 
         // v. Return to Kobo Nickel (two taps).
-        y += m.px(8.0);
+        y += m.px(4.0);
         draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
         if self.state.revert_confirmation_armed {
             let bh = m.px(BUTTON_H);
-            y += m.px(16.0);
+            y += m.px(12.0);
             self.button_primary(
                 pixmap,
                 m,
@@ -2969,8 +4289,8 @@ impl Shell {
 
         // Colophon.
         let bottom = self.content_bottom(m, h, false);
-        let cy = bottom - m.px(36.0);
-        if cy > y + m.px(40.0) {
+        let cy = bottom - m.px(28.0);
+        if cy > y + m.px(28.0) {
             let text = format!("Ruelle {}", env!("CARGO_PKG_VERSION"));
             let cs = m.sp(26.0);
             let tw = measure_text(&self.fonts.serif_italic, &text, cs);
@@ -2992,6 +4312,274 @@ impl Shell {
                 ink::muted(),
             );
         }
+    }
+
+    // =====================================================================
+    // Storage manager (#82)
+    // =====================================================================
+    pub(crate) fn draw_storage(&mut self, pixmap: &mut Pixmap, m: Metrics, _is_color: bool) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+        let top = self.running_head(
+            pixmap,
+            m,
+            Head::Back("Settings", Action::OpenSettings),
+            HeadRight::Battery,
+        );
+        let bottom = self.content_bottom(m, h, false);
+
+        struct StorageEntry {
+            id: String,
+            title: String,
+            author: String,
+            file_size: u64,
+            last_opened: String,
+            badge: Option<&'static str>,
+        }
+        let entries: Vec<StorageEntry> = self
+            .state
+            .downloaded_books()
+            .into_iter()
+            .map(|(_, b)| {
+                let badge = if b.is_protected_from_auto_removal() {
+                    if b.shelf_tags.iter().any(|t| t.eq_ignore_ascii_case("kobo")) {
+                        Some("kobo")
+                    } else {
+                        Some("reading")
+                    }
+                } else if b.is_finished() {
+                    Some("finished")
+                } else {
+                    None
+                };
+                StorageEntry {
+                    id: b.id.clone(),
+                    title: b.title.clone(),
+                    author: b.author.clone(),
+                    file_size: b.file_size,
+                    last_opened: b.last_opened_at.clone(),
+                    badge,
+                }
+            })
+            .collect();
+        let downloaded_count = entries.len();
+        let used_label = ruelle_core::format_bytes(self.state.downloaded_bytes());
+        let book_noun = if downloaded_count == 1 {
+            "book"
+        } else {
+            "books"
+        };
+        let sub = if let Some((free, total)) =
+            ruelle_core::disk_space_bytes(&self.state.storage_probe_path())
+        {
+            format!(
+                "{used_label} in {downloaded_count} {book_noun} · {} free of {}",
+                ruelle_core::format_bytes(free),
+                ruelle_core::format_bytes(total)
+            )
+        } else {
+            format!("{used_label} in {downloaded_count} downloaded {book_noun}")
+        };
+
+        let mut y = self.title_block(pixmap, m, top, None, "Storage", false, Some(&sub));
+        y = self.double_rule(pixmap, m, y);
+
+        // Download policy setting: All books (default) · Only books I am reading.
+        let policy_label = self.state.download_policy.label();
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            0.0,
+            None,
+            "Download",
+            policy_label,
+            Some(Action::ToggleDownloadPolicy),
+            true,
+        );
+
+        let bh = m.px(BUTTON_H);
+        let selected_count = self.state.storage_selected_book_ids.len();
+        let finished_count = self.state.removable_finished_count();
+        let has_selected = selected_count > 0;
+        let actions_h = if has_selected {
+            bh * 2.0 + m.px(20.0)
+        } else {
+            bh
+        };
+        let actions_top = bottom - m.px(24.0) - actions_h;
+        let pager_h = m.px(TAP_H);
+        let list_limit = actions_top - m.px(16.0) - pager_h;
+
+        if entries.is_empty() {
+            let cy = (y + actions_top) / 2.0 - m.px(20.0);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.display,
+                "No downloaded books",
+                m.sp(46.0),
+                w / 2.0,
+                cy,
+                ink::ink(),
+            );
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif_italic,
+                "Books stay in Nostos with your highlights and progress.",
+                m.sp(28.0),
+                w / 2.0,
+                cy + m.px(48.0),
+                ink::muted(),
+            );
+        } else {
+            let row_h = m.px(108.0);
+            let per_page = (((list_limit - y) / row_h).floor() as usize).max(1);
+            let total_pages = entries.len().div_ceil(per_page).max(1);
+            if self.state.storage_page >= total_pages {
+                self.state.storage_page = total_pages - 1;
+            }
+            let page = self.state.storage_page;
+            let start = page * per_page;
+            let end = (start + per_page).min(entries.len());
+            let now = chrono::Utc::now();
+
+            for (
+                i,
+                StorageEntry {
+                    id,
+                    title,
+                    author,
+                    file_size,
+                    last_opened,
+                    badge,
+                },
+            ) in entries[start..end].iter().enumerate()
+            {
+                let selected = self.state.storage_selected_book_ids.iter().any(|s| s == id);
+                let box_sz = m.px(32.0);
+                let bx = margin;
+                let by = y + (row_h - box_sz) / 2.0;
+                if selected {
+                    fill_rect(pixmap, bx, by, box_sz, box_sz, ink::ink());
+                    draw_text_centered(
+                        pixmap,
+                        &self.fonts.sans_bold,
+                        "✓",
+                        m.sp(24.0),
+                        bx + box_sz / 2.0,
+                        by + box_sz * 0.78,
+                        ink::paper(),
+                    );
+                } else {
+                    stroke_rect(pixmap, bx, by, box_sz, box_sz, ink::ink(), m.px(2.5));
+                }
+
+                let size_str = ruelle_core::format_bytes(*file_size);
+                let sw = measure_text(&self.fonts.sans_bold, &size_str, m.sp(24.0));
+                draw_text(
+                    pixmap,
+                    &self.fonts.sans_bold,
+                    &size_str,
+                    m.sp(24.0),
+                    w - margin - sw,
+                    y + m.px(52.0),
+                    ink::ink(),
+                );
+
+                let text_x = bx + box_sz + m.px(24.0);
+                let text_w = (w - margin - sw - m.px(24.0) - text_x).max(m.px(120.0));
+                self.text_fit(
+                    pixmap,
+                    &self.fonts.serif.clone(),
+                    title,
+                    m.sp(32.0),
+                    text_x,
+                    y + m.px(48.0),
+                    text_w,
+                    ink::ink(),
+                );
+
+                let opened = ruelle_core::friendly_time(last_opened, now);
+                let meta = match badge {
+                    Some(tag) => format!("{author} · {opened} · {tag}"),
+                    None => format!("{author} · {opened}"),
+                };
+                self.text_fit(
+                    pixmap,
+                    &self.fonts.sans.clone(),
+                    &meta,
+                    m.sp(21.0),
+                    text_x,
+                    y + m.px(84.0),
+                    text_w,
+                    ink::muted(),
+                );
+
+                if start + i + 1 < end {
+                    draw_hline(
+                        pixmap,
+                        text_x,
+                        y + row_h - m.px(2.0),
+                        w - margin,
+                        ink::wash(),
+                        m.px(2.0),
+                    );
+                }
+                self.register_hit(
+                    margin,
+                    y,
+                    max_w,
+                    row_h,
+                    Action::ToggleStorageSelect(id.clone()),
+                );
+                y += row_h;
+            }
+
+            if total_pages > 1 {
+                self.pager(
+                    pixmap,
+                    m,
+                    actions_top - m.px(12.0) - pager_h,
+                    page,
+                    total_pages,
+                    Action::StoragePrevPage,
+                    Action::StorageNextPage,
+                );
+            }
+        }
+
+        let mut btn_y = actions_top;
+        if has_selected {
+            let label = format!("Remove selected ({selected_count})");
+            self.button_primary(
+                pixmap,
+                m,
+                margin,
+                btn_y,
+                max_w,
+                bh,
+                &label,
+                Action::RemoveSelectedDownloads,
+            );
+            btn_y += bh + m.px(16.0);
+        }
+        let finished_label = if finished_count > 0 {
+            format!("Remove finished books ({finished_count})")
+        } else {
+            "Remove finished books".to_string()
+        };
+        self.button_secondary(
+            pixmap,
+            m,
+            margin,
+            btn_y,
+            max_w,
+            bh,
+            &finished_label,
+            (finished_count > 0).then_some(Action::RemoveFinishedDownloads),
+        );
     }
 
     // =====================================================================
@@ -3432,8 +5020,170 @@ impl Shell {
         }
     }
 
+    /// Sleep screen (#78): shows the current/last-read book's cover (embedded
+    /// EPUB image when present, else the generated typographic cover), title,
+    /// author and progress by default, or the classic dark bookcloth Ruelle design.
+    pub(crate) fn paint_sleep(&self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        if self.state.sleep_screen_mode == SleepScreenMode::BookCover {
+            if let Some(book) = self.state.sleep_screen_book() {
+                self.paint_sleep_book_cover(pixmap, m, book, is_color);
+                return;
+            }
+        }
+        self.paint_sleep_ruelle_design(pixmap, m);
+    }
+
+    fn paint_sleep_book_cover(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        book: &ruelle_core::Book,
+        is_color: bool,
+    ) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        pixmap.fill(ink::paper());
+
+        let inset = m.px(32.0);
+        stroke_rect(
+            pixmap,
+            inset,
+            inset,
+            w - inset * 2.0,
+            h - inset * 2.0,
+            ink::wash(),
+            m.px(2.0),
+        );
+
+        let cover_top = m.px(108.0);
+        let max_cw = w * 0.66;
+        let max_ch = h * 0.54;
+
+        let embedded_cover = book
+            .file_path
+            .as_deref()
+            .filter(|_| book.format == BookFormat::Epub)
+            .and_then(ruelle_core::reader::extract_epub_cover)
+            .and_then(|bytes| decode_image_to_pixmap(&bytes));
+
+        let cover_bottom = if let Some(cover_pm) = embedded_cover {
+            let (dx, dy, dw, dh) = draw_pixmap_fit(
+                pixmap,
+                &cover_pm,
+                (w - max_cw) / 2.0,
+                cover_top,
+                max_cw,
+                max_ch,
+                !is_color,
+            );
+            stroke_rect(pixmap, dx, dy, dw, dh, ink::ink(), m.px(2.0));
+            dy + dh
+        } else {
+            let cw = (max_ch * 0.67).min(max_cw).round();
+            let ch = (cw / 0.67).min(max_ch).round();
+            let cx = ((w - cw) / 2.0).round();
+            let cy = (cover_top + (max_ch - ch) / 2.0).round();
+            self.cover(
+                pixmap,
+                m,
+                cx,
+                cy,
+                cw,
+                ch,
+                &book.title,
+                &book.author,
+                CoverStyle::for_title(&book.title),
+            );
+            cy + ch
+        };
+
+        let mut y = cover_bottom + m.px(52.0);
+        let ts = m.sp(52.0);
+        for line in wrap_clamped(&self.fonts.display, &book.title, ts, w * 0.78, 2) {
+            y += ts * 1.12;
+            draw_text_centered(
+                pixmap,
+                &self.fonts.display,
+                &line,
+                ts,
+                w / 2.0,
+                y,
+                ink::ink(),
+            );
+        }
+
+        y += m.px(44.0);
+        let author =
+            truncate_to_width(&self.fonts.serif_italic, &book.author, m.sp(30.0), w * 0.78);
+        draw_text_centered(
+            pixmap,
+            &self.fonts.serif_italic,
+            &author,
+            m.sp(30.0),
+            w / 2.0,
+            y,
+            ink::muted(),
+        );
+
+        y += m.px(46.0);
+        let pw = m.px(380.0);
+        self.progress_rule(
+            pixmap,
+            m,
+            w / 2.0 - pw / 2.0,
+            y,
+            pw,
+            book.percent,
+            ink::ink(),
+            ink::rule(),
+        );
+
+        y += m.px(46.0);
+        let progress_caption = if book.percent >= 100 {
+            "Finished".to_string()
+        } else if book.loaded && book.total_pages > 1 {
+            format!(
+                "{}% · p. {} of {}",
+                book.percent,
+                book.current_page + 1,
+                book.total_pages
+            )
+        } else {
+            format!("{}%", book.percent)
+        };
+        draw_text_centered(
+            pixmap,
+            &self.fonts.sans,
+            &progress_caption,
+            m.sp(22.0),
+            w / 2.0,
+            y,
+            ink::muted(),
+        );
+
+        // Quiet Ruelle colophon at the foot when vertical space allows.
+        let foot_y = h - m.px(64.0);
+        if foot_y > y + m.px(48.0) {
+            let gh = m.px(24.0);
+            let label = "Asleep";
+            let ls = m.sp(20.0);
+            let lw = self.caps_width(label, ls);
+            let total = gh * 0.91 + m.px(16.0) + lw;
+            let sx = w / 2.0 - total / 2.0;
+            draw_ruelle_glyph(pixmap, sx, foot_y - gh * 0.85, gh, ink::muted());
+            self.caps(
+                pixmap,
+                label,
+                ls,
+                sx + gh * 0.91 + m.px(16.0),
+                foot_y,
+                ink::faint(),
+            );
+        }
+    }
+
     /// Dark bookcloth sleep screen with the mark and the book in hand.
-    pub(crate) fn paint_sleep(&self, pixmap: &mut Pixmap, m: Metrics) {
+    fn paint_sleep_ruelle_design(&self, pixmap: &mut Pixmap, m: Metrics) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         pixmap.fill(ink::cloth());
@@ -3464,7 +5214,7 @@ impl Shell {
         draw_ruelle_glyph(pixmap, w / 2.0 - gw / 2.0, gy, gh, ink::paper());
 
         let mut y = gy + gh + m.px(128.0);
-        if let Some(book) = self.state.active_book() {
+        if let Some(book) = self.state.sleep_screen_book() {
             for line in wrap_clamped(
                 &self.fonts.serif_italic,
                 &book.title,
@@ -3606,6 +5356,32 @@ fn roman(mut n: usize) -> String {
     }
     out.push('.');
     out
+}
+
+fn advance_line_char_offset(para_chars: &[char], from: usize, line: &str) -> usize {
+    let mut i = from;
+    let n = para_chars.len();
+    while i < n && para_chars[i].is_whitespace() {
+        i += 1;
+    }
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            while i < n && para_chars[i].is_whitespace() {
+                i += 1;
+            }
+        } else {
+            while i < n && para_chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i < n && para_chars[i] == ch {
+                i += 1;
+            }
+        }
+    }
+    while i < n && para_chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
 }
 
 /// Body text frame of the reader page; shared with the paginator so a page

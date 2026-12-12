@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.13"
+version = "0.3.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -31,3 +31,4 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 tempfile = "3"
 libc = "0.2"
 ureq = { version = "2.10", default-features = false, features = ["json", "tls"] }
+zune-jpeg = "0.4"

@@ -421,6 +421,28 @@ pub fn draw_chevron(
     }
 }
 
+/// Crisp magnifying glass icon centred near `(cx, cy)` with lens radius `r`.
+pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, width: f32) {
+    let lx = cx - r * 0.22;
+    let ly = cy - r * 0.22;
+    stroke_circle(pixmap, lx, ly, r, color, width);
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    let mut pb = PathBuilder::new();
+    pb.move_to(lx + r * diag, ly + r * diag);
+    pb.line_to(lx + r * 1.85 * diag, ly + r * 1.85 * diag);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: tiny_skia::LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
 pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
     measure_tracked(font, text, size, 0.0)
 }
@@ -651,4 +673,160 @@ pub fn draw_tracked(
         cursor_x += scaled.h_advance(gid);
         prev = Some(gid);
     }
+}
+
+/// Decode raw PNG or JPEG image bytes (e.g. an EPUB cover) into an opaque
+/// paper-composited `tiny_skia::Pixmap`. Returns `None` on unsupported or
+/// malformed inputs or absurd dimensions.
+pub fn decode_image_to_pixmap(bytes: &[u8]) -> Option<Pixmap> {
+    const MAX_DIM: u32 = 6000;
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().ok()?;
+        let info = reader.info();
+        let (w, h) = (info.width, info.height);
+        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+            return None;
+        }
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let out_info = reader.next_frame(&mut buf).ok()?;
+        let raw = &buf[..out_info.buffer_size()];
+        let mut pm = Pixmap::new(w, h)?;
+        let dst = pm.data_mut();
+        match out_info.color_type {
+            png::ColorType::Rgba => {
+                for (src_px, dst_px) in raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    composite_over_paper(src_px[0], src_px[1], src_px[2], src_px[3], dst_px);
+                }
+            }
+            png::ColorType::Rgb => {
+                for (src_px, dst_px) in raw
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    dst_px[0] = src_px[0];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[2];
+                    dst_px[3] = 255;
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                for (src_px, dst_px) in raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    composite_over_paper(src_px[0], src_px[0], src_px[0], src_px[1], dst_px);
+                }
+            }
+            png::ColorType::Grayscale => {
+                for (&g, dst_px) in raw.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+                    dst_px[0] = g;
+                    dst_px[1] = g;
+                    dst_px[2] = g;
+                    dst_px[3] = 255;
+                }
+            }
+            png::ColorType::Indexed => return None,
+        }
+        return Some(pm);
+    }
+
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        use zune_jpeg::zune_core::colorspace::ColorSpace;
+        use zune_jpeg::zune_core::options::DecoderOptions;
+        let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(bytes, opts);
+        decoder.decode_headers().ok()?;
+        let (w, h) = decoder.dimensions()?;
+        if w == 0 || h == 0 || w as u32 > MAX_DIM || h as u32 > MAX_DIM {
+            return None;
+        }
+        let rgba = decoder.decode().ok()?;
+        let mut pm = Pixmap::new(w as u32, h as u32)?;
+        let dst = pm.data_mut();
+        if rgba.len() == dst.len() {
+            dst.copy_from_slice(&rgba);
+            for px in dst.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            return Some(pm);
+        }
+    }
+
+    None
+}
+
+fn composite_over_paper(r: u8, g: u8, b: u8, a: u8, dst: &mut [u8; 4]) {
+    if a == 255 {
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = 255;
+    } else {
+        let af = a as u16;
+        let inv = 255 - af;
+        dst[0] = ((r as u16 * af + 255 * inv) / 255) as u8;
+        dst[1] = ((g as u16 * af + 255 * inv) / 255) as u8;
+        dst[2] = ((b as u16 * af + 255 * inv) / 255) as u8;
+        dst[3] = 255;
+    }
+}
+
+/// Draw `src` centered and aspect-fit inside `(x, y, max_w, max_h)`.
+/// When `grayscale` is true (BW e-ink panels), converts pixels to Rec. 709 luminance.
+/// Returns the actual drawn rectangle `(dx, dy, dw, dh)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pixmap_fit(
+    dst: &mut Pixmap,
+    src: &Pixmap,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    max_h: f32,
+    grayscale: bool,
+) -> (f32, f32, f32, f32) {
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
+    let scale = (max_w / sw).min(max_h / sh);
+    let dw = (sw * scale).round().max(1.0);
+    let dh = (sh * scale).round().max(1.0);
+    let dx = (x + (max_w - dw) / 2.0).round();
+    let dy = (y + (max_h - dh) / 2.0).round();
+
+    let gray_buf;
+    let to_draw = if grayscale {
+        let mut copy = src.clone();
+        for px in copy.data_mut().as_chunks_mut::<4>().0 {
+            let luma = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            px[0] = luma;
+            px[1] = luma;
+            px[2] = luma;
+            px[3] = 255;
+        }
+        gray_buf = copy;
+        &gray_buf
+    } else {
+        src
+    };
+
+    let paint = tiny_skia::PixmapPaint {
+        opacity: 1.0,
+        blend_mode: tiny_skia::BlendMode::SourceOver,
+        quality: tiny_skia::FilterQuality::Bilinear,
+    };
+    let tf = Transform::from_scale(dw / sw, dh / sh).post_translate(dx, dy);
+    dst.draw_pixmap(0, 0, to_draw.as_ref(), &paint, tf, None);
+    (dx, dy, dw, dh)
 }

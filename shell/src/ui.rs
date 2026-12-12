@@ -8,9 +8,9 @@
 //! All sizes are 300-PPI reference pixels scaled through [`Metrics`].
 
 use crate::draw::{
-    draw_chevron, draw_dotted_hline, draw_hline, draw_ruelle_glyph, draw_text, draw_text_centered,
-    draw_tracked, fill_circle, fill_rect, ink, measure_text, measure_tracked, stroke_circle,
-    stroke_rect, stroke_rect_dashed, truncate_to_width,
+    draw_chevron, draw_dotted_hline, draw_hline, draw_ruelle_glyph, draw_search_icon, draw_text,
+    draw_text_centered, draw_tracked, fill_circle, fill_rect, ink, measure_text, measure_tracked,
+    stroke_circle, stroke_rect, stroke_rect_dashed, truncate_to_width,
 };
 use crate::{Action, Metrics, Shell};
 use ab_glyph::FontArc;
@@ -40,6 +40,8 @@ pub(crate) enum Head<'a> {
 pub(crate) enum HeadRight<'a> {
     /// Sync (with pending count), Settings and battery.
     Full,
+    /// Search icon plus Sync (with pending count), Settings and battery.
+    FullWithSearch { action: Action, active: bool },
     /// Battery only.
     Battery,
     /// A text link (for example "Wi-Fi" or "Scan").
@@ -152,7 +154,11 @@ impl Shell {
 
         let mut rx = w - margin;
         match right {
-            HeadRight::Full => {
+            HeadRight::Full | HeadRight::FullWithSearch { .. } => {
+                let search_opt = match right {
+                    HeadRight::FullWithSearch { action, active } => Some((action, active)),
+                    _ => None,
+                };
                 rx = self.battery(pixmap, m, rx, mid);
                 rx -= m.px(40.0);
                 // Settings gear
@@ -205,6 +211,22 @@ impl Shell {
                     head_h,
                     Action::OpenSync,
                 );
+                if let Some((search_action, active)) = search_opt {
+                    let sr = m.px(13.0);
+                    let scx = sx - m.px(46.0) - sr;
+                    draw_search_icon(pixmap, scx, mid, sr, ink::ink(), m.px(3.5));
+                    if active {
+                        fill_rect(
+                            pixmap,
+                            scx - m.px(18.0),
+                            head_h - m.px(10.0),
+                            m.px(36.0),
+                            m.px(4.0),
+                            ink::ink(),
+                        );
+                    }
+                    self.register_hit(scx - m.px(44.0), 0.0, m.px(88.0), head_h, search_action);
+                }
             }
             HeadRight::Battery => {
                 self.battery(pixmap, m, rx, mid);
@@ -355,18 +377,42 @@ impl Shell {
         items: &[(String, bool, Action)],
         trailing: Option<&str>,
     ) -> f32 {
+        self.tabs_with_control(pixmap, m, top, items, None, trailing)
+    }
+
+    /// Small-caps tabs with an optional tappable small-caps control placed right
+    /// next to the trailing count (used for Library's "Sort: Recent" control).
+    pub(crate) fn tabs_with_control(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        items: &[(String, bool, Action)],
+        control: Option<(&str, Action)>,
+        trailing: Option<&str>,
+    ) -> f32 {
         let w = pixmap.width() as f32;
         let margin = m.margin(w);
         let size = m.sp(22.0);
+        let ctrl_size = m.sp(20.0);
         let row_h = m.px(TAP_H);
         let first_base = top + row_h / 2.0 + size * 0.36;
-        let gap = m.px(36.0);
+        let gap = m.px(32.0);
         let trailing_w = trailing
-            .map(|t| measure_text(&self.fonts.serif_italic, t, m.sp(26.0)) + gap)
+            .map(|t| measure_text(&self.fonts.serif_italic, t, m.sp(26.0)))
             .unwrap_or(0.0);
+        let control_w = control
+            .as_ref()
+            .map(|(label, _)| self.caps_width(label, ctrl_size) + m.px(24.0))
+            .unwrap_or(0.0);
+        let right_reserved = if trailing_w > 0.0 || control_w > 0.0 {
+            trailing_w + control_w + gap
+        } else {
+            0.0
+        };
         // Tabs that do not fit wrap onto another row (many topic kinds);
         // dropping them made those kinds impossible to filter by.
-        let mut limit = w - margin - trailing_w;
+        let mut limit = w - margin - right_reserved;
         let mut row_top = top;
         let mut x = margin;
         for (label, active, action) in items {
@@ -386,18 +432,31 @@ impl Shell {
             x += tw + gap;
         }
         let base = first_base;
+        let mut rx = w - margin;
         if let Some(t) = trailing {
             let ts = m.sp(26.0);
             let tw = measure_text(&self.fonts.serif_italic, t, ts);
+            rx -= tw;
             draw_text(
                 pixmap,
                 &self.fonts.serif_italic,
                 t,
                 ts,
-                w - margin - tw,
+                rx,
                 base,
                 ink::muted(),
             );
+        }
+        if let Some((label, action)) = control {
+            let cw = self.caps_width(label, ctrl_size);
+            if trailing.is_some() {
+                rx -= m.px(24.0);
+            }
+            let cx = rx - cw;
+            let cbase = top + row_h / 2.0 + ctrl_size * 0.36;
+            self.caps(pixmap, label, ctrl_size, cx, cbase, ink::ink());
+            fill_rect(pixmap, cx, cbase + m.px(10.0), cw, m.px(2.0), ink::ink());
+            self.register_hit(cx - m.px(16.0), top, cw + m.px(32.0), row_h, action);
         }
         row_top + row_h
     }

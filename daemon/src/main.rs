@@ -3,12 +3,13 @@
 
 use ruelle_core::store::RuelleStore;
 use ruelle_protocol::SyncReason;
-use ruelled::ipc::serve_one;
+use ruelled::ipc::serve_loop;
 use ruelled::sync::{DaemonPaths, NoopRadioGate, RadioGate, SyncClient};
 use ruelled::wifi::KoboWifiGate;
 use std::fs;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 enum ActiveRadio {
     Kobo(KoboWifiGate),
@@ -100,8 +101,8 @@ fn main() -> Result<(), String> {
         data_dir,
         books_dir,
     };
-    let mut store = RuelleStore::open(paths.db_path()).map_err(|e| e.to_string())?;
-    let client = SyncClient::new(paths.clone());
+    let store = RuelleStore::open(paths.db_path()).map_err(|e| e.to_string())?;
+    let client = Arc::new(SyncClient::new(paths.clone()));
 
     let mut radio = if !disable_wifi_gate && wifi_script.is_file() {
         let mut gate = KoboWifiGate::new(&wifi_script);
@@ -127,9 +128,6 @@ fn main() -> Result<(), String> {
     }
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| format!("bind {}: {e}", socket_path.display()))?;
-    loop {
-        if let Err(e) = serve_one(&listener, &client, &mut radio, &mut store, &paths) {
-            eprintln!("ruelled ipc error: {e}");
-        }
-    }
+    serve_loop(listener, client, radio, store, paths);
+    Ok(())
 }

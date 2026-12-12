@@ -10,7 +10,7 @@ mod ui;
 
 pub use draw::{draw_ruelle_mark, FontPack};
 
-use ruelle_core::{AppState, LibraryFilter, NotesFilter, Screen, WifiEditField};
+use ruelle_core::{AppState, LibraryFilter, LibrarySort, NotesFilter, Screen, WifiEditField};
 use ruelle_platform::{Display, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
 use std::time::{Duration, Instant};
@@ -31,6 +31,12 @@ pub enum Action {
     ConnectWifi,
     OpenBook(usize),
     SetLibraryFilter(LibraryFilter),
+    CycleLibrarySort,
+    SetLibrarySort(LibrarySort),
+    ToggleLibrarySearch,
+    CloseLibrarySearch,
+    ClearLibrarySearch,
+    ToggleLibrarySearchKeyboard,
     LibraryPrevPage,
     LibraryNextPage,
     FilterKind(Option<usize>),
@@ -45,6 +51,18 @@ pub enum Action {
     NextPage,
     PrevPage,
     ToggleReaderOverlay,
+    CloseReaderOverlay,
+    CloseReaderModal,
+    ToggleFooterProgress,
+    ScrubberPreview(usize),
+    ConfirmScrubberJump,
+    OpenGoToPage,
+    CloseGoToPage,
+    GoToPageDigit(char),
+    GoToPageBackspace,
+    ConfirmGoToPage,
+    JumpBack,
+    DismissJumpBack,
     ToggleToc,
     TocPrevPage,
     TocNextPage,
@@ -57,6 +75,7 @@ pub enum Action {
     CycleMargin,
     CycleLineHeight,
     ToggleTypeface,
+    SetFullRefreshInterval(u32),
     ToggleHighlightsPanel,
     OpenHighlight(usize),
     HighlightParagraph(usize),
@@ -82,6 +101,7 @@ pub enum Action {
     JumpToRemoteProgress,
     DismissRemoteProgress,
     ToggleAutoSyncProgress,
+    ToggleSleepScreenMode,
     FrontlightDelta(i8),
     WarmthDelta(i8),
     ExportMarkdown,
@@ -95,12 +115,69 @@ pub enum Action {
     ArmRevertToNickel,
     ConfirmRevertToNickel,
     RunSyncNow,
+    CancelSync,
+    OpenStorage,
+    ToggleDownloadPolicy,
+    ToggleStorageSelect(String),
+    RemoveSelectedDownloads,
+    RemoveFinishedDownloads,
+    StoragePrevPage,
+    StorageNextPage,
+    OpenBookSearch,
+    CloseBookSearch,
+    ClearBookSearch,
+    ToggleBookSearchKeyboard,
+    BookSearchPrevPage,
+    BookSearchNextPage,
+    SelectBookSearchHit(usize),
+    HighlightSpan {
+        chapter_index: usize,
+        paragraph_index: usize,
+        start_char: usize,
+        end_char: usize,
+    },
+    StartWordSelection,
+    CancelWordSelection,
+    CommitWordSelection,
+    SelectWholeParagraph,
+    /// Absorbs taps inside an open panel without dismissing it or turning pages.
+    Noop,
 }
 
 #[derive(Debug, Clone)]
 struct HitZone {
     rect: Rect,
     action: Action,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WordBox {
+    pub rect: Rect,
+    pub chapter_index: usize,
+    pub paragraph_index: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WordSelection {
+    pub chapter_index: usize,
+    pub paragraph_index: usize,
+    pub anchor_start: usize,
+    pub anchor_end: usize,
+    pub focus_start: usize,
+    pub focus_end: usize,
+    /// True during long-press+drag; false during tap-start / tap-end selection.
+    pub dragged: bool,
+}
+
+impl WordSelection {
+    pub(crate) fn char_range(&self) -> (usize, usize) {
+        (
+            self.anchor_start.min(self.focus_start),
+            self.anchor_end.max(self.focus_end),
+        )
+    }
 }
 
 /// Side-effect signals emitted by `Shell` for the outer platform/daemon loop
@@ -112,6 +189,7 @@ pub enum ShellSignal {
     RequestSync {
         reason: SyncReason,
     },
+    RequestCancelSync,
     RequestStartPair {
         server_url: String,
         device_name: String,
@@ -251,6 +329,12 @@ pub struct Shell {
     fonts: FontPack,
     hit_zones: Vec<HitZone>,
     paragraph_zones: Vec<(Rect, usize)>,
+    pub(crate) word_boxes: Vec<WordBox>,
+    pub(crate) active_selection: Option<WordSelection>,
+    pub(crate) word_select_mode: bool,
+    word_select_editing_active: bool,
+    /// Interactive progress scrubber bar rect when the reader overlay is open (#73).
+    pub(crate) scrubber_track: Option<Rect>,
     pending_signals: Vec<ShellSignal>,
     partial_count: u32,
     touch_start: Option<(i32, i32, Instant)>,
@@ -276,6 +360,11 @@ impl Shell {
             fonts,
             hit_zones: Vec::new(),
             paragraph_zones: Vec::new(),
+            word_boxes: Vec::new(),
+            active_selection: None,
+            word_select_mode: false,
+            word_select_editing_active: false,
+            scrubber_track: None,
             pending_signals: Vec::new(),
             partial_count: 0,
             touch_start: None,
@@ -320,10 +409,15 @@ impl Shell {
         let mode = match requested_mode {
             RefreshMode::Partial if !count_partial => RefreshMode::Partial,
             RefreshMode::Partial => {
-                self.partial_count += 1;
-                if self.partial_count >= self.state.typography.full_refresh_interval.max(1) {
-                    self.partial_count = 0;
-                    RefreshMode::Full
+                let interval = self.state.typography.full_refresh_interval;
+                if interval > 0 {
+                    self.partial_count += 1;
+                    if self.partial_count >= interval {
+                        self.partial_count = 0;
+                        RefreshMode::Full
+                    } else {
+                        RefreshMode::Partial
+                    }
                 } else {
                     RefreshMode::Partial
                 }
@@ -339,6 +433,8 @@ impl Shell {
         pixmap.fill(draw::ink::paper());
         self.hit_zones.clear();
         self.paragraph_zones.clear();
+        self.word_boxes.clear();
+        self.scrubber_track = None;
 
         match self.state.screen {
             Screen::FirstRun => self.draw_first_run(&mut pixmap, m, spec.is_color),
@@ -347,18 +443,20 @@ impl Shell {
             Screen::Topics => self.draw_topics(&mut pixmap, m, spec.is_color),
             Screen::TopicDetail => self.draw_topic_detail(&mut pixmap, m, spec.is_color),
             Screen::Reader => self.draw_reader(&mut pixmap, m, spec.dpi, spec.is_color),
+            Screen::BookSearch => self.draw_book_search(&mut pixmap, m, spec.is_color),
             Screen::TopicPicker => self.draw_topic_picker(&mut pixmap, m, spec.is_color),
             Screen::NoteComposer => self.draw_note_composer(&mut pixmap, m, spec.is_color),
             Screen::Notes => self.draw_notes(&mut pixmap, m, spec.is_color),
             Screen::Sync => self.draw_sync(&mut pixmap, m, spec.is_color),
             Screen::Settings => self.draw_settings(&mut pixmap, m, spec.is_color),
+            Screen::Storage => self.draw_storage(&mut pixmap, m, spec.is_color),
             Screen::Wifi => self.draw_wifi(&mut pixmap, m, spec.is_color),
         }
 
         // Render dismissible status / error toast banner on top-level & pair screens
         if !matches!(
             self.state.screen,
-            Screen::FirstRun | Screen::TopicPicker | Screen::NoteComposer
+            Screen::FirstRun | Screen::BookSearch | Screen::TopicPicker | Screen::NoteComposer
         ) {
             let with_nav = matches!(
                 self.state.screen,
@@ -388,7 +486,7 @@ impl Shell {
         let spec = display.spec();
         let m = Metrics::for_dpi(spec.dpi);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
-        self.paint_sleep(&mut pixmap, m);
+        self.paint_sleep(&mut pixmap, m, spec.is_color);
         self.last_frame.clear();
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
@@ -415,12 +513,168 @@ impl Shell {
                 self.touch_start = Some((x, y, Instant::now()));
                 false
             }
-            InputEvent::TouchMove { .. } => false,
+            InputEvent::TouchMove { x, y } => {
+                if self.state.screen == Screen::Reader
+                    && !self.reader_has_modal()
+                    && !self.word_select_mode
+                {
+                    if let Some((sx, sy, started)) = self.touch_start {
+                        if self.active_selection.is_none()
+                            && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                        {
+                            if let Some(start_word) = self.word_at(sx, sy) {
+                                self.active_selection = Some(WordSelection {
+                                    chapter_index: start_word.chapter_index,
+                                    paragraph_index: start_word.paragraph_index,
+                                    anchor_start: start_word.start_char,
+                                    anchor_end: start_word.end_char,
+                                    focus_start: start_word.start_char,
+                                    focus_end: start_word.end_char,
+                                    dragged: true,
+                                });
+                            }
+                        }
+                        if let Some(sel) = self.active_selection {
+                            if let Some(word) = self.word_in_paragraph_near(
+                                sel.chapter_index,
+                                sel.paragraph_index,
+                                x,
+                                y,
+                            ) {
+                                if word.start_char != sel.focus_start
+                                    || word.end_char != sel.focus_end
+                                {
+                                    if let Some(cur) = &mut self.active_selection {
+                                        cur.focus_start = word.start_char;
+                                        cur.focus_end = word.end_char;
+                                        cur.dragged = true;
+                                    }
+                                    self.render_typing(display);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
             InputEvent::TouchUp { x, y } => {
                 let start = self.touch_start.take();
+                // Commit a long-press+drag word-span highlight (#76).
+                if let Some(mut sel) = self.active_selection.filter(|s| s.dragged) {
+                    self.active_selection = None;
+                    if let Some(word) =
+                        self.word_in_paragraph_near(sel.chapter_index, sel.paragraph_index, x, y)
+                    {
+                        sel.focus_start = word.start_char;
+                        sel.focus_end = word.end_char;
+                    }
+                    let (start_char, end_char) = sel.char_range();
+                    self.apply_action(
+                        Action::HighlightSpan {
+                            chapter_index: sel.chapter_index,
+                            paragraph_index: sel.paragraph_index,
+                            start_char,
+                            end_char,
+                        },
+                        display,
+                    );
+                    return true;
+                }
+                // Tap-start -> tap-end word selection mode (#76).
+                if self.word_select_mode && self.state.screen == Screen::Reader {
+                    let hit = self
+                        .hit_zones
+                        .iter()
+                        .rev()
+                        .find(|z| z.rect.contains(x, y))
+                        .map(|z| z.action.clone());
+                    if let Some(action) = hit {
+                        self.apply_action(action, display);
+                        return true;
+                    }
+                    if let Some(word) = self.word_at(x, y) {
+                        if let Some(sel) = self.active_selection {
+                            if word.chapter_index == sel.chapter_index
+                                && word.paragraph_index == sel.paragraph_index
+                            {
+                                let start_char = sel.anchor_start.min(word.start_char);
+                                let end_char = sel.anchor_end.max(word.end_char);
+                                self.active_selection = None;
+                                self.word_select_mode = false;
+                                self.apply_action(
+                                    Action::HighlightSpan {
+                                        chapter_index: sel.chapter_index,
+                                        paragraph_index: sel.paragraph_index,
+                                        start_char,
+                                        end_char,
+                                    },
+                                    display,
+                                );
+                                return true;
+                            }
+                        }
+                        self.active_selection = Some(WordSelection {
+                            chapter_index: word.chapter_index,
+                            paragraph_index: word.paragraph_index,
+                            anchor_start: word.start_char,
+                            anchor_end: word.end_char,
+                            focus_start: word.start_char,
+                            focus_end: word.end_char,
+                            dragged: false,
+                        });
+                        self.render_typing(display);
+                        return true;
+                    }
+                    return false;
+                }
+                // Taps or drags on the interactive progress scrubber preview the
+                // target page without triggering a swipe-dismiss (#73).
+                if let Some(track) = self.scrubber_track {
+                    let started_in_track = start.is_some_and(|(sx, sy, _)| track.contains(sx, sy));
+                    if track.contains(x, y) || started_in_track {
+                        if let Some(book) = self.state.active_book() {
+                            let last = book.total_pages.saturating_sub(1);
+                            let frac = ((x as f32 - track.x as f32) / track.width.max(1) as f32)
+                                .clamp(0.0, 1.0);
+                            let target = (frac * last as f32).round() as usize;
+                            self.apply_action(Action::ScrubberPreview(target), display);
+                            return true;
+                        }
+                    }
+                }
                 if let Some((sx, sy, started)) = start {
                     let dx = x - sx;
                     let dy = y - sy;
+                    // Long-press on a word then dragging straight to another word
+                    // (even if the touchscreen sent only TouchDown + TouchUp) creates a span (#76).
+                    if self.state.screen == Screen::Reader
+                        && !self.reader_has_modal()
+                        && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                        && (dx.abs() >= long_press_jitter || dy.abs() >= long_press_jitter)
+                    {
+                        if let Some(start_word) = self.word_at(sx, sy) {
+                            if let Some(end_word) = self.word_in_paragraph_near(
+                                start_word.chapter_index,
+                                start_word.paragraph_index,
+                                x,
+                                y,
+                            ) {
+                                let start_char = start_word.start_char.min(end_word.start_char);
+                                let end_char = start_word.end_char.max(end_word.end_char);
+                                self.apply_action(
+                                    Action::HighlightSpan {
+                                        chapter_index: start_word.chapter_index,
+                                        paragraph_index: start_word.paragraph_index,
+                                        start_char,
+                                        end_char,
+                                    },
+                                    display,
+                                );
+                                return true;
+                            }
+                        }
+                    }
                     // Horizontal swipe navigation
                     if dx.abs() >= swipe_threshold && dx.abs() > dy.abs() * 2 {
                         let swipe_left = dx < 0;
@@ -448,7 +702,7 @@ impl Shell {
                             }
                         }
                     }
-                    // Long-press on a reader paragraph creates/opens a highlight
+                    // Long-press without drag on a reader paragraph creates/opens a whole-paragraph highlight
                     if self.state.screen == Screen::Reader
                         && !self.reader_has_modal()
                         && dx.abs() < long_press_jitter
@@ -475,7 +729,11 @@ impl Shell {
                 false
             }
             InputEvent::ButtonPress(HardwareButton::PageNext) => match self.state.screen {
-                Screen::Reader if !self.reader_has_modal() => {
+                Screen::Reader if self.reader_has_modal() => {
+                    self.apply_action(Action::CloseReaderModal, display);
+                    true
+                }
+                Screen::Reader => {
                     self.apply_action(Action::NextPage, display);
                     true
                 }
@@ -495,10 +753,18 @@ impl Shell {
                     self.apply_action(Action::NotesNextPage, display);
                     true
                 }
+                Screen::BookSearch => {
+                    self.apply_action(Action::BookSearchNextPage, display);
+                    true
+                }
                 _ => false,
             },
             InputEvent::ButtonPress(HardwareButton::PagePrev) => match self.state.screen {
-                Screen::Reader if !self.reader_has_modal() => {
+                Screen::Reader if self.reader_has_modal() => {
+                    self.apply_action(Action::CloseReaderModal, display);
+                    true
+                }
+                Screen::Reader => {
                     self.apply_action(Action::PrevPage, display);
                     true
                 }
@@ -518,6 +784,10 @@ impl Shell {
                     self.apply_action(Action::NotesPrevPage, display);
                     true
                 }
+                Screen::BookSearch => {
+                    self.apply_action(Action::BookSearchPrevPage, display);
+                    true
+                }
                 _ => false,
             },
             InputEvent::KeyChar(ch) => {
@@ -534,11 +804,13 @@ impl Shell {
             || self.state.typography_sheet_open
             || self.state.highlights_panel_open
             || self.state.annotation_sheet_open
+            || self.word_select_mode
     }
 
     fn swipe_action(&self, swipe_left: bool) -> Option<Action> {
         match self.state.screen {
-            Screen::Reader if !self.reader_has_modal() => Some(if swipe_left {
+            Screen::Reader if self.reader_has_modal() => Some(Action::CloseReaderModal),
+            Screen::Reader => Some(if swipe_left {
                 Action::NextPage
             } else {
                 Action::PrevPage
@@ -563,6 +835,11 @@ impl Shell {
             } else {
                 Action::NotesPrevPage
             }),
+            Screen::BookSearch => Some(if swipe_left {
+                Action::BookSearchNextPage
+            } else {
+                Action::BookSearchPrevPage
+            }),
             _ => None,
         }
     }
@@ -572,6 +849,49 @@ impl Shell {
             .iter()
             .find(|(rect, _)| rect.contains(x, y))
             .map(|(_, idx)| *idx)
+    }
+
+    fn word_at(&self, x: i32, y: i32) -> Option<WordBox> {
+        if let Some(w) = self.word_boxes.iter().find(|w| w.rect.contains(x, y)) {
+            return Some(*w);
+        }
+        // Forgiving fallback: nearest word within the same paragraph band.
+        let para_idx = self.paragraph_at(x, y)?;
+        let ch_idx = self
+            .state
+            .active_book()
+            .and_then(|b| b.active_page())
+            .map(|p| p.chapter_index)?;
+        self.word_in_paragraph_near(ch_idx, para_idx, x, y)
+    }
+
+    fn word_in_paragraph_near(
+        &self,
+        chapter_index: usize,
+        paragraph_index: usize,
+        x: i32,
+        y: i32,
+    ) -> Option<WordBox> {
+        let mut best: Option<(i64, WordBox)> = None;
+        for w in self
+            .word_boxes
+            .iter()
+            .filter(|w| w.chapter_index == chapter_index && w.paragraph_index == paragraph_index)
+        {
+            if w.rect.contains(x, y) {
+                return Some(*w);
+            }
+            let cx = (w.rect.x + w.rect.width / 2) as i64;
+            let cy = (w.rect.y + w.rect.height / 2) as i64;
+            // Weight vertical distance more strongly so words on the target line win.
+            let dx = x as i64 - cx;
+            let dy = (y as i64 - cy) * 4;
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(bd, _)| d2 < bd) {
+                best = Some((d2, *w));
+            }
+        }
+        best.map(|(_, w)| w)
     }
 
     /// Expose a named target center for scripted simulator tests.
@@ -607,6 +927,9 @@ impl Shell {
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
                 self.state.annotation_sheet_open = false;
+                self.state.scrubber_preview_page = None;
+                self.state.goto_page_open = false;
+                self.state.goto_page_draft.clear();
                 self.state.pair_editing_url = false;
                 if was_reader && self.state.auto_sync_progress && self.state.nostos_connected {
                     self.pending_signals.push(ShellSignal::RequestSync {
@@ -746,6 +1069,34 @@ impl Shell {
                 self.state.library_page = 0;
                 self.render(display, RefreshMode::Partial);
             }
+            Action::CycleLibrarySort => {
+                self.state.cycle_library_sort();
+                self.render_typing(display);
+            }
+            Action::SetLibrarySort(sort) => {
+                self.state.set_library_sort(sort);
+                self.render_typing(display);
+            }
+            Action::ToggleLibrarySearch => {
+                if self.state.library_search_open {
+                    self.state.close_library_search();
+                } else {
+                    self.state.open_library_search();
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseLibrarySearch => {
+                self.state.close_library_search();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::ClearLibrarySearch => {
+                self.state.clear_library_search();
+                self.render_typing(display);
+            }
+            Action::ToggleLibrarySearchKeyboard => {
+                self.state.library_search_keyboard_open = !self.state.library_search_keyboard_open;
+                self.render(display, RefreshMode::Partial);
+            }
             Action::LibraryPrevPage => {
                 if self.state.library_page > 0 {
                     self.state.library_page -= 1;
@@ -802,13 +1153,43 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::NextPage => {
+                let prev_ch = self
+                    .state
+                    .active_book()
+                    .and_then(|b| b.active_page())
+                    .map(|p| p.chapter_index);
                 if self.state.next_page() {
-                    self.render(display, RefreshMode::Partial);
+                    let next_ch = self
+                        .state
+                        .active_book()
+                        .and_then(|b| b.active_page())
+                        .map(|p| p.chapter_index);
+                    let mode = if prev_ch != next_ch {
+                        RefreshMode::Full
+                    } else {
+                        RefreshMode::Partial
+                    };
+                    self.render(display, mode);
                 }
             }
             Action::PrevPage => {
+                let prev_ch = self
+                    .state
+                    .active_book()
+                    .and_then(|b| b.active_page())
+                    .map(|p| p.chapter_index);
                 if self.state.prev_page() {
-                    self.render(display, RefreshMode::Partial);
+                    let next_ch = self
+                        .state
+                        .active_book()
+                        .and_then(|b| b.active_page())
+                        .map(|p| p.chapter_index);
+                    let mode = if prev_ch != next_ch {
+                        RefreshMode::Full
+                    } else {
+                        RefreshMode::Partial
+                    };
+                    self.render(display, mode);
                 }
             }
             Action::ToggleReaderOverlay => {
@@ -817,7 +1198,104 @@ impl Shell {
                     self.state.toc_open = false;
                     self.state.typography_sheet_open = false;
                     self.state.highlights_panel_open = false;
+                    self.state.scrubber_preview_page = None;
+                    self.state.goto_page_open = false;
+                    self.state.goto_page_draft.clear();
                 }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseReaderOverlay => {
+                self.state.reader_overlay_open = false;
+                self.state.toc_open = false;
+                self.state.typography_sheet_open = false;
+                self.state.highlights_panel_open = false;
+                self.state.scrubber_preview_page = None;
+                self.state.goto_page_open = false;
+                self.state.goto_page_draft.clear();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseReaderModal => {
+                self.state.reader_overlay_open = false;
+                self.state.toc_open = false;
+                self.state.typography_sheet_open = false;
+                self.state.highlights_panel_open = false;
+                self.state.annotation_sheet_open = false;
+                self.state.scrubber_preview_page = None;
+                self.state.goto_page_open = false;
+                self.state.goto_page_draft.clear();
+                self.word_select_mode = false;
+                self.word_select_editing_active = false;
+                self.active_selection = None;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::ToggleFooterProgress => {
+                self.state.toggle_footer_progress();
+                self.render_typing(display);
+            }
+            Action::ScrubberPreview(page) => {
+                let last = self
+                    .state
+                    .active_book()
+                    .map(|b| b.total_pages.saturating_sub(1))
+                    .unwrap_or(0);
+                self.state.scrubber_preview_page = Some(page.min(last));
+                self.render_typing(display);
+            }
+            Action::ConfirmScrubberJump => {
+                if let Some(target) = self.state.scrubber_preview_page {
+                    if self.state.jump_to_page(target) {
+                        self.render(display, RefreshMode::Full);
+                    } else {
+                        self.apply_action(Action::CloseReaderOverlay, display);
+                    }
+                }
+            }
+            Action::OpenGoToPage => {
+                self.state.goto_page_open = true;
+                self.state.goto_page_draft.clear();
+                self.state.toc_open = false;
+                self.state.highlights_panel_open = false;
+                self.state.typography_sheet_open = false;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseGoToPage => {
+                self.state.goto_page_open = false;
+                self.state.goto_page_draft.clear();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::GoToPageDigit(ch) => {
+                if ch.is_ascii_digit() && self.state.goto_page_draft.len() < 6 {
+                    if self.state.goto_page_draft == "0" {
+                        self.state.goto_page_draft.clear();
+                    }
+                    self.state.goto_page_draft.push(ch);
+                    self.render_typing(display);
+                }
+            }
+            Action::GoToPageBackspace => {
+                if self.state.goto_page_draft.pop().is_some() {
+                    self.render_typing(display);
+                }
+            }
+            Action::ConfirmGoToPage => {
+                let total = self.state.active_book().map(|b| b.total_pages).unwrap_or(1);
+                if let Ok(page_1based) = self.state.goto_page_draft.parse::<usize>() {
+                    if page_1based >= 1 && page_1based <= total {
+                        if self.state.jump_to_page(page_1based - 1) {
+                            self.render(display, RefreshMode::Full);
+                        } else {
+                            self.apply_action(Action::CloseReaderOverlay, display);
+                        }
+                    }
+                }
+            }
+            Action::JumpBack => {
+                if self.state.jump_back() {
+                    self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::DismissJumpBack => {
+                self.state.dismiss_jump_back();
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleToc => {
@@ -825,6 +1303,7 @@ impl Shell {
                 self.state.toc_page = None;
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
+                self.state.goto_page_open = false;
                 self.render(display, RefreshMode::Partial);
             }
             Action::HighlightsPrevPage => {
@@ -855,6 +1334,7 @@ impl Shell {
                 self.state.typography_sheet_open = !self.state.typography_sheet_open;
                 self.state.toc_open = false;
                 self.state.highlights_panel_open = false;
+                self.state.goto_page_open = false;
                 self.render(display, RefreshMode::Partial);
             }
             Action::FontLarger => {
@@ -882,11 +1362,17 @@ impl Shell {
                 });
                 self.render(display, RefreshMode::Partial);
             }
+            Action::SetFullRefreshInterval(pages) => {
+                self.state.set_full_refresh_interval(pages);
+                self.partial_count = 0;
+                self.render_typing(display);
+            }
             Action::ToggleHighlightsPanel => {
                 self.state.highlights_page = 0;
                 self.state.highlights_panel_open = !self.state.highlights_panel_open;
                 self.state.toc_open = false;
                 self.state.typography_sheet_open = false;
+                self.state.goto_page_open = false;
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenHighlight(idx) => {
@@ -906,6 +1392,8 @@ impl Shell {
                     h.book_id == book.id
                         && h.chapter_index == chapter_idx
                         && h.paragraph_index == para_idx
+                        && h.start_char.is_none()
+                        && h.end_char.is_none()
                 }) {
                     self.state.active_highlight_index = Some(existing_idx);
                     self.state.annotation_sheet_open = true;
@@ -1004,6 +1492,25 @@ impl Shell {
                     ch
                 };
                 match self.state.screen {
+                    Screen::Reader if self.state.goto_page_open => {
+                        if typed.is_ascii_digit() && self.state.goto_page_draft.len() < 6 {
+                            if self.state.goto_page_draft == "0" {
+                                self.state.goto_page_draft.clear();
+                            }
+                            self.state.goto_page_draft.push(typed);
+                            self.render_typing(display);
+                        }
+                    }
+                    Screen::Library if self.state.library_search_open => {
+                        self.state.library_search_query.push(typed);
+                        self.state.library_page = 0;
+                        self.render_typing(display);
+                    }
+                    Screen::BookSearch => {
+                        self.state.book_search_query.push(typed);
+                        self.state.run_book_search();
+                        self.render_typing(display);
+                    }
                     Screen::TopicPicker => {
                         self.state.topic_search_query.push(typed);
                         self.render_typing(display);
@@ -1031,6 +1538,23 @@ impl Shell {
                 }
             }
             Action::KeyBackspace => match self.state.screen {
+                Screen::Reader if self.state.goto_page_open => {
+                    if self.state.goto_page_draft.pop().is_some() {
+                        self.render_typing(display);
+                    }
+                }
+                Screen::Library if self.state.library_search_open => {
+                    if self.state.library_search_query.pop().is_some() {
+                        self.state.library_page = 0;
+                        self.render_typing(display);
+                    }
+                }
+                Screen::BookSearch => {
+                    if self.state.book_search_query.pop().is_some() {
+                        self.state.run_book_search();
+                        self.render_typing(display);
+                    }
+                }
                 Screen::TopicPicker => {
                     self.state.topic_search_query.pop();
                     self.render_typing(display);
@@ -1087,6 +1611,10 @@ impl Shell {
             Action::ToggleAutoSyncProgress => {
                 self.state.toggle_auto_sync_progress();
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::ToggleSleepScreenMode => {
+                self.state.toggle_sleep_screen_mode();
+                self.render_typing(display);
             }
             Action::FrontlightDelta(delta) => {
                 let next =
@@ -1177,12 +1705,204 @@ impl Shell {
                 self.render(display, RefreshMode::Full);
             }
             Action::RunSyncNow => {
+                self.state.sync_in_progress = true;
+                self.state.sync_progress_label = Some("Connecting to Nostos…".into());
+                self.state.sync_low_space_message = None;
                 self.state.set_status("Syncing with Nostos…");
                 self.pending_signals.push(ShellSignal::RequestSync {
                     reason: SyncReason::Manual,
                 });
                 self.render(display, RefreshMode::Partial);
             }
+            Action::CancelSync => {
+                if self.state.sync_in_progress {
+                    self.state.sync_progress_label =
+                        Some("Cancelling — keeping finished files…".into());
+                    self.pending_signals.push(ShellSignal::RequestCancelSync);
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::OpenStorage => {
+                self.state.storage_page = 0;
+                self.state.storage_selected_book_ids.clear();
+                self.state.screen = Screen::Storage;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::ToggleDownloadPolicy => {
+                self.state.toggle_download_policy();
+                self.render_typing(display);
+            }
+            Action::ToggleStorageSelect(book_id) => {
+                self.state.toggle_storage_select(&book_id);
+                self.render_typing(display);
+            }
+            Action::RemoveSelectedDownloads => {
+                let ids = self.state.storage_selected_book_ids.clone();
+                let removed = self.state.remove_downloaded_books(&ids);
+                if removed > 0 {
+                    let noun = if removed == 1 { "book" } else { "books" };
+                    self.state.set_status(format!(
+                        "Removed {removed} downloaded {noun} · highlights and progress kept"
+                    ));
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::RemoveFinishedDownloads => {
+                let removed = self.state.remove_finished_downloads();
+                if removed > 0 {
+                    let noun = if removed == 1 { "book" } else { "books" };
+                    self.state.set_status(format!(
+                        "Removed {removed} finished {noun} · highlights and progress kept"
+                    ));
+                } else {
+                    self.state.set_status("No finished books to remove");
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::StoragePrevPage => {
+                if self.state.storage_page > 0 {
+                    self.state.storage_page -= 1;
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::StorageNextPage => {
+                self.state.storage_page += 1;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::OpenBookSearch => {
+                self.state.open_book_search();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseBookSearch => {
+                self.state.screen = Screen::Reader;
+                self.render(display, RefreshMode::Full);
+            }
+            Action::ClearBookSearch => {
+                self.state.clear_book_search();
+                self.render_typing(display);
+            }
+            Action::ToggleBookSearchKeyboard => {
+                self.state.book_search_keyboard_open = !self.state.book_search_keyboard_open;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::BookSearchPrevPage => {
+                if self.state.book_search_page > 0 {
+                    self.state.book_search_page -= 1;
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::BookSearchNextPage => {
+                self.state.book_search_page += 1;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::SelectBookSearchHit(idx) => {
+                if self.state.select_book_search_hit(idx) {
+                    self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::HighlightSpan {
+                chapter_index,
+                paragraph_index,
+                start_char,
+                end_char,
+            } => {
+                if self.state.active_book().is_some_and(|b| b.open_failed) {
+                    return;
+                }
+                let Some(book) = self.state.active_book().cloned() else {
+                    return;
+                };
+                self.word_select_mode = false;
+                self.active_selection = None;
+                let para_len = book
+                    .document
+                    .chapters
+                    .get(chapter_index)
+                    .and_then(|c| c.paragraphs.get(paragraph_index))
+                    .map(|p| p.chars().count())
+                    .unwrap_or(0);
+                let lo = start_char.min(end_char).min(para_len);
+                let hi = start_char.max(end_char).min(para_len);
+                if lo >= hi {
+                    return;
+                }
+                let span = if lo == 0 && hi == para_len {
+                    None
+                } else {
+                    Some((lo, hi))
+                };
+                if self.word_select_editing_active {
+                    self.word_select_editing_active = false;
+                    self.state
+                        .update_active_highlight_span((chapter_index, paragraph_index), span);
+                    self.state.annotation_sheet_open = true;
+                } else {
+                    self.state.add_highlight_span(
+                        book.id,
+                        (chapter_index, paragraph_index),
+                        span,
+                        String::new(),
+                        String::new(),
+                        self.state.active_pen,
+                        vec![],
+                    );
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::StartWordSelection => {
+                self.state.annotation_sheet_open = false;
+                self.word_select_mode = true;
+                self.word_select_editing_active = self.state.active_highlight_index.is_some();
+                self.active_selection = None;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CancelWordSelection => {
+                let reopen = self.word_select_editing_active;
+                self.word_select_mode = false;
+                self.word_select_editing_active = false;
+                self.active_selection = None;
+                if reopen && self.state.active_highlight_index.is_some() {
+                    self.state.annotation_sheet_open = true;
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CommitWordSelection => {
+                if let Some(sel) = self.active_selection.take() {
+                    let (start_char, end_char) = sel.char_range();
+                    self.apply_action(
+                        Action::HighlightSpan {
+                            chapter_index: sel.chapter_index,
+                            paragraph_index: sel.paragraph_index,
+                            start_char,
+                            end_char,
+                        },
+                        display,
+                    );
+                }
+            }
+            Action::SelectWholeParagraph => {
+                if self.word_select_editing_active {
+                    if let Some(idx) = self.state.active_highlight_index {
+                        if let Some((ch, para)) = self
+                            .state
+                            .highlights
+                            .get(idx)
+                            .map(|h| (h.chapter_index, h.paragraph_index))
+                        {
+                            self.state.update_active_highlight_span((ch, para), None);
+                        }
+                    }
+                    self.word_select_mode = false;
+                    self.word_select_editing_active = false;
+                    self.active_selection = None;
+                    self.state.annotation_sheet_open = true;
+                    self.render(display, RefreshMode::Partial);
+                } else if let Some(sel) = self.active_selection.take() {
+                    self.word_select_mode = false;
+                    self.apply_action(Action::HighlightParagraph(sel.paragraph_index), display);
+                }
+            }
+            Action::Noop => {}
         }
     }
 
@@ -1532,5 +2252,1019 @@ mod tests {
                 password: "secret42".into(),
             }]
         );
+    }
+
+    #[test]
+    fn reader_overlay_and_panels_close_without_turning_pages() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        for i in 0..14 {
+            std::sync::Arc::make_mut(&mut state.books[0].document).chapters[0]
+                .paragraphs
+                .push(format!(
+                    "Paragraph {i}: Tranquillity is nothing else than the good ordering of the mind."
+                ));
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        assert!(state.books[0].total_pages >= 2);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let start_page = shell.state.active_book().unwrap().current_page;
+
+        // Open overlay + Type & light, then tap exposed page body: closes without turning page.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        assert!(shell.state.typography_sheet_open);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: 800, y: 400 }, &mut display));
+        assert!(!shell.state.reader_overlay_open);
+        assert!(!shell.state.typography_sheet_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, start_page);
+
+        // Open Type & light and tap Done.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        let done_hit = shell
+            .hit_zones
+            .iter()
+            .rev()
+            .find(|z| z.action == Action::CloseReaderOverlay && z.rect.y > 400)
+            .expect("Done control on Type & light")
+            .rect;
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: (done_hit.x + done_hit.width / 2) as i32,
+                y: (done_hit.y + done_hit.height / 2) as i32,
+            },
+            &mut display
+        ));
+        assert!(!shell.state.reader_overlay_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, start_page);
+
+        // Open Contents and press PageNext hardware button: closes without turning page.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleToc, &mut display);
+        assert!(shell.state.toc_open);
+        assert!(shell.handle_input(
+            InputEvent::ButtonPress(HardwareButton::PageNext),
+            &mut display
+        ));
+        assert!(!shell.state.reader_overlay_open);
+        assert!(!shell.state.toc_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, start_page);
+
+        // Open Highlights and swipe left: closes without turning page.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleHighlightsPanel, &mut display);
+        assert!(shell.state.highlights_panel_open);
+        shell.handle_input(InputEvent::TouchDown { x: 800, y: 700 }, &mut display);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: 400, y: 705 }, &mut display));
+        assert!(!shell.state.reader_overlay_open);
+        assert!(!shell.state.highlights_panel_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, start_page);
+    }
+
+    #[test]
+    fn footer_tap_toggles_book_and_chapter_progress_and_persists() {
+        use ruelle_core::reader::FooterProgressMode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        // Seed a two-chapter book with multiple pages in chapter 1.
+        let mut doc = ruelle_core::reader::BookDocument::from_paragraphs(
+            "Test Book",
+            "Author",
+            "Chapter One",
+            (0..14)
+                .map(|i| {
+                    format!(
+                        "Chapter one paragraph {i}: A calm sea never made a skilled sailor, so read on through many lines of prose."
+                    )
+                })
+                .collect(),
+        );
+        doc.chapters.push(ruelle_core::reader::Chapter {
+            index: 1,
+            spine_index: 1,
+            title: "Chapter Two".into(),
+            href: "ch2.xhtml".into(),
+            paragraphs: vec!["Chapter two begins cleanly on a fresh page.".into()],
+        });
+        doc.toc.push(ruelle_core::reader::TocEntry {
+            title: "Chapter Two".into(),
+            chapter_index: 1,
+        });
+        let mut book = ruelle_core::Book {
+            id: "b-footer".into(),
+            title: doc.title.clone(),
+            author: doc.author.clone(),
+            format: ruelle_core::reader::BookFormat::Epub,
+            file_path: None,
+            file_size: 1024,
+            reading_status: "unread".into(),
+            shelf_tags: Vec::new(),
+            percent: 0,
+            current_page: 0,
+            total_pages: 1,
+            chapter_title: "Chapter One".into(),
+            remote_percent: None,
+            remote_locator: None,
+            last_opened_at: "2026-12-06T12:00:00Z".into(),
+            document: std::sync::Arc::new(doc),
+            pages: std::sync::Arc::new(Vec::new()),
+            chapter_page_ranges: std::sync::Arc::new(Vec::new()),
+            jump_back_page: None,
+            loaded: true,
+            saved_progress: None,
+            reflow_anchor: None,
+            open_failed: false,
+            needs_download: false,
+        };
+        book.repaginate(1072, 1448, &state.typography);
+        state.books.push(book);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+
+        assert_eq!(
+            shell.state.typography.footer_progress,
+            FooterProgressMode::Book
+        );
+        let (first, last) = shell.state.active_book().unwrap().current_chapter_bounds();
+        assert_eq!(first, 0);
+        assert!(last >= 1, "chapter one should span multiple pages");
+        assert_eq!(
+            shell.state.active_book().unwrap().chapter_progress().0,
+            last
+        );
+
+        // Tap the footer -> switches to Chapter progress without turning page.
+        let (fx, fy) = shell
+            .hit_center(&Action::ToggleFooterProgress)
+            .expect("footer tap zone");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: fx, y: fy }, &mut display));
+        assert_eq!(
+            shell.state.typography.footer_progress,
+            FooterProgressMode::Chapter
+        );
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+
+        // Persists across restart.
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(
+            reopened.typography.footer_progress,
+            FooterProgressMode::Chapter
+        );
+    }
+
+    #[test]
+    fn full_refresh_interval_supports_chapter_only_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        let mut doc = ruelle_core::reader::BookDocument::from_paragraphs(
+            "Refresh Test",
+            "Author",
+            "Chapter One",
+            (0..20)
+                .map(|i| {
+                    format!(
+                        "Paragraph {i}: Reading on e-ink should remain calm and steady across every turn of the page without unnecessary flashes."
+                    )
+                })
+                .collect(),
+        );
+        doc.chapters.push(ruelle_core::reader::Chapter {
+            index: 1,
+            spine_index: 1,
+            title: "Chapter Two".into(),
+            href: "ch2.xhtml".into(),
+            paragraphs: vec!["Chapter two starts with a crisp full refresh.".into()],
+        });
+        doc.toc.push(ruelle_core::reader::TocEntry {
+            title: "Chapter Two".into(),
+            chapter_index: 1,
+        });
+        let mut book = ruelle_core::Book {
+            id: "b-refresh".into(),
+            title: doc.title.clone(),
+            author: doc.author.clone(),
+            format: ruelle_core::reader::BookFormat::Epub,
+            file_path: None,
+            file_size: 1024,
+            reading_status: "unread".into(),
+            shelf_tags: Vec::new(),
+            percent: 0,
+            current_page: 0,
+            total_pages: 1,
+            chapter_title: "Chapter One".into(),
+            remote_percent: None,
+            remote_locator: None,
+            last_opened_at: "2026-12-06T12:00:00Z".into(),
+            document: std::sync::Arc::new(doc),
+            pages: std::sync::Arc::new(Vec::new()),
+            chapter_page_ranges: std::sync::Arc::new(Vec::new()),
+            jump_back_page: None,
+            loaded: true,
+            saved_progress: None,
+            reflow_anchor: None,
+            open_failed: false,
+            needs_download: false,
+        };
+        book.repaginate(1072, 1448, &state.typography);
+        state.books.push(book);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+
+        // Select "Chapters" (0 = only on chapter start).
+        shell.apply_action(Action::SetFullRefreshInterval(0), &mut display);
+        assert_eq!(shell.state.typography.full_refresh_interval, 0);
+
+        let (_, ch1_last) = shell.state.active_book().unwrap().current_chapter_bounds();
+        assert!(ch1_last >= 2, "need multiple pages in chapter 1");
+
+        // Turning pages inside chapter 1 must all be Partial (never periodic Full).
+        display.log.clear();
+        for _ in 0..ch1_last {
+            shell.apply_action(Action::NextPage, &mut display);
+        }
+        assert!(
+            display.log.iter().all(|(_, m)| *m == RefreshMode::Partial),
+            "intra-chapter turns should all be Partial when interval == 0: {:?}",
+            display.log
+        );
+
+        // Crossing into chapter 2 triggers a Full refresh.
+        display.log.clear();
+        shell.apply_action(Action::NextPage, &mut display);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Full),
+            "crossing into chapter 2 must trigger Full refresh"
+        );
+
+        // Persists across restart.
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.full_refresh_interval, 0);
+    }
+
+    #[test]
+    fn progress_scrubber_goto_page_and_jump_back_work_together() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        // Give book 0 plenty of pages (>= 10) across two chapters.
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..60 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Chapter one passage {i}: The universe is transformation; life is opinion. Keep walking steadily forward through every page."
+                ));
+            }
+            doc.chapters.push(ruelle_core::reader::Chapter {
+                index: 1,
+                spine_index: 1,
+                title: "Book II".into(),
+                href: "ch2.xhtml".into(),
+                paragraphs: (0..25)
+                    .map(|i| {
+                        format!(
+                            "Chapter two passage {i}: Begin each day by telling yourself today I shall meet interference and remain steady."
+                        )
+                    })
+                    .collect(),
+            });
+            doc.toc.push(ruelle_core::reader::TocEntry {
+                title: "Book II".into(),
+                chapter_index: 1,
+            });
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        let total = state.books[0].total_pages;
+        assert!(total >= 10, "expected >= 10 pages, got {total}");
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+
+        // Open overlay -> scrubber track is active.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        let track = shell.scrubber_track.expect("scrubber track registered");
+        let target_x = (track.x + track.width * 3 / 4) as i32;
+        let track_y = (track.y + track.height / 2) as i32;
+
+        // Dragging / tapping the scrubber updates preview without committing yet.
+        shell.handle_input(
+            InputEvent::TouchDown {
+                x: (track.x + 10) as i32,
+                y: track_y,
+            },
+            &mut display,
+        );
+        display.log.clear();
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: target_x,
+                y: track_y,
+            },
+            &mut display
+        ));
+        let preview = shell
+            .state
+            .scrubber_preview_page
+            .expect("scrubber preview set");
+        assert!(
+            preview >= 4,
+            "preview page should be well past p.1: {preview}"
+        );
+        assert_eq!(
+            shell.state.active_book().unwrap().current_page,
+            0,
+            "preview must not navigate until Go is tapped"
+        );
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial),
+            "scrubber preview must use partial refresh"
+        );
+
+        // Tap Go -> commits jump with Full refresh and offers Back to p. 1 chip.
+        let (gx, gy) = shell
+            .hit_center(&Action::ConfirmScrubberJump)
+            .expect("Go button on scrubber");
+        display.log.clear();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: gx, y: gy }, &mut display));
+        assert_eq!(shell.state.active_book().unwrap().current_page, preview);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+        assert!(!shell.state.reader_overlay_open);
+        assert_eq!(display.log.last().map(|(_, m)| *m), Some(RefreshMode::Full));
+        assert!(
+            shell.hit_center(&Action::JumpBack).is_some(),
+            "Back to p. 1 chip must appear on the reader page"
+        );
+
+        // Tap Back chip -> returns to page 0 and clears chip.
+        let (bx, by) = shell.hit_center(&Action::JumpBack).expect("Back chip");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: bx, y: by }, &mut display));
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+
+        // Open overlay -> Go to page keypad -> enter out-of-range page (rejected), backspace, enter valid page.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        let (opx, opy) = shell
+            .hit_center(&Action::OpenGoToPage)
+            .expect("Go to page button");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: opx, y: opy }, &mut display));
+        assert!(shell.state.goto_page_open);
+        // Enter 9999 -> out of range, ConfirmGoToPage is a no-op.
+        for d in ['9', '9', '9', '9'] {
+            shell.apply_action(Action::GoToPageDigit(d), &mut display);
+        }
+        shell.apply_action(Action::ConfirmGoToPage, &mut display);
+        assert!(shell.state.goto_page_open, "out-of-range must not jump");
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+
+        // Clear via backspace and type "8".
+        for _ in 0..4 {
+            shell.apply_action(Action::GoToPageBackspace, &mut display);
+        }
+        shell.apply_action(Action::GoToPageDigit('8'), &mut display);
+        shell.apply_action(Action::ConfirmGoToPage, &mut display);
+        assert!(!shell.state.goto_page_open);
+        assert!(!shell.state.reader_overlay_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, 7);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+
+        // Dismiss the Back chip with ×.
+        let (dx, dy) = shell
+            .hit_center(&Action::DismissJumpBack)
+            .expect("Dismiss Back chip button");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: dx, y: dy }, &mut display));
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+        assert!(shell.hit_center(&Action::JumpBack).is_none());
+
+        // Small jump (< 3 pages) does NOT show Back chip.
+        shell.state.jump_to_page(8);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+
+        // TOC jump to Book II (>= 3 pages away from p.1) DOES show Back chip.
+        shell.state.jump_to_page(0);
+        shell.state.dismiss_jump_back();
+        shell.apply_action(Action::JumpToChapter(1), &mut display);
+        assert!(shell.state.active_book().unwrap().current_page >= 3);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+    }
+
+    #[test]
+    fn book_search_finds_accented_matches_and_jumps_with_back_chip() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..40 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Filler paragraph {i}: Observe always that everything is the result of change, and keep reading onward."
+                ));
+            }
+            doc.chapters.push(ruelle_core::reader::Chapter {
+                index: 1,
+                spine_index: 1,
+                title: "Later Letters".into(),
+                href: "ch2.xhtml".into(),
+                paragraphs: vec![
+                    "In the quiet garden we spoke of Friedrich Hölderlin and the clarity of rivers."
+                        .into(),
+                ],
+            });
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        assert!(state.books[0].total_pages >= 5);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+
+        // Open reader overlay -> tap Search.
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        let (sx, sy) = shell
+            .hit_center(&Action::OpenBookSearch)
+            .expect("Search button in reader menu");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: sx, y: sy }, &mut display));
+        assert_eq!(shell.state.screen, Screen::BookSearch);
+
+        // Type "holderlin" -> finds "Hölderlin" in Later Letters.
+        for ch in "holderlin".chars() {
+            shell.apply_action(Action::KeyChar(ch), &mut display);
+        }
+        assert_eq!(shell.state.book_search_results.total_hits, 1);
+        assert_eq!(
+            shell.state.book_search_results.hits[0].excerpt_match,
+            "Hölderlin"
+        );
+        let hit_page = shell.state.book_search_results.hits[0].page_index;
+        assert!(hit_page >= 3);
+
+        // Tap the first search result -> jumps with Full refresh and shows Back to p. 1 chip.
+        let (hx, hy) = shell
+            .hit_center(&Action::SelectBookSearchHit(0))
+            .expect("first search hit row");
+        display.log.clear();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: hx, y: hy }, &mut display));
+        assert_eq!(shell.state.screen, Screen::Reader);
+        assert_eq!(shell.state.active_book().unwrap().current_page, hit_page);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+        assert_eq!(display.log.last().map(|(_, m)| *m), Some(RefreshMode::Full));
+    }
+
+    #[test]
+    fn word_span_highlight_drag_and_tap_selection_anchor_exact_cfi() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+
+        // Find words in paragraph 0 ("You have power over your mind — not outside events...")
+        let p0_words: Vec<WordBox> = shell
+            .word_boxes
+            .iter()
+            .copied()
+            .filter(|w| w.chapter_index == 0 && w.paragraph_index == 0)
+            .collect();
+        assert!(p0_words.len() >= 6, "expected >= 6 words in paragraph 0");
+
+        let w1 = p0_words[1]; // "have"
+        let w4 = p0_words[4]; // "mind"
+        let (x1, y1) = (
+            (w1.rect.x + w1.rect.width / 2) as i32,
+            (w1.rect.y + w1.rect.height / 2) as i32,
+        );
+        let (x4, y4) = (
+            (w4.rect.x + w4.rect.width / 2) as i32,
+            (w4.rect.y + w4.rect.height / 2) as i32,
+        );
+
+        // Long-press word 1, drag to word 4, lift -> highlights exact word span + opens sheet.
+        shell.handle_input(InputEvent::TouchDown { x: x1, y: y1 }, &mut display);
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        assert!(shell.handle_input(InputEvent::TouchMove { x: x4, y: y4 }, &mut display));
+        assert!(shell.active_selection.is_some());
+        assert!(shell.handle_input(InputEvent::TouchUp { x: x4, y: y4 }, &mut display));
+        assert!(shell.state.annotation_sheet_open);
+        let hl_idx = shell
+            .state
+            .active_highlight_index
+            .expect("active highlight");
+        let hl = &shell.state.highlights[hl_idx];
+        assert_eq!(hl.start_char, Some(w1.start_char));
+        assert_eq!(hl.end_char, Some(w4.end_char));
+        assert_eq!(hl.selected_text, "seek retreats for themselves,");
+        assert!(
+            hl.cfi_range
+                .as_deref()
+                .is_some_and(|c| c.contains(&format!(",/1:{},/1:{}", w1.start_char, w4.end_char))),
+            "expected exact sub-paragraph CFI, got {:?}",
+            hl.cfi_range
+        );
+
+        // Tap "Select words" in the Annotation Sheet -> tap word 2 then word 3 to refine the span.
+        let (swx, swy) = shell
+            .hit_center(&Action::StartWordSelection)
+            .expect("Select words link");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: swx, y: swy }, &mut display));
+        assert!(shell.word_select_mode);
+        let w2 = p0_words[2]; // "retreats"
+        let w3 = p0_words[3]; // "for"
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: (w2.rect.x + w2.rect.width / 2) as i32,
+                y: (w2.rect.y + w2.rect.height / 2) as i32,
+            },
+            &mut display
+        ));
+        assert!(shell.word_select_mode, "waiting for end word");
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: (w3.rect.x + w3.rect.width / 2) as i32,
+                y: (w3.rect.y + w3.rect.height / 2) as i32,
+            },
+            &mut display
+        ));
+        assert!(!shell.word_select_mode);
+        assert!(shell.state.annotation_sheet_open);
+        let hl = &shell.state.highlights[hl_idx];
+        assert_eq!(hl.selected_text, "retreats for");
+        assert_eq!(hl.start_char, Some(w2.start_char));
+        assert_eq!(hl.end_char, Some(w3.end_char));
+
+        // Close sheet and verify whole-paragraph long-press without drag still works on paragraph 1.
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        let p1_word = shell
+            .word_boxes
+            .iter()
+            .copied()
+            .find(|w| w.chapter_index == 0 && w.paragraph_index == 1)
+            .expect("word in paragraph 1");
+        let (px, py) = (
+            (p1_word.rect.x + p1_word.rect.width / 2) as i32,
+            (p1_word.rect.y + p1_word.rect.height / 2) as i32,
+        );
+        shell.handle_input(InputEvent::TouchDown { x: px, y: py }, &mut display);
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        assert!(shell.handle_input(InputEvent::TouchUp { x: px, y: py }, &mut display));
+        assert!(shell.state.annotation_sheet_open);
+        let p1_hl = &shell.state.highlights[shell.state.active_highlight_index.unwrap()];
+        assert_eq!(p1_hl.paragraph_index, 1);
+        assert_eq!(
+            p1_hl.start_char, None,
+            "long-press without drag highlights whole paragraph"
+        );
+    }
+
+    #[test]
+    fn library_sort_persists_and_recent_follows_opened_books() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+
+        let seed = [
+            (
+                "b-1",
+                "Zeno's Conscience",
+                "Italo Svevo",
+                "2026-12-01T10:00:00Z",
+            ),
+            (
+                "b-2",
+                "Hyperion",
+                "Friedrich Hölderlin",
+                "2026-12-03T10:00:00Z",
+            ),
+            ("b-3", "Austerlitz", "W. G. Sebald", "2026-12-02T10:00:00Z"),
+        ];
+        for (id, title, author, ts) in seed {
+            state
+                .store
+                .upsert_book(&ruelle_core::store::StoredBook {
+                    id: id.into(),
+                    title: title.into(),
+                    author: author.into(),
+                    format: "epub".into(),
+                    file_path: None,
+                    file_sha256: format!("sha-{id}"),
+                    file_size: 4096,
+                    cover_sha256: None,
+                    shelf_tags: vec![],
+                    reading_status: "unread".into(),
+                    updated_at: ts.into(),
+                    deleted: false,
+                })
+                .expect("upsert");
+        }
+        state.reload_from_store().expect("reload");
+        // Mark local so OpenBook opens directly without asking daemon to download.
+        for b in &mut state.books {
+            b.needs_download = false;
+        }
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+
+        // Default sort: Recent (newest timestamp first: b-2, b-3, b-1)
+        assert_eq!(shell.state.library_sort, LibrarySort::Recent);
+        let titles: Vec<&str> = shell
+            .state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Hyperion", "Austerlitz", "Zeno's Conscience"]);
+
+        // Tap sort control -> Title (Austerlitz, Hyperion, Zeno's Conscience)
+        let (sx, sy) = shell
+            .hit_center(&Action::CycleLibrarySort)
+            .expect("sort control hit target");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: sx, y: sy }, &mut display));
+        assert_eq!(shell.state.library_sort, LibrarySort::Title);
+        let by_title: Vec<&str> = shell
+            .state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.title.as_str())
+            .collect();
+        assert_eq!(
+            by_title,
+            vec!["Austerlitz", "Hyperion", "Zeno's Conscience"]
+        );
+
+        // Tap sort control -> Author (Friedrich Hölderlin, Italo Svevo, W. G. Sebald)
+        shell.apply_action(Action::CycleLibrarySort, &mut display);
+        assert_eq!(shell.state.library_sort, LibrarySort::Author);
+        let by_author: Vec<&str> = shell
+            .state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.author.as_str())
+            .collect();
+        assert_eq!(
+            by_author,
+            vec!["Friedrich Hölderlin", "Italo Svevo", "W. G. Sebald"]
+        );
+
+        // Choice persists across restart.
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.library_sort, LibrarySort::Author);
+
+        // Switch back to Recent, open Zeno's Conscience -> moves to the front of Recent.
+        shell.apply_action(Action::CycleLibrarySort, &mut display);
+        assert_eq!(shell.state.library_sort, LibrarySort::Recent);
+        let zeno_idx = shell
+            .state
+            .books
+            .iter()
+            .position(|b| b.id == "b-1")
+            .unwrap();
+        shell.apply_action(Action::OpenBook(zeno_idx), &mut display);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+        assert_eq!(shell.state.filtered_books()[0].1.id, "b-1");
+    }
+
+    #[test]
+    fn library_search_matches_accents_respects_tabs_and_clears() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        // Add an accented author book (in Nostos only) so we test both #83 accents and cloud badge.
+        let mut holderlin = state.books[0].clone();
+        holderlin.id = "b-holderlin".into();
+        holderlin.title = "Hyperion".into();
+        holderlin.author = "Friedrich Hölderlin".into();
+        holderlin.percent = 0;
+        holderlin.needs_download = true;
+        state.books.push(holderlin);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+
+        // Tap search icon in the Library running head.
+        let (sx, sy) = shell
+            .hit_center(&Action::ToggleLibrarySearch)
+            .expect("search icon hit target");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: sx, y: sy }, &mut display));
+        assert!(shell.state.library_search_open);
+        assert!(shell.state.library_search_keyboard_open);
+
+        // Type "Holderlin" (unaccented) -> finds "Friedrich Hölderlin" as you type.
+        for ch in "Holderlin".chars() {
+            shell.apply_action(Action::KeyChar(ch), &mut display);
+        }
+        let found = shell.state.filtered_books();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.id, "b-holderlin");
+        assert!(found[0].1.needs_download);
+
+        // Library filter tabs still apply during search: Reading hides the unread book.
+        shell.apply_action(
+            Action::SetLibraryFilter(LibraryFilter::Reading),
+            &mut display,
+        );
+        assert!(shell.state.filtered_books().is_empty());
+        shell.apply_action(
+            Action::SetLibraryFilter(LibraryFilter::Unread),
+            &mut display,
+        );
+        assert_eq!(shell.state.filtered_books().len(), 1);
+
+        // One-tap Clear resets the query immediately.
+        let (cx, cy) = shell
+            .hit_center(&Action::ClearLibrarySearch)
+            .expect("Clear link");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: cx, y: cy }, &mut display));
+        assert!(shell.state.library_search_query.is_empty());
+
+        // Done closes search bar and returns to normal library chrome.
+        let (dx, dy) = shell
+            .hit_center(&Action::CloseLibrarySearch)
+            .expect("Done link");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: dx, y: dy }, &mut display));
+        assert!(!shell.state.library_search_open);
+    }
+
+    #[test]
+    fn sleep_screen_shows_book_cover_by_default_toggles_and_full_refreshes() {
+        use ruelle_core::SleepScreenMode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+
+        // Verify PNG decode helper produces a valid pixmap.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[200, 40, 40, 40, 200, 40, 40, 40, 200, 220, 220, 40])
+                .unwrap();
+        }
+        let decoded = draw::decode_image_to_pixmap(&png_bytes).expect("decode PNG cover");
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        assert_eq!(state.sleep_screen_mode, SleepScreenMode::BookCover);
+
+        // Seed a book in progress.
+        let mut sample_book = AppState::sample().books.remove(0);
+        sample_book.file_path = None;
+        sample_book.percent = 42;
+        state.books.push(sample_book);
+        state.active_book_index = 0;
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+
+        // Render sleep screen in BookCover mode -> RefreshMode::Full.
+        display.log.clear();
+        shell.render_sleep_screen(&mut display);
+        assert_eq!(display.log.len(), 1);
+        assert_eq!(display.log[0].1, RefreshMode::Full);
+
+        // Also render cleanly on a colour panel.
+        let mut colour = TestDisplay::new(DeviceProfile::LibraColour);
+        shell.render_sleep_screen(&mut colour);
+        assert_eq!(colour.log.len(), 1);
+        assert_eq!(colour.log[0].1, RefreshMode::Full);
+
+        // Toggle via Settings -> RuelleDesign and verify persistence.
+        shell.apply_action(Action::OpenSettings, &mut display);
+        let (tx, ty) = shell
+            .hit_center(&Action::ToggleSleepScreenMode)
+            .expect("Sleep screen toggle in Settings");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: tx, y: ty }, &mut display));
+        assert_eq!(shell.state.sleep_screen_mode, SleepScreenMode::RuelleDesign);
+
+        display.log.clear();
+        shell.render_sleep_screen(&mut display);
+        assert_eq!(display.log.len(), 1);
+        assert_eq!(display.log[0].1, RefreshMode::Full);
+
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.sleep_screen_mode, SleepScreenMode::RuelleDesign);
+    }
+
+    #[test]
+    fn storage_manager_removes_downloads_protects_reading_and_kobo_and_persists_policy() {
+        use ruelle_core::store::{NewAnnotation, RuelleStore, StoredBook, StoredProgress};
+        use ruelle_core::DownloadPolicy;
+        use ruelle_protocol::{HighlightColour, NoteKind, SourceAnchorKind};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let books_dir = dir.path().join("books");
+        std::fs::create_dir_all(&books_dir).expect("books dir");
+
+        let make_file = |name: &str, len: usize| -> String {
+            let p = books_dir.join(name);
+            std::fs::write(&p, vec![b'X'; len]).expect("write book");
+            p.to_string_lossy().into_owned()
+        };
+
+        let f_finished = make_file("b-finished.epub", 4096);
+        let f_finished_kobo = make_file("b-kobo.epub", 8192);
+        let f_reading = make_file("b-reading.epub", 12288);
+        let f_unread = make_file("b-unread.epub", 16384);
+
+        let store = RuelleStore::open(&db).expect("open store");
+        let seed_book =
+            |id: &str, title: &str, path: &str, size: u64, status: &str, tags: Vec<&str>| {
+                store
+                    .upsert_book(&StoredBook {
+                        id: id.into(),
+                        title: title.into(),
+                        author: "Author".into(),
+                        format: "epub".into(),
+                        file_path: Some(path.into()),
+                        file_sha256: format!("sha-{id}"),
+                        file_size: size,
+                        cover_sha256: None,
+                        shelf_tags: tags.into_iter().map(str::to_string).collect(),
+                        reading_status: status.into(),
+                        updated_at: "2026-12-06T12:00:00Z".into(),
+                        deleted: false,
+                    })
+                    .expect("upsert book");
+            };
+        seed_book(
+            "b-finished",
+            "Finished Novel",
+            &f_finished,
+            4096,
+            "finished",
+            vec![],
+        );
+        seed_book(
+            "b-kobo",
+            "Pinned Finished",
+            &f_finished_kobo,
+            8192,
+            "finished",
+            vec!["kobo"],
+        );
+        seed_book(
+            "b-reading",
+            "Active Reading",
+            &f_reading,
+            12288,
+            "reading",
+            vec![],
+        );
+        seed_book(
+            "b-unread",
+            "Unread Book",
+            &f_unread,
+            16384,
+            "unread",
+            vec![],
+        );
+
+        store
+            .save_progress(&StoredProgress {
+                book_id: "b-finished".into(),
+                locator: "epubcfi(/6/8!/4/2)".into(),
+                chapter_index: 3,
+                page_index: 12,
+                total_pages: 12,
+                percent: 100,
+                updated_at: "2026-12-06T12:00:00Z".into(),
+                remote_locator: None,
+                remote_percent: None,
+                remote_updated_at: None,
+                dirty: false,
+            })
+            .expect("save finished progress");
+        store
+            .create_annotation(NewAnnotation {
+                book_id: "b-finished".into(),
+                kind: NoteKind::Note,
+                selected_text: Some("A line worth keeping.".into()),
+                content: String::new(),
+                highlight_colour: HighlightColour::Sage,
+                cfi_range: None,
+                source_anchor_kind: SourceAnchorKind::EpubCfi,
+                source_anchor_value: None,
+                context_before: None,
+                context_after: None,
+                passage_title: None,
+                passage_end: None,
+                topic_ids: vec![],
+            })
+            .expect("create highlight");
+
+        let fonts = FontPack::load_default().expect("fonts");
+        let state = AppState::open(&db, 1072, 1448).expect("open app state");
+        assert_eq!(state.download_policy, DownloadPolicy::All);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+
+        // Sync screen exposes Cancel sync while syncing and Storage link from low-space notice.
+        shell.state.nostos_connected = true;
+        shell.state.nostos_server_url = "https://nostos.example".into();
+        shell.state.sync_in_progress = true;
+        shell.state.sync_progress_label = Some("Downloading 2 of 10".into());
+        shell.apply_action(Action::OpenSync, &mut display);
+        let (cx, cy) = shell
+            .hit_center(&Action::CancelSync)
+            .expect("Cancel sync hit zone");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: cx, y: cy }, &mut display));
+        assert!(shell
+            .take_signals()
+            .contains(&ShellSignal::RequestCancelSync));
+
+        shell.state.sync_in_progress = false;
+        shell.state.sync_low_space_message =
+            Some("3 books not downloaded: not enough space. Manage storage".into());
+        shell.render(&mut display, RefreshMode::Full);
+        let (sx, sy) = shell
+            .hit_center(&Action::OpenStorage)
+            .expect("Manage storage hit zone");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: sx, y: sy }, &mut display));
+        assert_eq!(shell.state.screen, Screen::Storage);
+
+        // Toggle Download policy to ReadingOnly and verify persistence across restart.
+        let (px, py) = shell
+            .hit_center(&Action::ToggleDownloadPolicy)
+            .expect("Download policy toggle");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: px, y: py }, &mut display));
+        assert_eq!(shell.state.download_policy, DownloadPolicy::ReadingOnly);
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.download_policy, DownloadPolicy::ReadingOnly);
+
+        // "Remove finished books" removes ONLY non-protected finished books:
+        // b-finished is removed; b-kobo ("kobo" tag) and b-reading are protected.
+        assert_eq!(shell.state.removable_finished_count(), 1);
+        let (rfx, rfy) = shell
+            .hit_center(&Action::RemoveFinishedDownloads)
+            .expect("Remove finished books button");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: rfx, y: rfy }, &mut display));
+        assert!(!std::path::Path::new(&f_finished).exists());
+        assert!(std::path::Path::new(&f_finished_kobo).exists());
+        assert!(std::path::Path::new(&f_reading).exists());
+        assert!(std::path::Path::new(&f_unread).exists());
+
+        // Book row, progress, and highlights remain intact after download removal.
+        let fin = shell
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == "b-finished")
+            .expect("book row preserved");
+        assert!(fin.needs_download);
+        assert!(fin.file_path.is_none());
+        assert_eq!(fin.percent, 100);
+        let store_check = RuelleStore::open(&db).expect("reopen store");
+        assert_eq!(
+            store_check
+                .list_annotations_for_book("b-finished")
+                .unwrap()
+                .len(),
+            1,
+            "highlights must remain intact after removing download"
+        );
+        assert_eq!(
+            store_check
+                .get_progress("b-finished")
+                .unwrap()
+                .unwrap()
+                .percent,
+            100
+        );
+
+        // Manual tick + "Remove selected" can remove any book (e.g. unread).
+        let (ux, uy) = shell
+            .hit_center(&Action::ToggleStorageSelect("b-unread".into()))
+            .expect("select unread book");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: ux, y: uy }, &mut display));
+        let (rx, ry) = shell
+            .hit_center(&Action::RemoveSelectedDownloads)
+            .expect("Remove selected button");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: rx, y: ry }, &mut display));
+        assert!(!std::path::Path::new(&f_unread).exists());
+        let unread = shell
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == "b-unread")
+            .expect("unread row preserved");
+        assert!(unread.needs_download);
     }
 }
