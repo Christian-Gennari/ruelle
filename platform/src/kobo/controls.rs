@@ -6,6 +6,7 @@ use crate::HardwareControls;
 use std::fs::{self, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const NTX_IO_SET_FRONTLIGHT: libc::c_ulong = 241;
 
@@ -13,6 +14,8 @@ pub struct KoboControls {
     frontlight: FrontlightDriver,
     battery_dir: Option<PathBuf>,
     power_state_path: PathBuf,
+    state_extended_path: PathBuf,
+    suspend_settle: Duration,
     last_brightness: u8,
     last_warmth: u8,
 }
@@ -23,6 +26,11 @@ impl KoboControls {
             frontlight: info.frontlight.clone(),
             battery_dir: info.battery_dir.clone(),
             power_state_path: PathBuf::from("/sys/power/state"),
+            state_extended_path: PathBuf::from("/sys/power/state-extended"),
+            // Kobo kernels need the extended state set and a short pause
+            // before `mem`, or suspend fails or wakes straight back up (the
+            // same sequence Nickel and KOReader use).
+            suspend_settle: Duration::from_secs(2),
             last_brightness: 0,
             last_warmth: 0,
         }
@@ -30,6 +38,16 @@ impl KoboControls {
 
     pub fn with_power_state_path(mut self, path: PathBuf) -> Self {
         self.power_state_path = path;
+        self
+    }
+
+    pub fn with_state_extended_path(mut self, path: PathBuf) -> Self {
+        self.state_extended_path = path;
+        self
+    }
+
+    pub fn with_suspend_settle(mut self, settle: Duration) -> Self {
+        self.suspend_settle = settle;
         self
     }
 
@@ -118,12 +136,24 @@ impl HardwareControls for KoboControls {
             .unwrap_or(false)
     }
 
-    fn suspend(&mut self) {
+    fn suspend(&mut self) -> Result<(), String> {
         let saved_b = self.last_brightness;
         let saved_w = self.last_warmth;
         self.set_frontlight(0, 0);
-        let _ = fs::write(&self.power_state_path, "mem\n");
+        let extended = self.state_extended_path.exists();
+        if extended {
+            let _ = fs::write(&self.state_extended_path, "1\n");
+        }
+        std::thread::sleep(self.suspend_settle);
+        // SAFETY: sync(2) takes no arguments and cannot fail.
+        unsafe { libc::sync() };
+        let result =
+            fs::write(&self.power_state_path, "mem\n").map_err(|e| format!("suspend refused: {e}"));
+        if extended {
+            let _ = fs::write(&self.state_extended_path, "0\n");
+        }
         self.set_frontlight(saved_b, saved_w);
+        result
     }
 }
 
@@ -153,7 +183,12 @@ mod tests {
         let pstate = tmp.join("power_state");
 
         let info = detect_from_root(&tmp).unwrap();
-        let mut ctrl = KoboControls::from_info(&info).with_power_state_path(pstate.clone());
+        let pext = tmp.join("power_state_extended");
+        fs::write(&pext, "0\n").unwrap();
+        let mut ctrl = KoboControls::from_info(&info)
+            .with_power_state_path(pstate.clone())
+            .with_state_extended_path(pext.clone())
+            .with_suspend_settle(Duration::ZERO);
         ctrl.set_frontlight(50, 40);
 
         let w: u32 = fs::read_to_string(tmp.join("sys/class/leds/fl_white/brightness"))
@@ -170,8 +205,24 @@ mod tests {
         assert_eq!(ctrl.battery_percent(), 73);
         assert!(ctrl.is_charging());
 
-        ctrl.suspend();
+        assert!(ctrl.suspend().is_ok());
         assert_eq!(fs::read_to_string(&pstate).unwrap().trim(), "mem");
+        // The extended state is set for the suspend and cleared after waking.
+        assert_eq!(fs::read_to_string(&pext).unwrap().trim(), "0");
+        // Frontlight is restored after waking.
+        let w_after: u32 = fs::read_to_string(tmp.join("sys/class/leds/fl_white/brightness"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(w_after, w);
+
+        // A refused suspend (unwritable state node) is reported, not ignored.
+        let mut refused = KoboControls::from_info(&info)
+            .with_power_state_path(tmp.join("missing-dir/state"))
+            .with_state_extended_path(tmp.join("missing-dir/state-extended"))
+            .with_suspend_settle(Duration::ZERO);
+        assert!(refused.suspend().is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 
