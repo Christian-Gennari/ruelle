@@ -449,7 +449,24 @@ impl Book {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.percent >= 100 || self.reading_status.eq_ignore_ascii_case("finished")
+        // The status wins once it is set, so a book marked "Reading" again
+        // after its last page no longer shows as finished.
+        if self.reading_status.is_empty() {
+            self.percent >= 100
+        } else {
+            self.reading_status.eq_ignore_ascii_case("finished")
+        }
+    }
+
+    /// "unread", "reading" or "finished", as the library menu shows it.
+    pub fn status_key(&self) -> &'static str {
+        if self.is_finished() {
+            "finished"
+        } else if self.reading_status.eq_ignore_ascii_case("reading") || self.percent > 0 {
+            "reading"
+        } else {
+            "unread"
+        }
     }
 
     /// A book currently being read or tagged `"kobo"` is never removed
@@ -574,6 +591,8 @@ pub struct AppState {
     // Reader sheets & overlays
     pub reader_overlay_open: bool,
     pub toc_open: bool,
+    /// Library book whose reading-status menu is open (long-press a book).
+    pub status_menu_book: Option<usize>,
     /// Page of the Contents panel; `None` opens on the current chapter.
     pub toc_page: Option<usize>,
     /// Page of the reader's Highlights panel.
@@ -777,6 +796,7 @@ impl AppState {
             active_pen,
             reader_overlay_open: false,
             toc_open: false,
+            status_menu_book: None,
             toc_page: None,
             highlights_page: 0,
             typography_sheet_open: false,
@@ -1160,6 +1180,7 @@ impl AppState {
             active_pen: HighlightColour::default(),
             reader_overlay_open: false,
             toc_open: false,
+            status_menu_book: None,
             toc_page: None,
             highlights_page: 0,
             typography_sheet_open: false,
@@ -2303,6 +2324,46 @@ impl AppState {
 
     pub fn toggle_footer_progress(&mut self) {
         self.typography.toggle_footer_progress();
+        self.persist_typography();
+    }
+
+    /// Marks a book "unread" (Not started), "reading" or "finished" by hand.
+    /// The change goes to Nostos with the next sync. "unread" also moves the
+    /// place back to the first page.
+    pub fn set_book_reading_status(&mut self, idx: usize, status: &str) {
+        if !matches!(status, "unread" | "reading" | "finished") {
+            return;
+        }
+        let Some(book) = self.books.get_mut(idx) else {
+            return;
+        };
+        let now = Utc::now().to_rfc3339();
+        if self
+            .store
+            .set_reading_status(&book.id, status, &now)
+            .is_err()
+        {
+            return;
+        }
+        book.reading_status = status.to_string();
+        if status == "unread" {
+            book.percent = 0;
+            book.current_page = 0;
+            book.remote_percent = None;
+            book.remote_locator = None;
+            book.reflow_anchor = None;
+            book.jump_back_page = None;
+            if let Some(p) = book.pages.first() {
+                book.chapter_title = p.chapter_title.clone();
+            }
+        }
+        book.saved_progress = self.store.get_progress(&book.id).ok().flatten();
+    }
+
+    /// Shows or hides the running head and progress footer. The page frame
+    /// changes with it, so the shell repaginates on the next render.
+    pub fn set_page_chrome(&mut self, shown: bool) {
+        self.typography.page_chrome = shown;
         self.persist_typography();
     }
 

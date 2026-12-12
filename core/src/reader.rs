@@ -91,6 +91,9 @@ pub struct TypographySettings {
     pub full_refresh_interval: u32,
     pub night_mode: bool,
     pub footer_progress: FooterProgressMode,
+    /// Running head and progress footer around the page. `false` gives the
+    /// text the whole screen; the reader menu still shows progress.
+    pub page_chrome: bool,
 }
 
 impl Default for TypographySettings {
@@ -104,6 +107,7 @@ impl Default for TypographySettings {
             full_refresh_interval: 6,
             night_mode: false,
             footer_progress: FooterProgressMode::Book,
+            page_chrome: true,
         }
     }
 }
@@ -122,6 +126,7 @@ impl TypographySettings {
             full_refresh_interval: self.full_refresh_interval,
             night_mode: self.night_mode,
             footer_progress: self.footer_progress,
+            page_chrome: self.page_chrome,
         }
     }
 
@@ -377,29 +382,41 @@ impl BookDocument {
 
         let (title, author) = extract_pdf_metadata(&doc, path.as_ref());
         let pages = doc.get_pages();
-        let mut page_nums: Vec<u32> = pages.keys().copied().collect();
-        page_nums.sort_unstable();
+        let mut extractor = PdfTextExtractor::new(&doc);
+        let page_nums: Vec<u32> = pages.keys().copied().collect();
+        let texts: Vec<Vec<String>> = pages
+            .values()
+            .map(|&id| {
+                extractor
+                    .page_text(id)
+                    .lines()
+                    .map(normalize_whitespace)
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .collect();
+        let layout = pdf_layout(&texts, &title);
+        let outline = pdf_outline(&doc, &page_nums);
+        let sections = if outline.is_empty() {
+            layout.sections.clone()
+        } else {
+            outline
+        };
 
         let mut chapters = Vec::new();
-        let mut toc = Vec::new();
-        for (idx, page_num) in page_nums.into_iter().enumerate() {
-            let text = doc.extract_text(&[page_num]).unwrap_or_default();
-            let paragraphs = pdf_page_paragraphs(&text);
+        for (idx, (page_num, lines)) in page_nums.iter().zip(&layout.pages).enumerate() {
+            let paragraphs = pdf_page_paragraphs(&lines.join("\n"));
             let paragraphs = if paragraphs.is_empty() {
-                let single = normalize_whitespace(&text);
-                if single.is_empty() {
-                    vec![format!("[PDF Page {page_num}]")]
-                } else {
-                    vec![single]
-                }
+                vec![format!("[PDF Page {page_num}]")]
             } else {
                 paragraphs
             };
-            let label = format!("Page {page_num}");
-            toc.push(TocEntry {
-                title: label.clone(),
-                chapter_index: idx,
-            });
+            let label = sections
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= idx)
+                .map(|(_, t)| t.clone())
+                .unwrap_or_else(|| format!("Page {page_num}"));
             chapters.push(Chapter {
                 index: idx,
                 spine_index: idx,
@@ -408,6 +425,28 @@ impl BookDocument {
                 paragraphs,
             });
         }
+
+        let toc: Vec<TocEntry> = if sections.is_empty() {
+            // No outline and no running heads: list every tenth page, not
+            // hundreds of "Page N" rows.
+            let step = if chapters.len() > 30 { 10 } else { 1 };
+            chapters
+                .iter()
+                .step_by(step)
+                .map(|c| TocEntry {
+                    title: format!("Page {}", c.index + 1),
+                    chapter_index: c.index,
+                })
+                .collect()
+        } else {
+            sections
+                .iter()
+                .map(|(start, t)| TocEntry {
+                    title: t.clone(),
+                    chapter_index: *start,
+                })
+                .collect()
+        };
 
         if chapters.is_empty() {
             chapters.push(Chapter {
@@ -1747,6 +1786,246 @@ fn join_broken_words(p: &str) -> String {
     out
 }
 
+/// Page text without running heads and page numbers, plus the sections
+/// (first page index, title) that the running heads show.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PdfLayout {
+    pages: Vec<Vec<String>>,
+    sections: Vec<(usize, String)>,
+}
+
+/// Letters only, lowercase: `"22 Moral Responsibilities, Ethical Rules"` and
+/// `"Moral Responsibilities, Ethical Rules 23"` give the same key.
+fn running_head_key(line: &str) -> String {
+    line.chars()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_page_number(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty()
+        && t.len() <= 6
+        && (t.chars().all(|c| c.is_ascii_digit())
+            || t.chars()
+                .all(|c| matches!(c.to_ascii_lowercase(), 'i' | 'v' | 'x' | 'l')))
+}
+
+/// Printed books repeat the chapter (or book) title and the page number at
+/// the top of each page. Read as text they break paragraphs in the middle of
+/// a sentence. A short first line that occurs at the top of 3 or more pages
+/// is a running head: remove it, and use the chapter heads as sections. A
+/// chapter's opening page has no running head, so its section starts there.
+fn pdf_layout(pages: &[Vec<String>], book_title: &str) -> PdfLayout {
+    let head_of = |lines: &Vec<String>| -> Option<String> {
+        let first = lines.first()?;
+        if first.chars().count() > 80 {
+            return None;
+        }
+        let key = running_head_key(first);
+        (key.chars().count() >= 3).then_some(key)
+    };
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for lines in pages {
+        if let Some(key) = head_of(lines) {
+            *counts.entry(key).or_default() += 1;
+        }
+    }
+    let heads: Vec<Option<String>> = pages
+        .iter()
+        .map(|l| head_of(l).filter(|k| counts.get(k).copied().unwrap_or(0) >= 3))
+        .collect();
+
+    let mut out = PdfLayout::default();
+    let mut head_titles: HashMap<String, String> = HashMap::new();
+    for (lines, head) in pages.iter().zip(&heads) {
+        let mut lines = lines.clone();
+        if let Some(key) = head {
+            let title: String = lines
+                .remove(0)
+                .split_whitespace()
+                .filter(|w| !is_page_number(w))
+                .collect::<Vec<_>>()
+                .join(" ");
+            head_titles.entry(key.clone()).or_insert(title);
+        }
+        if lines.first().is_some_and(|l| is_page_number(l)) {
+            lines.remove(0);
+        }
+        if lines.last().is_some_and(|l| is_page_number(l)) {
+            lines.pop();
+        }
+        out.pages.push(lines);
+    }
+
+    // A head that recurs around other heads (the book title on every left
+    // page) names the book, not a chapter.
+    let span = |key: &str| {
+        let first = heads.iter().position(|h| h.as_deref() == Some(key));
+        let last = heads.iter().rposition(|h| h.as_deref() == Some(key));
+        first.zip(last)
+    };
+    let title_key = running_head_key(book_title);
+    let book_level = |key: &str| -> bool {
+        if key == title_key {
+            return true;
+        }
+        let Some((first, last)) = span(key) else {
+            return true;
+        };
+        heads[first..=last]
+            .iter()
+            .flatten()
+            .any(|other| other != key && span(other).is_some_and(|(f, _)| f > first))
+    };
+
+    let mut seen: Vec<String> = Vec::new();
+    for (idx, head) in heads.iter().enumerate() {
+        let Some(key) = head else { continue };
+        if seen.contains(key) || book_level(key) {
+            continue;
+        }
+        seen.push(key.clone());
+        let mut start = idx;
+        let floor = out.sections.last().map(|(s, _)| s + 1).unwrap_or(0);
+        if idx > floor && heads[idx - 1].is_none() {
+            start = idx - 1;
+        }
+        let head_title = head_titles.get(key).cloned().unwrap_or_default();
+        // The opening page usually prints the full chapter title.
+        let title = pages[start]
+            .first()
+            .filter(|l| {
+                start != idx
+                    && l.chars().count() <= 120
+                    && running_head_key(l).contains(key.as_str())
+            })
+            .map(|l| {
+                l.split_whitespace()
+                    .skip_while(|w| is_page_number(w.trim_end_matches('.')))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or(head_title);
+        out.sections.push((start, title));
+    }
+    out
+}
+
+/// Sections from the PDF's own outline (bookmarks), when it has one.
+fn pdf_outline(doc: &lopdf::Document, page_nums: &[u32]) -> Vec<(usize, String)> {
+    let Ok(toc) = doc.get_toc() else {
+        return Vec::new();
+    };
+    let mut sections: Vec<(usize, String)> = toc
+        .toc
+        .iter()
+        .filter_map(|entry| {
+            let idx = page_nums.iter().position(|&n| n as usize == entry.page)?;
+            let title = normalize_whitespace(&entry.title);
+            (!title.is_empty()).then_some((idx, title))
+        })
+        .collect();
+    sections.sort_by_key(|(idx, _)| *idx);
+    sections
+}
+
+/// Extracts the text of PDF pages. It decodes each font's encoding (its
+/// ToUnicode CMap can take tens of milliseconds to parse) once per document,
+/// not once per page as `lopdf::Document::extract_text` does: a 266-page
+/// scanned book took 9 s on a desktop and much longer on a Kobo.
+struct PdfTextExtractor<'a> {
+    doc: &'a lopdf::Document,
+    encodings: HashMap<usize, Option<lopdf::Encoding<'a>>>,
+}
+
+impl<'a> PdfTextExtractor<'a> {
+    fn new(doc: &'a lopdf::Document) -> Self {
+        Self {
+            doc,
+            encodings: HashMap::new(),
+        }
+    }
+
+    fn page_text(&mut self, page_id: lopdf::ObjectId) -> String {
+        let doc = self.doc;
+        let fonts = doc.get_page_fonts(page_id).unwrap_or_default();
+        let mut by_name: HashMap<Vec<u8>, usize> = HashMap::new();
+        for (name, font) in fonts {
+            let key = font as *const lopdf::Dictionary as usize;
+            self.encodings.entry(key).or_insert_with(|| {
+                font.get_font_encoding_with_limit(doc, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
+                    .ok()
+            });
+            by_name.insert(name, key);
+        }
+        let Ok(data) =
+            doc.get_page_content_with_limit(page_id, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
+        else {
+            return String::new();
+        };
+        let Ok(content) = lopdf::content::Content::decode(&data) else {
+            return String::new();
+        };
+        let mut text = String::new();
+        let mut current: Option<&lopdf::Encoding> = None;
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "Tf" => {
+                    current = op
+                        .operands
+                        .first()
+                        .and_then(|o| o.as_name().ok())
+                        .and_then(|n| by_name.get(n))
+                        .and_then(|k| self.encodings.get(k))
+                        .and_then(|e| e.as_ref());
+                }
+                "Tj" | "TJ" => {
+                    if let Some(enc) = current {
+                        collect_pdf_text(&mut text, enc, &op.operands);
+                    }
+                }
+                "'" | "\"" => {
+                    if let Some(enc) = current {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        let operand = if op.operator == "'" {
+                            op.operands.first()
+                        } else {
+                            op.operands.get(2)
+                        };
+                        if let Some(o) = operand {
+                            collect_pdf_text(&mut text, enc, std::slice::from_ref(o));
+                        }
+                    }
+                }
+                "T*" | "ET" if !text.is_empty() && !text.ends_with('\n') => text.push('\n'),
+                _ => {}
+            }
+        }
+        text
+    }
+}
+
+fn collect_pdf_text(text: &mut String, encoding: &lopdf::Encoding, operands: &[lopdf::Object]) {
+    for operand in operands {
+        match operand {
+            lopdf::Object::String(bytes, _) => {
+                let _ = encoding.write_to_string(bytes, text);
+            }
+            lopdf::Object::Array(items) => {
+                collect_pdf_text(text, encoding, items);
+                text.push(' ');
+            }
+            lopdf::Object::Integer(i) if *i < -100 => text.push(' '),
+            lopdf::Object::Real(r) if *r < -100.0 => text.push(' '),
+            _ => {}
+        }
+    }
+}
+
 fn drop_pdf_images(
     id: (u32, u16),
     object: &mut lopdf::Object,
@@ -2388,5 +2667,70 @@ Merleau-Ponty puts it. Resonance means reacting to the impulse that calls us.",
                 "A second paragraph starts here and runs over the full width of the line until it ends.",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod pdf_layout_tests {
+    use super::pdf_layout;
+
+    fn page(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn running_heads_become_sections_and_leave_the_text() {
+        let body = "and the sentence goes on across the page break without a stop";
+        let pages = vec![
+            page(&["Contents", "Introduction", "1. Moral Rules"]),
+            page(&["Introduction: Morality in Modern Times", "First words."]),
+            page(&["2 Introduction", body]),
+            page(&["Introduction 3", body]),
+            page(&["4 Introduction", body]),
+            page(&["1 Moral Rules", "Opening words."]),
+            page(&["6 Moral Rules", body]),
+            page(&["Moral Rules 7", body]),
+            page(&["8 Moral Rules", body, "8"]),
+        ];
+        let layout = pdf_layout(&pages, "Postmodern Ethics");
+        assert_eq!(
+            layout.sections,
+            vec![
+                (1, "Introduction: Morality in Modern Times".to_string()),
+                (5, "Moral Rules".to_string()),
+            ]
+        );
+        assert_eq!(layout.pages[2], vec![body.to_string()]);
+        assert_eq!(layout.pages[3], vec![body.to_string()]);
+        assert_eq!(
+            layout.pages[8],
+            vec![body.to_string()],
+            "page number removed"
+        );
+        assert_eq!(layout.pages[1][0], "Introduction: Morality in Modern Times");
+    }
+
+    #[test]
+    fn the_book_title_on_every_left_page_is_not_a_section() {
+        let body = "text that runs on and on through the book";
+        let mut pages = Vec::new();
+        for (n, chapter) in [
+            (10, "Resonance"),
+            (12, "Resonance"),
+            (14, "Resonance"),
+            (16, "Control"),
+            (18, "Control"),
+            (20, "Control"),
+        ] {
+            pages.push(page(&[
+                &format!("{n} The Uncontrollability of the World"),
+                body,
+            ]));
+            pages.push(page(&[&format!("{chapter} {}", n + 1), body]));
+        }
+        let layout = pdf_layout(&pages, "uncontrollability");
+        let titles: Vec<&str> = layout.sections.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(titles, vec!["Resonance", "Control"]);
+        assert!(layout.pages.iter().all(|p| p == &vec![body.to_string()]));
     }
 }

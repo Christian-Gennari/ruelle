@@ -988,6 +988,98 @@ impl Shell {
         }
     }
 
+    /// Reading-status sheet over the library (long-press a book): Not
+    /// started, Reading or Finished. The choice syncs to Nostos.
+    pub(crate) fn draw_status_menu(&mut self, pixmap: &mut Pixmap, m: Metrics) {
+        let Some(idx) = self.state.status_menu_book else {
+            return;
+        };
+        let Some(book) = self.state.books.get(idx) else {
+            return;
+        };
+        let (title, author, current) = (book.title.clone(), book.author.clone(), book.status_key());
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let pw = w - margin * 2.0;
+        let row_h = m.px(112.0);
+        let sh = m.px(250.0) + row_h * 3.0 + m.px(32.0);
+        let sy = h - sh;
+
+        // Taps outside the sheet close it.
+        self.register_hit(0.0, 0.0, w, sy, Action::CloseStatusMenu);
+        fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
+        draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+        draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+        self.register_hit(0.0, sy, w, sh, Action::Noop);
+
+        let mut y = sy + m.px(60.0);
+        self.caps(pixmap, "Reading status", m.sp(20.0), margin, y, ink::ink());
+        let done_w = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
+        let done_x = w - margin - done_w;
+        self.text_link(pixmap, m, "Done", done_x, y);
+        self.register_hit(
+            done_x - m.px(36.0),
+            sy,
+            done_w + margin + m.px(36.0),
+            m.px(88.0),
+            Action::CloseStatusMenu,
+        );
+        y += m.px(80.0);
+        let serif = self.fonts.serif.clone();
+        self.text_fit(
+            pixmap,
+            &serif,
+            &title,
+            m.sp(34.0),
+            margin,
+            y,
+            pw,
+            ink::ink(),
+        );
+        y += m.px(46.0);
+        let sans = self.fonts.sans.clone();
+        self.text_fit(
+            pixmap,
+            &sans,
+            &author,
+            m.sp(22.0),
+            margin,
+            y,
+            pw,
+            ink::muted(),
+        );
+        y += m.px(64.0);
+
+        for (label, key) in [
+            ("Not started", "unread"),
+            ("Reading", "reading"),
+            ("Finished", "finished"),
+        ] {
+            draw_hline(pixmap, margin, y, margin + pw, ink::wash(), m.px(2.0));
+            let selected = key == current;
+            let font = if selected {
+                self.fonts.display.clone()
+            } else {
+                self.fonts.serif.clone()
+            };
+            let size = m.sp(34.0);
+            let base = y + row_h / 2.0 + size * 0.32;
+            draw_text(pixmap, &font, label, size, margin, base, ink::ink());
+            if selected {
+                fill_circle(
+                    pixmap,
+                    margin + pw - m.px(12.0),
+                    base - m.px(10.0),
+                    m.px(8.0),
+                    ink::ink(),
+                );
+            }
+            self.register_hit(0.0, y, w, row_h, Action::SetReadingStatus(idx, key));
+            y += row_h;
+        }
+    }
+
     fn draw_library_empty(
         &mut self,
         pixmap: &mut Pixmap,
@@ -1632,28 +1724,31 @@ impl Shell {
             .and_then(|i| self.state.highlights.get(i))
             .cloned();
 
+        let chrome = self.state.typography.page_chrome;
         // Quiet running head: book left, chapter right.
         let hs = m.sp(18.0);
         let head_base = m.px(60.0);
         let half = max_w * 0.46 / 1.16;
-        let title_caps =
-            truncate_to_width(&self.fonts.sans_bold, &book.title.to_uppercase(), hs, half);
-        self.caps(pixmap, &title_caps, hs, margin, head_base, ink::faint());
-        let chap_caps = truncate_to_width(
-            &self.fonts.sans_bold,
-            &book.chapter_title.to_uppercase(),
-            hs,
-            half,
-        );
-        let chw = self.caps_width(&chap_caps, hs);
-        self.caps(
-            pixmap,
-            &chap_caps,
-            hs,
-            w - margin - chw,
-            head_base,
-            ink::faint(),
-        );
+        if chrome {
+            let title_caps =
+                truncate_to_width(&self.fonts.sans_bold, &book.title.to_uppercase(), hs, half);
+            self.caps(pixmap, &title_caps, hs, margin, head_base, ink::faint());
+            let chap_caps = truncate_to_width(
+                &self.fonts.sans_bold,
+                &book.chapter_title.to_uppercase(),
+                hs,
+                half,
+            );
+            let chw = self.caps_width(&chap_caps, hs);
+            self.caps(
+                pixmap,
+                &chap_caps,
+                hs,
+                w - margin - chw,
+                head_base,
+                ink::faint(),
+            );
+        }
 
         let sheet_h = m.px(620.0);
 
@@ -1671,8 +1766,10 @@ impl Shell {
             );
         } else if !self.state.reader_overlay_open && !self.word_select_mode {
             self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
-            self.register_hit(0.0, h * 0.10, w * 0.22, h * 0.72, Action::PrevPage);
-            self.register_hit(w * 0.22, h * 0.10, w * 0.78, h * 0.72, Action::NextPage);
+            // Without the footer the page-turn zones reach the bottom edge.
+            let turn_h = if chrome { h * 0.72 } else { h * 0.90 };
+            self.register_hit(0.0, h * 0.10, w * 0.22, turn_h, Action::PrevPage);
+            self.register_hit(w * 0.22, h * 0.10, w * 0.78, turn_h, Action::NextPage);
         }
 
         let body_font = match scaled_typo.typeface {
@@ -1689,8 +1786,12 @@ impl Shell {
         } else {
             None
         };
-        let frame = reader_page_frame(m, h, font_size);
-        let footer_top = h - m.px(112.0);
+        let frame = reader_page_frame(m, h, font_size, chrome);
+        let footer_top = if chrome {
+            h - m.px(112.0)
+        } else {
+            h - m.px(24.0)
+        };
         let bottom_limit = if self.state.annotation_sheet_open {
             h - sheet_h - m.px(32.0)
         } else if self.word_select_mode {
@@ -2039,7 +2140,7 @@ impl Shell {
         }
 
         // Footer: progress rule with your place — tap to toggle Book vs Chapter (#72).
-        if !self.state.annotation_sheet_open {
+        if chrome && !self.state.annotation_sheet_open {
             let fy = footer_top + m.px(40.0);
             let fs = m.sp(18.0);
             let fb = fy + m.px(46.0);
@@ -2472,7 +2573,7 @@ impl Shell {
         }
 
         if self.state.typography_sheet_open {
-            let sh = m.px(616.0);
+            let sh = m.px(772.0);
             let sy = h - sh;
             fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
             draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
@@ -2610,6 +2711,50 @@ impl Shell {
                     if selected { ink::ink() } else { ink::muted() },
                 );
                 self.register_hit(x, y, opt_w, opt_h, Action::SetFullRefreshInterval(pages));
+            }
+            y += opt_h + m.px(44.0);
+
+            self.caps(
+                pixmap,
+                "Header & footer",
+                m.sp(18.0),
+                margin,
+                y,
+                ink::muted(),
+            );
+            y += m.px(18.0);
+            let chrome_w = (pw - opt_gap) / 2.0;
+            for (i, (label, shown)) in [("Shown", true), ("Hidden", false)].into_iter().enumerate()
+            {
+                let x = margin + i as f32 * (chrome_w + opt_gap);
+                let selected = typo.page_chrome == shown;
+                if selected {
+                    stroke_rect(pixmap, x, y, chrome_w, opt_h, ink::ink(), m.px(4.0));
+                    fill_circle(
+                        pixmap,
+                        x + chrome_w - m.px(14.0),
+                        y + m.px(14.0),
+                        m.px(5.0),
+                        ink::ink(),
+                    );
+                } else {
+                    stroke_rect(pixmap, x, y, chrome_w, opt_h, ink::rule(), m.px(2.0));
+                }
+                let font = if selected {
+                    &self.fonts.sans_bold
+                } else {
+                    &self.fonts.sans
+                };
+                draw_text_centered(
+                    pixmap,
+                    font,
+                    label,
+                    os,
+                    x + chrome_w / 2.0,
+                    y + opt_h / 2.0 + os * 0.34,
+                    if selected { ink::ink() } else { ink::muted() },
+                );
+                self.register_hit(x, y, chrome_w, opt_h, Action::SetPageChrome(shown));
             }
         } else if self.state.goto_page_open {
             // "Go to page" number keypad sheet (#73)
@@ -5440,10 +5585,18 @@ pub(crate) fn reader_page_frame(
     m: Metrics,
     screen_h: f32,
     font_px: f32,
+    page_chrome: bool,
 ) -> ruelle_core::reader::PageFrame {
+    // Without the running head and footer only a narrow top and bottom
+    // margin is left, so the text gets about two more lines.
+    let (top, bottom) = if page_chrome {
+        (m.px(150.0), m.px(112.0) + m.px(8.0))
+    } else {
+        (m.px(36.0) + font_px, m.px(36.0))
+    };
     ruelle_core::reader::PageFrame {
-        first_baseline: m.px(150.0),
-        last_baseline: screen_h - m.px(112.0) - m.px(8.0),
+        first_baseline: top,
+        last_baseline: screen_h - bottom,
         paragraph_gap: font_px * 0.52,
     }
 }

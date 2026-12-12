@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "chrono",
  "libc",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-hil-tool"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
  "png",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-platform"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
  "serde",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-protocol"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-shell"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "ruelle-sim"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "png",
  "ruelle-core",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "ruelled"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "chrono",
  "flate2",
