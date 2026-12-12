@@ -673,19 +673,24 @@ impl Shell {
                 tw,
                 ink::muted(),
             );
-            if !book.chapter_title.is_empty() {
+            let py = top + ch - m.px(46.0);
+            // The chapter line goes under the author only when it says
+            // something new and clears the progress rule: a two-line title
+            // leaves no room for it.
+            let chapter_y = ty + m.px(48.0);
+            if hero_chapter_shown(&book.title, &book.chapter_title) && chapter_y <= py - m.px(24.0)
+            {
                 self.text_fit(
                     pixmap,
                     &self.fonts.sans.clone(),
                     &book.chapter_title,
                     m.sp(24.0),
                     tx,
-                    ty + m.px(48.0),
+                    chapter_y,
                     tw,
                     ink::muted(),
                 );
             }
-            let py = top + ch - m.px(46.0);
             self.progress_rule(pixmap, m, tx, py, tw, book.percent, ink::ink(), ink::rule());
             let ms = m.sp(22.0);
             let left = if book.needs_download {
@@ -5452,5 +5457,36 @@ mod tests {
         assert_eq!(roman(1), "i.");
         assert_eq!(roman(4), "iv.");
         assert_eq!(roman(14), "xiv.");
+    }
+}
+
+/// Whether the Continue reading block shows the chapter under the author:
+/// not when it is empty or only repeats the book title (EPUBs often name the
+/// first chapter after the book).
+fn hero_chapter_shown(title: &str, chapter: &str) -> bool {
+    let norm = |t: &str| {
+        t.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let chapter = norm(chapter);
+    !chapter.is_empty() && chapter != norm(title)
+}
+
+#[cfg(test)]
+mod hero_tests {
+    use super::hero_chapter_shown;
+
+    #[test]
+    fn hero_chapter_hides_empty_and_repeated_titles() {
+        let t = "The Uncontrollability of the World";
+        assert!(!hero_chapter_shown(t, ""));
+        assert!(!hero_chapter_shown(t, "The Uncontrollability of the World"));
+        assert!(!hero_chapter_shown(
+            t,
+            "THE UNCONTROLLABILITY OF THE WORLD."
+        ));
+        assert!(hero_chapter_shown(t, "II. Resonance"));
     }
 }
