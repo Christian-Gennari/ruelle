@@ -492,12 +492,14 @@ impl RuelleStore {
     // ---- Progress ----
 
     pub fn save_progress(&self, progress: &StoredProgress) -> Result<()> {
+        // Reading never sets "unread": going back to the first page keeps
+        // the status. Only the library menu marks a book Not started.
         let reading_status = if progress.percent >= 98 {
-            "finished"
+            Some("finished")
         } else if progress.percent > 0 || progress.page_index > 0 {
-            "reading"
+            Some("reading")
         } else {
-            "unread"
+            None
         };
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -530,10 +532,42 @@ impl RuelleStore {
                 if progress.dirty { 1 } else { 0 },
             ],
         )?;
+        if let Some(reading_status) = reading_status {
+            tx.execute(
+                "UPDATE books SET reading_status = ?2 WHERE id = ?1 AND reading_status != 'finished'",
+                params![progress.book_id, reading_status],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sets a book's reading status by hand ("unread", "reading" or
+    /// "finished") and marks its progress for the next sync. "unread" also
+    /// moves the saved place back to the start.
+    pub fn set_reading_status(&self, book_id: &str, status: &str, now: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "UPDATE books SET reading_status = ?2 WHERE id = ?1 AND reading_status != 'finished'",
-            params![progress.book_id, reading_status],
+            "UPDATE books SET reading_status = ?2 WHERE id = ?1",
+            params![book_id, status],
         )?;
+        tx.execute(
+            "INSERT INTO progress(
+                book_id, locator, chapter_index, page_index, total_pages, percent,
+                updated_at, dirty
+             ) VALUES (?1, '', 0, 0, 1, 0, ?2, 1)
+             ON CONFLICT(book_id) DO UPDATE SET updated_at = ?2, dirty = 1",
+            params![book_id, now],
+        )?;
+        if status == "unread" {
+            tx.execute(
+                "UPDATE progress
+                 SET locator = '', chapter_index = 0, page_index = 0, percent = 0,
+                     remote_locator = NULL, remote_percent = NULL, remote_updated_at = NULL
+                 WHERE book_id = ?1",
+                params![book_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

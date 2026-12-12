@@ -1078,3 +1078,89 @@ fn cancel_sync_stops_mid_batch_and_keeps_finished_files() {
     assert!(!paths.books_dir.join("b-3.epub").exists());
     assert!(!radio.is_on);
 }
+
+#[test]
+fn reading_status_set_on_kobo_reaches_nostos_and_nostos_changes_come_back() {
+    let mut state = MockNostosState::new(vec![b'E'; 1024]);
+    state.truncate_first_download = false;
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(
+            &mut radio,
+            &store,
+            &server_url,
+            "Kobo Clara",
+            &start.pair_id,
+        )
+        .unwrap();
+    client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    let id = "book-meditations";
+    let status = |store: &RuelleStore| store.get_book(id).unwrap().unwrap().reading_status;
+    assert_eq!(status(&store), "reading");
+
+    // Finished on the Kobo: Nostos gets "finished" at 100 %, even though the
+    // library feed (read first in the same sync) still says "reading".
+    store
+        .set_reading_status(id, "finished", "2026-12-12T10:00:00Z")
+        .unwrap();
+    client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    {
+        let st = mock_state.lock().unwrap();
+        let pushed = &st.progress[id];
+        assert_eq!(pushed.reading_status.as_deref(), Some("finished"));
+        assert_eq!(pushed.percent, 100.0);
+    }
+    assert_eq!(status(&store), "finished");
+
+    // Back to Reading: below 100 %, which Nostos would count as finished.
+    store
+        .set_reading_status(id, "reading", "2026-12-12T11:00:00Z")
+        .unwrap();
+    client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    {
+        let st = mock_state.lock().unwrap();
+        let pushed = &st.progress[id];
+        assert_eq!(pushed.reading_status.as_deref(), Some("reading"));
+        assert!(pushed.percent < 100.0);
+    }
+
+    // Not started on the Kobo: the place goes back to the start.
+    store
+        .set_reading_status(id, "unread", "2026-12-12T12:00:00Z")
+        .unwrap();
+    client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    {
+        let st = mock_state.lock().unwrap();
+        let pushed = &st.progress[id];
+        assert_eq!(pushed.reading_status.as_deref(), Some("unread"));
+        assert_eq!(pushed.percent, 0.0);
+    }
+
+    // Marked finished in Nostos (no new change time): a manual sync reads
+    // the whole catalog and picks it up.
+    mock_state.lock().unwrap().books[0].reading_status = "finished".into();
+    client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(status(&store), "finished");
+}

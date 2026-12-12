@@ -76,6 +76,11 @@ pub enum Action {
     CycleLineHeight,
     ToggleTypeface,
     SetFullRefreshInterval(u32),
+    SetPageChrome(bool),
+    /// Long-press on a library book: Not started / Reading / Finished.
+    OpenStatusMenu(usize),
+    CloseStatusMenu,
+    SetReadingStatus(usize, &'static str),
     ToggleHighlightsPanel,
     OpenHighlight(usize),
     HighlightParagraph(usize),
@@ -410,6 +415,7 @@ impl Shell {
             m,
             spec.height as f32,
             typo.font_size_px,
+            typo.page_chrome,
         ));
 
         let mode = match requested_mode {
@@ -445,7 +451,10 @@ impl Shell {
         match self.state.screen {
             Screen::FirstRun => self.draw_first_run(&mut pixmap, m, spec.is_color),
             Screen::Pair => self.draw_pair(&mut pixmap, m, spec.is_color),
-            Screen::Library => self.draw_library(&mut pixmap, m, spec.is_color),
+            Screen::Library => {
+                self.draw_library(&mut pixmap, m, spec.is_color);
+                self.draw_status_menu(&mut pixmap, m);
+            }
             Screen::Topics => self.draw_topics(&mut pixmap, m, spec.is_color),
             Screen::TopicDetail => self.draw_topic_detail(&mut pixmap, m, spec.is_color),
             Screen::Reader => self.draw_reader(&mut pixmap, m, spec.dpi, spec.is_color),
@@ -707,6 +716,12 @@ impl Shell {
                                 return true;
                             }
                         }
+                        if let Some(Action::OpenBook(idx)) = key {
+                            if self.state.screen == Screen::Library {
+                                self.apply_action(Action::OpenStatusMenu(idx), display);
+                                return true;
+                            }
+                        }
                     }
                     // Long-press without drag on a reader paragraph creates/opens a whole-paragraph highlight
                     if self.state.screen == Screen::Reader
@@ -821,6 +836,9 @@ impl Shell {
             } else {
                 Action::PrevPage
             }),
+            Screen::Library if self.state.status_menu_book.is_some() => {
+                Some(Action::CloseStatusMenu)
+            }
             Screen::Library => Some(if swipe_left {
                 Action::LibraryNextPage
             } else {
@@ -1367,6 +1385,23 @@ impl Shell {
                     };
                 });
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::OpenStatusMenu(idx) => {
+                self.state.status_menu_book = Some(idx);
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseStatusMenu => {
+                self.state.status_menu_book = None;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::SetReadingStatus(idx, status) => {
+                self.state.set_book_reading_status(idx, status);
+                self.state.status_menu_book = None;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::SetPageChrome(shown) => {
+                self.state.set_page_chrome(shown);
+                self.render(display, RefreshMode::Full);
             }
             Action::SetFullRefreshInterval(pages) => {
                 self.state.set_full_refresh_interval(pages);
@@ -2037,6 +2072,77 @@ mod tests {
         // Page buttons step through Notes pages.
         shell.apply_action(Action::NotesNextPage, &mut display);
         assert_eq!(shell.state.notes_page, 0, "one page clamps back to 0");
+    }
+
+    #[test]
+    fn long_press_on_a_library_book_sets_its_reading_status() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+
+        let idx = (0..shell.state.books.len())
+            .find(|&i| shell.hit_center(&Action::OpenBook(i)).is_some())
+            .expect("a book on the shelf");
+        let (x, y) = shell.hit_center(&Action::OpenBook(idx)).unwrap();
+        shell.handle_input(InputEvent::TouchDown { x, y }, &mut display);
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.status_menu_book, Some(idx));
+        assert_eq!(shell.state.screen, Screen::Library, "the book stays closed");
+
+        let (x, y) = shell
+            .hit_center(&Action::SetReadingStatus(idx, "finished"))
+            .expect("Finished row");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.status_menu_book, None);
+        assert_eq!(shell.state.books[idx].status_key(), "finished");
+        let id = shell.state.books[idx].id.clone();
+        let progress = shell.state.store.get_progress(&id).unwrap().unwrap();
+        assert!(
+            progress.dirty,
+            "the status goes to Nostos with the next sync"
+        );
+
+        // Not started also moves the place back to the first page.
+        shell.apply_action(Action::OpenStatusMenu(idx), &mut display);
+        shell.apply_action(Action::SetReadingStatus(idx, "unread"), &mut display);
+        assert_eq!(shell.state.books[idx].status_key(), "unread");
+        assert_eq!(shell.state.books[idx].percent, 0);
+
+        // A tap above the sheet closes it without opening a book.
+        shell.apply_action(Action::OpenStatusMenu(idx), &mut display);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: 10, y: 10 }, &mut display));
+        assert_eq!(shell.state.status_menu_book, None);
+        assert_eq!(shell.state.screen, Screen::Library);
+    }
+
+    #[test]
+    fn hidden_header_and_footer_give_the_text_more_lines() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let text_height = |shell: &Shell| {
+            let f = shell.state.page_frame.expect("frame set by render");
+            f.last_baseline - f.first_baseline
+        };
+        let with_chrome = text_height(&shell);
+        assert!(shell.hit_center(&Action::ToggleFooterProgress).is_some());
+
+        shell.apply_action(Action::SetPageChrome(false), &mut display);
+        assert!(!shell.state.typography.page_chrome);
+        assert!(shell.hit_center(&Action::ToggleFooterProgress).is_none());
+        assert!(
+            text_height(&shell) > with_chrome + 100.0,
+            "text height {with_chrome} with header and footer, {} without",
+            text_height(&shell)
+        );
+        // The reader menu still opens from the top of the page.
+        assert!(shell.hit_center(&Action::ToggleReaderOverlay).is_some());
+
+        shell.apply_action(Action::SetPageChrome(true), &mut display);
+        assert_eq!(text_height(&shell), with_chrome);
     }
 
     #[test]

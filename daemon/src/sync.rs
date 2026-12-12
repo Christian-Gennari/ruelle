@@ -2,7 +2,7 @@
 //! and strict Wi-Fi radio gating.
 
 use chrono::Utc;
-use ruelle_core::store::{RuelleStore, StoredAnnotation, StoredBook, StoredTopic};
+use ruelle_core::store::{RuelleStore, StoredAnnotation, StoredBook, StoredProgress, StoredTopic};
 use ruelle_core::DownloadPolicy;
 use ruelle_protocol::{
     AnnotationsSyncRequest, AnnotationsSyncResponse, LibraryBookDto, LibrarySyncResponse,
@@ -365,7 +365,14 @@ impl SyncClient {
         // 0. Library catalog (metadata only). This runs first on every sync so
         // that annotations and progress pulled below always find their book row;
         // `annotations.book_id` is a foreign key to `books(id)`.
-        let lib_cursor = store.get_kv("library_cursor")?;
+        // A manual sync asks for the whole catalog: Nostos has no change time
+        // for a book marked finished, unfinished or not started there, so a
+        // delta from the cursor would miss those status changes.
+        let lib_cursor = if matches!(reason, SyncReason::Manual) {
+            None
+        } else {
+            store.get_kv("library_cursor")?
+        };
         let lib_url = match lib_cursor {
             Some(ref c) if !c.is_empty() => {
                 Self::api_url(&server_url, &format!("/library?since={c}"))
@@ -382,7 +389,16 @@ impl SyncClient {
             .map_err(|e| SyncError::Http(e.to_string()))?;
         let books_updated = lib_resp.books.len();
         for b in &lib_resp.books {
-            let mut existing_path = store.get_book(&b.book_id)?.and_then(|e| e.file_path);
+            let existing = store.get_book(&b.book_id)?;
+            // A status set on this Kobo and not pushed yet (step 3) wins over
+            // the one Nostos still has.
+            let local_status = existing.as_ref().map(|e| e.reading_status.clone());
+            let status_pending = store.get_progress(&b.book_id)?.is_some_and(|p| p.dirty);
+            let reading_status = match local_status {
+                Some(s) if status_pending => s,
+                _ => b.reading_status.clone(),
+            };
+            let mut existing_path = existing.and_then(|e| e.file_path);
             if b.deleted {
                 // Remove the copy Ruelle downloaded (named after the book id);
                 // left behind, a later reindex would bring it back as a
@@ -412,7 +428,7 @@ impl SyncClient {
                 file_size: b.file_size,
                 cover_sha256: b.cover_sha256.clone(),
                 shelf_tags: b.shelf_tags.clone(),
-                reading_status: b.reading_status.clone(),
+                reading_status,
                 updated_at: b.updated_at.clone(),
                 deleted: b.deleted,
             })?;
@@ -537,25 +553,22 @@ impl SyncClient {
         // 3. Automatic Two-Way Reading Progress
         let dirty_prog = store.dirty_progress()?;
         let progress_pushed = dirty_prog.len();
-        let entries: Vec<ProgressEntryDto> = dirty_prog
-            .iter()
-            .map(|p| {
-                let status = if p.percent >= 98 {
-                    "finished"
-                } else if p.percent > 0 || p.page_index > 0 {
-                    "reading"
-                } else {
-                    "unread"
-                };
-                ProgressEntryDto {
-                    book_id: p.book_id.clone(),
-                    locator: p.locator.clone(),
-                    percent: p.percent as f32,
-                    reading_status: Some(status.to_string()),
-                    updated_at: p.updated_at.clone(),
-                }
-            })
-            .collect();
+        let mut entries: Vec<ProgressEntryDto> = Vec::with_capacity(dirty_prog.len());
+        for p in &dirty_prog {
+            let status = progress_status(p, store.get_book(&p.book_id)?.as_ref());
+            // Nostos counts a book as finished exactly when it is at 100 %.
+            let percent = match status {
+                "finished" => 100.0,
+                _ => p.percent.min(99) as f32,
+            };
+            entries.push(ProgressEntryDto {
+                book_id: p.book_id.clone(),
+                locator: p.locator.clone(),
+                percent,
+                reading_status: Some(status.to_string()),
+                updated_at: p.updated_at.clone(),
+            });
+        }
         let prog_req = ProgressSyncRequest {
             since: store.get_kv("progress_cursor")?,
             entries,
@@ -857,4 +870,17 @@ fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// The status pushed with a progress entry: the book's own status (set by
+/// reading, or by hand from the library), else one derived from the place.
+fn progress_status(p: &StoredProgress, book: Option<&StoredBook>) -> &'static str {
+    match book.map(|b| b.reading_status.as_str()) {
+        Some("finished") => "finished",
+        Some("reading") => "reading",
+        Some("unread") if p.percent == 0 && p.page_index == 0 => "unread",
+        _ if p.percent >= 98 => "finished",
+        _ if p.percent > 0 || p.page_index > 0 => "reading",
+        _ => "unread",
+    }
 }
