@@ -472,12 +472,8 @@ impl Shell {
             },
         );
         let bottom = if show_keyboard {
-            let kbd_top = h - m.keyboard_h();
-            if self.state.status_banner.is_some() {
-                kbd_top - m.px(BANNER_H)
-            } else {
-                kbd_top
-            }
+            // The status banner is an overlay and never resizes the shelf.
+            h - m.keyboard_h()
         } else {
             self.bottom_nav(pixmap, m, Screen::Library);
             self.content_bottom(m, h, true)
@@ -996,6 +992,7 @@ impl Shell {
             return;
         };
         let book_id = book.id.clone();
+        let needs_download = book.needs_download;
         let (title, author, current) = (book.title.clone(), book.author.clone(), book.status_key());
         let preferred_edition = self.state.preferred_edition_of_book(&book_id);
         let editions: Vec<(String, String, bool)> = self
@@ -1018,7 +1015,8 @@ impl Shell {
         let margin = m.margin(w);
         let pw = w - margin * 2.0;
         let row_h = m.px(112.0);
-        let sh = m.px(250.0) + row_h * 3.0 + m.px(32.0) + edition_h;
+        let download_h = if needs_download { row_h } else { 0.0 };
+        let sh = m.px(250.0) + row_h * 3.0 + download_h + m.px(32.0) + edition_h;
         let sy = h - sh;
 
         // Taps outside the sheet close it.
@@ -1091,6 +1089,15 @@ impl Shell {
                 );
             }
             self.register_hit(0.0, y, w, row_h, Action::SetReadingStatus(idx, key));
+            y += row_h;
+        }
+
+        if needs_download {
+            draw_hline(pixmap, margin, y, margin + pw, ink::wash(), m.px(2.0));
+            let size = m.sp(24.0);
+            let base = y + row_h / 2.0 + size * 0.36;
+            let lw = self.text_link(pixmap, m, "Download", margin, base);
+            self.register_hit(margin, y, lw + m.px(48.0), row_h, Action::OpenBook(idx));
             y += row_h;
         }
 
@@ -3046,16 +3053,14 @@ impl Shell {
             );
             let face_s = m.sp(31.0);
             let face_base = mid + face_s * 0.34;
+            let control_right = control_x + control_w;
+            let half_w = control_w / 2.0;
             let serif_name = "Newsreader";
             let sans_name = "Hanken Grotesk";
             let w_serif = measure_text(&self.fonts.serif, serif_name, face_s);
             let w_sans = measure_text(&self.fonts.sans, sans_name, face_s);
-            let h_serif = (w_serif + m.px(24.0)).max(m.px(TAP_H));
-            let h_sans = (w_sans + m.px(24.0)).max(m.px(TAP_H));
-            let hit_serif_x = control_x - m.px(12.0);
             let serif_x = control_x;
-            let hit_sans_x = hit_serif_x + h_serif + m.px(8.0);
-            let sans_x = hit_sans_x + m.px(12.0);
+            let sans_x = control_right - w_sans;
             let serif_active = typo.typeface == Typeface::Serif;
             draw_text(
                 pixmap,
@@ -3073,8 +3078,8 @@ impl Shell {
             if serif_active {
                 fill_circle(
                     pixmap,
-                    serif_x + w_serif + m.px(10.0),
-                    face_base - m.px(8.0),
+                    serif_x + w_serif / 2.0,
+                    mid + m.px(30.0),
                     m.px(5.0),
                     ink::ink(),
                 );
@@ -3096,23 +3101,23 @@ impl Shell {
             if sans_active {
                 fill_circle(
                     pixmap,
-                    sans_x + w_sans + m.px(10.0),
-                    face_base - m.px(8.0),
+                    sans_x + w_sans / 2.0,
+                    mid + m.px(30.0),
                     m.px(5.0),
                     ink::ink(),
                 );
             }
             self.register_hit(
-                hit_serif_x,
+                control_x,
                 row_y,
-                h_serif,
+                half_w,
                 row_h,
                 Action::SetTypeface(Typeface::Serif),
             );
             self.register_hit(
-                hit_sans_x,
+                control_x + half_w,
                 row_y,
-                h_sans,
+                control_w - half_w,
                 row_h,
                 Action::SetTypeface(Typeface::Sans),
             );
@@ -3138,11 +3143,10 @@ impl Shell {
                 if active {
                     fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
                 }
-                let hit_w = cell_w.max(m.px(TAP_H));
                 self.register_hit(
-                    cx - hit_w / 2.0,
+                    control_x + i as f32 * cell_w,
                     row_y,
-                    hit_w,
+                    cell_w,
                     row_h,
                     Action::SetLineHeightStop(i),
                 );
@@ -3169,11 +3173,10 @@ impl Shell {
                 if active {
                     fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
                 }
-                let hit_w = cell_w.max(m.px(TAP_H));
                 self.register_hit(
-                    cx - hit_w / 2.0,
+                    control_x + i as f32 * cell_w,
                     row_y,
-                    hit_w,
+                    cell_w,
                     row_h,
                     Action::SetMarginStop(i),
                 );
@@ -3233,12 +3236,19 @@ impl Shell {
             let page_base = mid + page_s * 0.34;
             let sw = m.px(40.0);
             let sw_gap = m.px(14.0);
-            let mut cx = control_x;
-            for (name, dark) in [("Light", false), ("Dark", true)] {
+            let control_right = control_x + control_w;
+            let half_w = control_w / 2.0;
+            for (i, (name, dark)) in [("Light", false), ("Dark", true)].into_iter().enumerate() {
                 let active = self.state.typography.night_mode == dark;
-                draw_page_swatch(pixmap, m, cx, mid - sw / 2.0, sw, dark);
                 let tw = measure_text(&self.fonts.serif, name, page_s);
-                let text_x = cx + sw + sw_gap;
+                let group_w = sw + sw_gap + tw;
+                let group_x = if i == 0 {
+                    control_x
+                } else {
+                    control_right - group_w
+                };
+                draw_page_swatch(pixmap, m, group_x, mid - sw / 2.0, sw, dark);
+                let text_x = group_x + sw + sw_gap;
                 draw_text(
                     pixmap,
                     &self.fonts.serif,
@@ -3251,21 +3261,19 @@ impl Shell {
                 if active {
                     fill_circle(
                         pixmap,
-                        text_x + tw + m.px(10.0),
-                        page_base - m.px(8.0),
+                        text_x + tw / 2.0,
+                        mid + m.px(30.0),
                         m.px(5.0),
                         ink::ink(),
                     );
                 }
-                let hit_w = (sw + sw_gap + tw + m.px(24.0)).max(m.px(TAP_H));
                 self.register_hit(
-                    cx - m.px(8.0),
+                    control_x + i as f32 * half_w,
                     row_y,
-                    hit_w,
+                    if i == 0 { half_w } else { control_w - half_w },
                     row_h,
                     Action::SetNightMode(dark),
                 );
-                cx += hit_w + m.px(28.0);
             }
         }
     }
@@ -3651,7 +3659,7 @@ impl Shell {
             m,
             input_y,
             &query,
-            "Type a word or phrase…",
+            "Search",
             kbd_open,
         );
         if !kbd_open {
@@ -3682,18 +3690,20 @@ impl Shell {
         let shown_hits_total = self.state.book_search_results.hits.len();
         y += m.px(36.0);
         let summary = if query.trim().is_empty() {
-            "Search matches text without case or accents".to_string()
+            None
         } else if total_hits == 0 {
-            format!("No matches for “{}”", query.trim())
+            Some(format!("No matches for “{}”", query.trim()))
         } else if total_hits == 1 {
-            "1 match".to_string()
+            Some("1 match".to_string())
         } else if total_hits > shown_hits_total {
-            format!("Showing first {shown_hits_total} of {total_hits} matches")
+            Some(format!("Showing first {shown_hits_total} of {total_hits} matches"))
         } else {
-            format!("{total_hits} matches")
+            Some(format!("{total_hits} matches"))
         };
-        self.caps(pixmap, &summary, m.sp(18.0), margin, y, ink::muted());
-        y += m.px(16.0);
+        if let Some(summary) = summary {
+            self.caps(pixmap, &summary, m.sp(18.0), margin, y, ink::muted());
+            y += m.px(16.0);
+        }
         draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(2.0));
         y += m.px(12.0);
 
@@ -3706,26 +3716,8 @@ impl Shell {
         let row_h = m.px(156.0);
         let pager_h = m.px(TAP_H);
 
-        if query.trim().is_empty() {
-            draw_text_centered(
-                pixmap,
-                &self.fonts.serif_italic,
-                "Type below to search this book.",
-                m.sp(34.0),
-                w / 2.0,
-                y + avail_h * 0.45,
-                ink::muted(),
-            );
-        } else if shown_hits_total == 0 {
-            draw_text_centered(
-                pixmap,
-                &self.fonts.serif_italic,
-                "No passages matched.",
-                m.sp(34.0),
-                w / 2.0,
-                y + avail_h * 0.45,
-                ink::muted(),
-            );
+        if query.trim().is_empty() || shown_hits_total == 0 {
+            // No filler text; the field and its result count carry the state.
         } else {
             let fits_no_pager = (avail_h / row_h).floor().max(1.0) as usize;
             let per_page = if shown_hits_total > fits_no_pager {
@@ -4274,7 +4266,9 @@ impl Shell {
             Head::Back("Library", Action::OpenLibrary),
             HeadRight::Battery,
         );
-        let bottom = self.content_bottom(m, h, false);
+        // The status banner is an overlay; the Sync layout always uses the
+        // full screen height so no button moves when state or banner changes.
+        let bottom = h;
 
         if !self.state.nostos_connected {
             let y = self.title_block(pixmap, m, top, None, "Sync", false, Some("Not paired"));
@@ -4313,128 +4307,144 @@ impl Shell {
             .trim_start_matches("http://")
             .to_string();
         let pending = self.state.pending_sync_count();
-        let mut sub = format!(
-            "With {host} · last time {}",
-            ruelle_core::friendly_time(&self.state.last_sync_label, chrono::Utc::now())
-        );
+        let mut sub = format!("With {host}");
         if pending > 0 {
             sub.push_str(&format!(
                 " · {pending} {} waiting",
                 if pending == 1 { "change" } else { "changes" }
             ));
         }
-        let mut y = self.title_block(pixmap, m, top, None, "Sync", false, Some(&sub));
-        y = self.double_rule(pixmap, m, y) + m.px(24.0);
+        let sub = truncate_to_width(&self.fonts.serif_italic, &sub, m.sp(32.0), max_w);
+        let y = self.title_block(pixmap, m, top, None, "Sync", false, Some(&sub));
+        let y = self.double_rule(pixmap, m, y);
 
-        // Timeline of steps: done steps are full stops, planned ones rings.
-        let planned = [
-            "Wi-Fi on",
-            "Topics",
-            "Highlights & notes",
-            "Reading places",
-            "Library",
-            "Wi-Fi off",
-        ];
-        let done = !self.state.sync_steps.is_empty();
-        let steps: Vec<String> = if done {
+        let bh = m.px(BUTTON_H);
+        let link_y = h - m.px(20.0) - m.px(TAP_H);
+        let actions_top = link_y - m.px(16.0) - bh;
+
+        // One state line, in one place, with a fixed height in every state.
+        let state_top = y + m.px(16.0);
+        let state_h = m.px(92.0);
+        let state = self.state.sync_state();
+        let state_text = match &state {
+            ruelle_core::SyncState::Idle => {
+                if self.state.last_sync_label.trim().is_empty() {
+                    "Not synced yet".to_string()
+                } else {
+                    format!(
+                        "Last sync {}",
+                        ruelle_core::friendly_time(
+                            &self.state.last_sync_label,
+                            chrono::Utc::now()
+                        )
+                    )
+                }
+            }
+            ruelle_core::SyncState::Running => "Syncing".to_string(),
+            ruelle_core::SyncState::Done => "Sync done".to_string(),
+            ruelle_core::SyncState::Failed(reason) => format!("Sync failed: {reason}"),
+        };
+        let ss = m.sp(30.0);
+        let state_lines = wrap_clamped(
+            &self.fonts.serif_italic,
+            &state_text,
+            ss,
+            max_w,
+            2,
+        );
+        let mut state_base = state_top + ss;
+        for line in state_lines {
+            draw_text(
+                pixmap,
+                &self.fonts.serif_italic,
+                &line,
+                ss,
+                margin,
+                state_base,
+                ink::ink(),
+            );
+            state_base += ss * 1.25;
+        }
+
+        // Fixed list of seven steps, the same names and order before, during
+        // and after a sync. Steps fill in as the daemon reports each one.
+        let timeline_top = state_top + state_h;
+        let timeline_bottom = actions_top - m.px(18.0);
+        let step_count = ruelle_core::SYNC_STEP_LABELS.len();
+        let row_h = (((timeline_bottom - timeline_top) / step_count as f32)
+            .max(m.px(72.0)))
+        .min(m.px(104.0));
+        let running = matches!(state, ruelle_core::SyncState::Running);
+        let done = matches!(state, ruelle_core::SyncState::Done);
+        let failed = matches!(state, ruelle_core::SyncState::Failed(_));
+        let active_idx = if running || failed {
+            self.state.sync_progress_step()
+        } else {
+            None
+        };
+        let results = if done {
             self.state.sync_steps.clone()
         } else {
-            planned.iter().map(|s| s.to_string()).collect()
+            Vec::new()
         };
-        let bh = m.px(BUTTON_H);
-        let notice = self.state.sync_low_space_message.clone();
-        let notice_h = if notice.is_some() { m.px(108.0) } else { 0.0 };
-        let progress_h = if self.state.sync_in_progress {
-            m.px(64.0)
-        } else {
-            0.0
-        };
-        let actions_top = bottom - m.px(40.0) - m.px(TAP_H) - m.px(16.0) - bh;
-        let timeline_bottom = actions_top - m.px(24.0) - notice_h - progress_h;
-        let row_h = m.px(92.0);
-        let max_rows = (((timeline_bottom - y) / row_h).floor() as usize).max(1);
-        let skip = steps.len().saturating_sub(max_rows);
-        let shown: Vec<&String> = steps.iter().skip(skip).collect();
         let dot_x = margin + m.px(12.0);
-        let ss = m.sp(34.0);
-        for (i, step) in shown.iter().enumerate() {
-            let cy = y + m.px(28.0);
-            let last = i + 1 == shown.len();
-            if !last {
-                draw_hline(
-                    pixmap,
-                    dot_x - m.px(1.0),
-                    cy,
-                    dot_x + m.px(1.0),
-                    ink::ink(),
-                    0.0,
-                );
+        let name_s = m.sp(32.0);
+        let res_s = m.sp(22.0);
+        for (i, label) in ruelle_core::SYNC_STEP_LABELS.iter().enumerate() {
+            let cy = timeline_top + i as f32 * row_h + row_h / 2.0;
+            let filled = done
+                || active_idx.is_some_and(|a| i < a || (failed && i == a));
+            let active = running && active_idx == Some(i);
+            if i + 1 < step_count {
                 fill_rect(
                     pixmap,
                     dot_x - m.px(1.0),
                     cy,
                     m.px(2.0),
                     row_h,
-                    if done { ink::ink() } else { ink::rule() },
+                    if filled { ink::ink() } else { ink::wash() },
                 );
             }
-            if done {
+            if filled {
                 fill_circle(pixmap, dot_x, cy, m.px(12.0), ink::ink());
+            } else if active {
+                self.ring(pixmap, m, dot_x, cy, m.px(12.0), ink::ink());
+                fill_circle(pixmap, dot_x, cy, m.px(5.0), ink::ink());
             } else {
                 self.ring(pixmap, m, dot_x, cy, m.px(12.0), ink::rule());
             }
-            self.text_fit(
+            let text_x = margin + m.px(52.0);
+            draw_text(
                 pixmap,
-                &self.fonts.serif.clone(),
-                step,
-                ss,
-                margin + m.px(52.0),
-                cy + ss * 0.32,
-                max_w - m.px(52.0),
-                if done { ink::ink() } else { ink::faint() },
+                &self.fonts.serif,
+                label,
+                name_s,
+                text_x,
+                cy + name_s * 0.32,
+                if filled || active {
+                    ink::ink()
+                } else {
+                    ink::muted()
+                },
             );
-            y += row_h;
-        }
-
-        if let Some(ref msg) = notice {
-            let ny = actions_top - notice_h - m.px(12.0);
-            let box_h = notice_h - m.px(8.0);
-            stroke_rect(pixmap, margin, ny, max_w, box_h, ink::ink(), m.px(2.0));
-            let pad = m.px(20.0);
-            let lines = wrap_clamped(&self.fonts.sans_bold, msg, m.sp(24.0), max_w - pad * 2.0, 2);
-            let mut ty = ny + m.px(38.0);
-            for line in lines {
+            if let Some(result) = results.get(i) {
+                let lw = measure_text(&self.fonts.serif, label, name_s);
+                let res_w = (w - margin - text_x - lw - m.px(32.0)).max(m.px(120.0));
+                let fitted = truncate_to_width(&self.fonts.sans, result, res_s, res_w);
+                let rw = measure_text(&self.fonts.sans, &fitted, res_s);
                 draw_text(
                     pixmap,
-                    &self.fonts.sans_bold,
-                    &line,
-                    m.sp(24.0),
-                    margin + pad,
-                    ty,
-                    ink::ink(),
+                    &self.fonts.sans,
+                    &fitted,
+                    res_s,
+                    w - margin - rw,
+                    cy + res_s * 0.35,
+                    ink::muted(),
                 );
-                ty += m.sp(32.0);
             }
-            self.register_hit(margin, ny, max_w, box_h, Action::OpenStorage);
         }
 
-        if self.state.sync_in_progress {
-            let prog_label = self
-                .state
-                .sync_progress_label
-                .as_deref()
-                .unwrap_or("Syncing with Nostos…");
-            let py = actions_top - m.px(24.0);
-            self.text_fit(
-                pixmap,
-                &self.fonts.serif_italic.clone(),
-                prog_label,
-                m.sp(30.0),
-                margin,
-                py,
-                max_w,
-                ink::ink(),
-            );
+        if running {
             self.button_secondary(
                 pixmap,
                 m,
@@ -4442,7 +4452,7 @@ impl Shell {
                 actions_top,
                 max_w,
                 bh,
-                "Cancel sync",
+                "Stop",
                 Some(Action::CancelSync),
             );
         } else {
@@ -4457,16 +4467,21 @@ impl Shell {
                 Action::RunSyncNow,
             );
         }
-        let ly = actions_top + bh + m.px(16.0);
-        let base = ly + m.px(TAP_H) / 2.0 + m.sp(24.0) * 0.36;
+        let base = link_y + m.px(TAP_H) / 2.0 + m.sp(24.0) * 0.36;
         let ww = self.text_link(pixmap, m, "Wi-Fi networks", margin, base);
-        self.register_hit(margin, ly, ww + m.px(24.0), m.px(TAP_H), Action::OpenWifi);
+        self.register_hit(
+            margin,
+            link_y,
+            ww + m.px(24.0),
+            m.px(TAP_H),
+            Action::OpenWifi,
+        );
         let sw = measure_text(&self.fonts.sans_bold, "Storage", m.sp(24.0));
         let sx = (w - sw) / 2.0;
         self.text_link(pixmap, m, "Storage", sx, base);
         self.register_hit(
             sx - m.px(16.0),
-            ly,
+            link_y,
             sw + m.px(32.0),
             m.px(TAP_H),
             Action::OpenStorage,
@@ -4475,7 +4490,7 @@ impl Shell {
         self.text_link(pixmap, m, "Done", w - margin - dw, base);
         self.register_hit(
             w - margin - dw - m.px(24.0),
-            ly,
+            link_y,
             dw + m.px(24.0),
             m.px(TAP_H),
             Action::OpenLibrary,
@@ -4491,6 +4506,13 @@ impl Shell {
         let margin = m.margin(w);
         let max_w = w - margin * 2.0;
         let indent = m.px(48.0);
+
+        // One shared spacing rhythm for every section, heading and row.
+        let row_h = m.px(90.0);
+        let heading_s = m.sp(20.0);
+        let heading_gap = m.px(12.0);
+        let section_gap = m.px(14.0);
+        let top_gap = m.px(14.0);
 
         let top = self.running_head(
             pixmap,
@@ -4510,14 +4532,22 @@ impl Shell {
             y,
             ink::ink(),
         );
-        y += m.px(8.0);
+        // Leave room for the title's descender above the double rule.
+        y += ts * 0.30 + m.px(8.0);
         y = self.double_rule(pixmap, m, y);
+        y += top_gap;
 
         // i. Nostos
-        y += m.px(18.0);
-        self.section_label(pixmap, m, margin, y, Some("i."), "Nostos");
+        self.section_label(
+            pixmap,
+            m,
+            margin,
+            y + heading_s,
+            Some("i."),
+            "Nostos",
+        );
+        y += heading_s + heading_gap;
         {
-            let row_h = m.px(BUTTON_H);
             let x = margin + indent;
             let (line, sub, link) = if self.state.nostos_connected {
                 let host = self
@@ -4546,7 +4576,7 @@ impl Shell {
                 &line,
                 m.sp(36.0),
                 x,
-                y + m.px(50.0),
+                y + m.px(44.0),
                 max_w - indent - lw - m.px(32.0),
                 ink::ink(),
             );
@@ -4556,11 +4586,11 @@ impl Shell {
                 &sub,
                 m.sp(22.0),
                 x,
-                y + m.px(86.0),
+                y + m.px(76.0),
                 max_w - indent - lw - m.px(32.0),
                 ink::muted(),
             );
-            self.text_link(pixmap, m, link, w - margin - lw, y + m.px(62.0));
+            self.text_link(pixmap, m, link, w - margin - lw, y + m.px(56.0));
             draw_hline(
                 pixmap,
                 x,
@@ -4577,19 +4607,23 @@ impl Shell {
         } else {
             "Off"
         };
-        y = self.leader_row(
+        y = self.leader_row_with_height(
             pixmap,
             m,
             y,
+            row_h,
             indent,
             None,
             "Sync reading place on close",
             auto,
             Some(Action::ToggleAutoSyncProgress),
-            false,
+            true,
         );
+        y += section_gap;
 
         // ii. Wi-Fi
+        self.section_label(pixmap, m, margin, y + heading_s, Some("ii."), "Wi-Fi");
+        y += heading_s + heading_gap;
         let saved = self.state.wifi_networks.iter().filter(|n| n.saved).count();
         let wifi_value = if self.state.wifi_active {
             "radio on".to_string()
@@ -4598,24 +4632,24 @@ impl Shell {
         } else {
             "radio off".to_string()
         };
-        y += m.px(4.0);
-        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
-        y = self.leader_row(
+        y = self.leader_row_with_height(
             pixmap,
             m,
             y,
+            row_h,
             0.0,
-            Some("ii."),
+            None,
             "Wi-Fi networks",
             &wifi_value,
             Some(Action::OpenWifi),
             true,
         );
+        y += section_gap;
 
         // iii. Display: brightness, warmth (when the panel has it), page
         // palette, full-refresh interval and sleep screen.
-        y += m.px(18.0);
-        self.section_label(pixmap, m, margin, y, Some("iii."), "Display");
+        self.section_label(pixmap, m, margin, y + heading_s, Some("iii."), "Display");
+        y += heading_s + heading_gap;
         {
             let gap = m.px(48.0);
             let col = (max_w - indent - gap) / 2.0;
@@ -4628,6 +4662,7 @@ impl Shell {
                 margin + indent,
                 y,
                 light_w,
+                row_h,
                 &light,
                 "Brightness",
                 Action::FrontlightDelta(-10),
@@ -4640,59 +4675,70 @@ impl Shell {
                     margin + indent + col + gap,
                     y,
                     col,
+                    row_h,
                     &warm,
                     "Warmth",
                     Action::WarmthDelta(-10),
                     Action::WarmthDelta(10),
                 );
             }
-            y += m.px(TAP_H) + m.px(4.0);
+            y += row_h;
         }
         let page_label = if self.state.typography.night_mode {
             "Dark"
         } else {
             "Light"
         };
-        y = self.leader_row(
+        y = self.leader_row_with_height(
             pixmap,
             m,
             y,
+            row_h,
             indent,
             None,
             "Page",
             page_label,
             Some(Action::ToggleNightMode),
-            false,
+            true,
         );
         let refresh_label = full_refresh_label(self.state.typography.full_refresh_interval);
-        y = self.leader_row(
+        y = self.leader_row_with_height(
             pixmap,
             m,
             y,
+            row_h,
             indent,
             None,
             "Full refresh",
             &refresh_label,
             Some(Action::CycleFullRefreshInterval),
-            false,
+            true,
         );
         let sleep_label = self.state.sleep_screen_mode.label();
-        y = self.leader_row(
+        y = self.leader_row_with_height(
             pixmap,
             m,
             y,
+            row_h,
             indent,
             None,
             "Sleep screen",
             sleep_label,
             Some(Action::ToggleSleepScreenMode),
-            false,
+            true,
         );
-        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
+        y += section_gap;
 
         // iv. Books & USB
-        y += m.px(18.0);
-        self.section_label(pixmap, m, margin, y, Some("iv."), "Books & USB");
+        self.section_label(
+            pixmap,
+            m,
+            margin,
+            y + heading_s,
+            Some("iv."),
+            "Books & USB",
+        );
+        y += heading_s + heading_gap;
         let storage_summary = {
             let used = ruelle_core::format_bytes(self.state.downloaded_bytes());
             if let Some((free, _)) = ruelle_core::disk_space_bytes(&self.state.storage_probe_path())
@@ -4702,10 +4748,11 @@ impl Shell {
                 used
             }
         };
-        y = self.leader_row(
+        y = self.leader_row_with_height(
             pixmap,
             m,
             y,
+            row_h,
             indent,
             None,
             "Storage",
@@ -4717,10 +4764,11 @@ impl Shell {
             1 => "1 book".to_string(),
             n => format!("{n} books"),
         };
-        y = self.leader_row(
+        y = self.leader_row_with_height(
             pixmap,
             m,
             y,
+            row_h,
             indent,
             None,
             "Connect to computer",
@@ -4728,46 +4776,45 @@ impl Shell {
             Some(Action::ConnectUsb),
             true,
         );
-        y = self.leader_row(
+        y = self.leader_row_with_height(
             pixmap,
             m,
             y,
+            row_h,
             indent,
             None,
             "Export notes as Markdown",
             "",
             Some(Action::ExportMarkdown),
-            false,
+            true,
         );
+        y += section_gap;
 
         // v. Return to Kobo Nickel (two taps).
-        y += m.px(4.0);
-        draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
         if self.state.revert_confirmation_armed {
-            let bh = m.px(BUTTON_H);
-            y += m.px(12.0);
             self.button_primary(
                 pixmap,
                 m,
                 margin,
                 y,
                 max_w,
-                bh,
+                row_h,
                 "Tap again to return to Kobo Nickel",
                 Action::ConfirmRevertToNickel,
             );
-            y += bh;
+            y += row_h;
         } else {
-            y = self.leader_row(
+            y = self.leader_row_with_height(
                 pixmap,
                 m,
                 y,
+                row_h,
                 0.0,
                 Some("v."),
                 "Return to Kobo Nickel",
                 "",
                 Some(Action::ArmRevertToNickel),
-                false,
+                true,
             );
         }
 
@@ -4858,6 +4905,11 @@ impl Shell {
             HeadRight::Battery,
         );
         let bottom = self.content_bottom(m, h, false);
+
+        if let Some(pending) = self.state.pending_removal.clone() {
+            self.draw_removal_confirmation(pixmap, m, top, &pending);
+            return;
+        }
 
         struct StorageEntry {
             id: String,
@@ -4963,15 +5015,6 @@ impl Shell {
                 w / 2.0,
                 cy,
                 ink::ink(),
-            );
-            draw_text_centered(
-                pixmap,
-                &self.fonts.serif_italic,
-                "Books stay in Nostos with your highlights and progress.",
-                m.sp(28.0),
-                w / 2.0,
-                cy + m.px(48.0),
-                ink::muted(),
             );
         } else {
             let row_h = m.px(108.0);
@@ -5119,6 +5162,75 @@ impl Shell {
             bh,
             &finished_label,
             (finished_count > 0).then_some(Action::RemoveFinishedDownloads),
+        );
+    }
+
+    /// Confirmation for removing more than one downloaded book. Its buttons
+    /// sit well away from the Storage buttons that opened it, so a double tap
+    /// on the opener cannot confirm the removal.
+    fn draw_removal_confirmation(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        pending: &ruelle_core::PendingRemoval,
+    ) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let max_w = w - margin * 2.0;
+        let y = self.title_block(pixmap, m, top, None, "Storage", false, None);
+        let mut y = self.double_rule(pixmap, m, y);
+        let count = pending.count();
+        let noun = if count == 1 { "book" } else { "books" };
+        y += m.px(120.0);
+        let head = format!("Remove {count} {noun}?");
+        self.text_fit(
+            pixmap,
+            &self.fonts.display.clone(),
+            &head,
+            m.sp(52.0),
+            margin,
+            y,
+            max_w,
+            ink::ink(),
+        );
+        y += m.px(56.0);
+        let data = format!("{} freed", ruelle_core::format_bytes(pending.bytes_freed));
+        draw_text(
+            pixmap,
+            &self.fonts.serif.clone(),
+            &data,
+            m.sp(32.0),
+            margin,
+            y,
+            ink::muted(),
+        );
+
+        let bh = m.px(BUTTON_H);
+        let gap = m.px(24.0);
+        let bw = (max_w - gap) / 2.0;
+        let btn_y = (h * 0.42).max(y + m.px(96.0));
+        let remove_label = format!("Remove {count} {noun}");
+        self.button_primary(
+            pixmap,
+            m,
+            margin,
+            btn_y,
+            bw,
+            bh,
+            &remove_label,
+            Action::ConfirmRemoveDownloads,
+        );
+        self.button_secondary(
+            pixmap,
+            m,
+            margin + bw + gap,
+            btn_y,
+            bw,
+            bh,
+            "Cancel",
+            Some(Action::CancelRemoveDownloads),
         );
     }
 
@@ -5827,7 +5939,6 @@ impl Shell {
     pub(crate) fn paint_usb(&self, pixmap: &mut Pixmap, m: Metrics) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
-        let margin = m.margin(w);
         pixmap.fill(ink::paper());
         let gh = m.px(120.0);
         let gy = h * 0.24;
@@ -5852,17 +5963,6 @@ impl Shell {
             w / 2.0 + m.px(48.0),
             ink::ink(),
             m.px(2.0),
-        );
-        y += m.px(72.0);
-        self.centered_paragraph(
-            pixmap,
-            &self.fonts.serif.clone(),
-            "Copy books into the Books folder, then eject.",
-            m.sp(34.0),
-            w - margin * 4.0,
-            y,
-            m.px(50.0),
-            ink::muted(),
         );
     }
 }

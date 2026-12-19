@@ -323,7 +323,8 @@ impl RuelleStore {
                 updated_at TEXT NOT NULL,
                 deleted INTEGER NOT NULL DEFAULT 0,
                 work_id TEXT,
-                has_file INTEGER NOT NULL DEFAULT 1
+                has_file INTEGER NOT NULL DEFAULT 1,
+                removed_from_device INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_books_sha256 ON books(file_sha256);
@@ -405,12 +406,13 @@ impl RuelleStore {
                 value TEXT NOT NULL
             );
 
-            PRAGMA user_version = 2;
+            PRAGMA user_version = 3;
             ",
         )?;
 
-        // Databases made before editions existed lack these columns. Adding
-        // them keeps every existing row as its own book with a file.
+        // Databases made before editions and device removals existed lack
+        // these columns. Adding them keeps every existing row as its own
+        // book with a file that the reader has not removed.
         let mut columns = Vec::new();
         {
             let mut stmt = tx.prepare("PRAGMA table_info(books)")?;
@@ -424,6 +426,11 @@ impl RuelleStore {
         }
         if !columns.iter().any(|c| c == "has_file") {
             tx.execute_batch("ALTER TABLE books ADD COLUMN has_file INTEGER NOT NULL DEFAULT 1;")?;
+        }
+        if !columns.iter().any(|c| c == "removed_from_device") {
+            tx.execute_batch(
+                "ALTER TABLE books ADD COLUMN removed_from_device INTEGER NOT NULL DEFAULT 0;",
+            )?;
         }
         tx.commit()?;
 
@@ -484,8 +491,12 @@ impl RuelleStore {
             "INSERT INTO books(
                 id, title, author, format, file_path, file_sha256, file_size,
                 cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
-                work_id, has_file
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                work_id, has_file, removed_from_device
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                CASE WHEN ?13 IS NOT NULL AND trim(?13) != '' AND EXISTS(
+                    SELECT 1 FROM books
+                    WHERE work_id = ?13 AND removed_from_device = 1
+                ) THEN 1 ELSE 0 END)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 author = excluded.author,
@@ -558,6 +569,65 @@ impl RuelleStore {
             params![id],
         )?;
         Ok(())
+    }
+
+    /// Remember on this device that the reader removed a book, so automatic
+    /// downloads leave it off the Kobo. The mark belongs to its work: every
+    /// edition shares it. Clearing it is how an explicit download re-enables
+    /// the book.
+    pub fn set_book_removed_from_device(&self, id: &str, removed: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let work_id: Option<Option<String>> = tx
+            .query_row(
+                "SELECT work_id FROM books WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(work_id) = work_id else {
+            tx.commit()?;
+            return Ok(());
+        };
+        let flag = if removed { 1i64 } else { 0i64 };
+        match work_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+        {
+            Some(work) => {
+                tx.execute(
+                    "UPDATE books SET removed_from_device = ?2
+                     WHERE id = ?1 OR work_id = ?3",
+                    params![id, flag, work],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE books SET removed_from_device = ?2 WHERE id = ?1",
+                    params![id, flag],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// True when this book, or another edition of the same work, was removed
+    /// from this device and has not been downloaded again.
+    pub fn is_book_removed_from_device(&self, id: &str) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM books b
+                WHERE b.removed_from_device = 1
+                  AND (b.id = ?1 OR (
+                      b.work_id IS NOT NULL AND trim(b.work_id) != ''
+                      AND b.work_id = (SELECT work_id FROM books WHERE id = ?1)
+                  ))
+            )",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     /// Every book row with a file, deleted ones included.

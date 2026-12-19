@@ -141,6 +141,8 @@ pub enum Action {
     ToggleStorageSelect(String),
     RemoveSelectedDownloads,
     RemoveFinishedDownloads,
+    ConfirmRemoveDownloads,
+    CancelRemoveDownloads,
     StoragePrevPage,
     StorageNextPage,
     OpenBookSearch,
@@ -558,7 +560,9 @@ impl Shell {
             let with_nav = matches!(
                 self.state.screen,
                 Screen::Library | Screen::Topics | Screen::TopicDetail | Screen::Notes
-            );
+            ) && !(self.state.screen == Screen::Library
+                && self.state.library_search_open
+                && self.state.library_search_keyboard_open);
             self.draw_status_banner(&mut pixmap, m, with_nav);
         }
 
@@ -1193,6 +1197,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenSync => {
+                self.state.clear_status();
                 self.state.screen = Screen::Sync;
                 self.render(display, RefreshMode::Partial);
             }
@@ -1207,7 +1212,7 @@ impl Shell {
                 self.state.wifi_editing = WifiEditField::None;
                 self.state.kbd_shift = false;
                 self.state.kbd_symbols = false;
-                self.state.wifi_status = Some("Loading saved Wi-Fi networks…".into());
+                self.state.wifi_status = Some("Loading Wi-Fi networks…".into());
                 self.pending_signals.push(ShellSignal::RequestWifiListSaved);
                 self.render(display, RefreshMode::Partial);
             }
@@ -1228,22 +1233,13 @@ impl Shell {
                         self.state.wifi_editing = WifiEditField::Password;
                         self.state.kbd_shift = false;
                         self.state.kbd_symbols = false;
-                        self.state.wifi_status = Some(format!(
-                            "Enter password for '{}', then tap Save & Test.",
-                            net.ssid
-                        ));
+                        self.state.wifi_status = Some(format!("Password required for {}", net.ssid));
                     } else {
                         self.state.wifi_editing = WifiEditField::None;
                         self.state.wifi_status = Some(if net.saved {
-                            format!(
-                                "Selected saved network '{}'. Tap Save & Test Wi-Fi to verify.",
-                                net.ssid
-                            )
+                            format!("Saved network {}", net.ssid)
                         } else {
-                            format!(
-                                "Selected open network '{}'. Tap Save & Test Wi-Fi to connect.",
-                                net.ssid
-                            )
+                            format!("Open network {}", net.ssid)
                         });
                     }
                     self.render(display, RefreshMode::Partial);
@@ -1258,14 +1254,12 @@ impl Shell {
             Action::ConnectWifi => {
                 let ssid = self.state.wifi_ssid_draft.trim().to_string();
                 if ssid.is_empty() {
-                    self.state.wifi_status =
-                        Some("Enter or select a Wi-Fi network name first.".into());
+                    self.state.wifi_status = Some("No network selected".into());
                     self.render(display, RefreshMode::Partial);
                 } else {
                     let password = self.state.wifi_password_draft.clone();
                     self.state.wifi_editing = WifiEditField::None;
-                    self.state.wifi_status =
-                        Some(format!("Connecting to '{ssid}' and testing link…"));
+                    self.state.wifi_status = Some(format!("Connecting to {ssid}…"));
                     self.pending_signals
                         .push(ShellSignal::RequestWifiConnect { ssid, password });
                     self.render(display, RefreshMode::Partial);
@@ -1276,12 +1270,14 @@ impl Shell {
             {
                 let book = &self.state.books[idx];
                 let (id, title) = (book.id.clone(), book.title.clone());
+                self.state.status_menu_book = None;
                 self.state.set_status(format!("Downloading {title}…"));
                 self.pending_signals
                     .push(ShellSignal::RequestDownloadBook { book_id: id });
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenBook(idx) => {
+                self.state.status_menu_book = None;
                 // Parsing a large book takes seconds on the Kobo CPU: show
                 // that something is happening instead of a frozen library.
                 let needs_load = self
@@ -1970,8 +1966,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::ConnectUsb => {
-                self.state
-                    .set_status("Handing storage over to USB — eject safely on your computer…");
+                self.state.set_status("USB storage active");
                 self.pending_signals.push(ShellSignal::RequestUsbConnect);
                 self.render(display, RefreshMode::Partial);
             }
@@ -2052,26 +2047,24 @@ impl Shell {
                 self.render(display, RefreshMode::Full);
             }
             Action::RunSyncNow => {
-                self.state.sync_in_progress = true;
-                self.state.sync_progress_label = Some("Connecting to Nostos…".into());
-                self.state.sync_low_space_message = None;
-                self.state.set_status("Syncing with Nostos…");
-                self.pending_signals.push(ShellSignal::RequestSync {
-                    reason: SyncReason::Manual,
-                });
+                if !self.state.sync_in_progress {
+                    self.state.begin_sync();
+                    self.pending_signals.push(ShellSignal::RequestSync {
+                        reason: SyncReason::Manual,
+                    });
+                }
                 self.render(display, RefreshMode::Partial);
             }
             Action::CancelSync => {
                 if self.state.sync_in_progress {
-                    self.state.sync_progress_label =
-                        Some("Cancelling — keeping finished files…".into());
                     self.pending_signals.push(ShellSignal::RequestCancelSync);
-                    self.render(display, RefreshMode::Partial);
                 }
+                self.render(display, RefreshMode::Partial);
             }
             Action::OpenStorage => {
                 self.state.storage_page = 0;
                 self.state.storage_selected_book_ids.clear();
+                self.state.pending_removal = None;
                 self.state.screen = Screen::Storage;
                 self.render(display, RefreshMode::Partial);
             }
@@ -2085,25 +2078,44 @@ impl Shell {
             }
             Action::RemoveSelectedDownloads => {
                 let ids = self.state.storage_selected_book_ids.clone();
-                let removed = self.state.remove_downloaded_books(&ids);
-                if removed > 0 {
-                    let noun = if removed == 1 { "book" } else { "books" };
-                    self.state.set_status(format!(
-                        "Removed {removed} downloaded {noun} · highlights and progress kept"
-                    ));
+                let bytes = self
+                    .state
+                    .removal_bytes(&self.state.removal_candidates(&ids));
+                match self.state.request_remove_downloads(&ids) {
+                    Some(removed) => self.report_removed_downloads(removed, bytes),
+                    None => {}
                 }
                 self.render(display, RefreshMode::Partial);
             }
             Action::RemoveFinishedDownloads => {
-                let removed = self.state.remove_finished_downloads();
-                if removed > 0 {
-                    let noun = if removed == 1 { "book" } else { "books" };
-                    self.state.set_status(format!(
-                        "Removed {removed} finished {noun} · highlights and progress kept"
-                    ));
-                } else {
-                    self.state.set_status("No finished books to remove");
+                let ids = self.state.finished_download_ids();
+                let bytes = self.state.removal_bytes(&ids);
+                match self.state.request_remove_downloads(&ids) {
+                    Some(removed) => {
+                        if removed > 0 {
+                            self.report_removed_downloads(removed, bytes);
+                        } else {
+                            self.state.set_status("No finished books");
+                        }
+                    }
+                    None => {}
                 }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::ConfirmRemoveDownloads => {
+                let bytes = self
+                    .state
+                    .pending_removal
+                    .as_ref()
+                    .map_or(0, |p| p.bytes_freed);
+                let removed = self.state.confirm_pending_removal();
+                if removed > 0 {
+                    self.report_removed_downloads(removed, bytes);
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CancelRemoveDownloads => {
+                self.state.cancel_pending_removal();
                 self.render(display, RefreshMode::Partial);
             }
             Action::StoragePrevPage => {
@@ -2251,6 +2263,17 @@ impl Shell {
             }
             Action::Noop => {}
         }
+    }
+
+    fn report_removed_downloads(&mut self, removed: usize, bytes_freed: u64) {
+        if removed == 0 {
+            return;
+        }
+        let noun = if removed == 1 { "book" } else { "books" };
+        self.state.set_status(format!(
+            "Removed {removed} {noun} · {} freed",
+            ruelle_core::format_bytes(bytes_freed)
+        ));
     }
 
     pub(crate) fn register_hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Action) {

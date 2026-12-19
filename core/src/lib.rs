@@ -13,7 +13,7 @@ use reader::{
 };
 use ruelle_protocol::{
     extract_wikilink_topics, normalize_topic_name, HighlightColour, NoteKind, SourceAnchorKind,
-    TopicKindDto, WifiNetworkDto,
+    SyncSummaryDto, TopicKindDto, WifiNetworkDto, SYNC_STEP_KEYS,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -226,6 +226,105 @@ pub enum NotesFilter {
     Unsynced,
 }
 
+/// State of the manual sync shown on the Sync screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SyncState {
+    #[default]
+    Idle,
+    Running,
+    Done,
+    Failed(String),
+}
+
+/// Reader confirmation before removing more than one downloaded book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRemoval {
+    pub book_ids: Vec<String>,
+    pub bytes_freed: u64,
+}
+
+impl PendingRemoval {
+    pub fn count(&self) -> usize {
+        self.book_ids.len()
+    }
+}
+
+/// The fixed Sync steps, in order, before, during and after a sync.
+pub const SYNC_STEP_LABELS: [&str; 7] = [
+    "Wi-Fi",
+    "Library",
+    "Topics",
+    "Highlights & notes",
+    "Reading places",
+    "Books",
+    "Wi-Fi off",
+];
+
+fn sent_received(sent: usize, received: usize, noun: &str) -> String {
+    match (sent, received) {
+        (0, 0) => "Nothing new".into(),
+        (s, 0) => format!("{s} {noun} sent"),
+        (0, r) => format!("{r} received"),
+        (s, r) => format!("{s} {noun} sent, {r} received"),
+    }
+}
+
+/// Plain-word result for each fixed Sync step after a completed sync.
+pub fn sync_step_results(summary: &SyncSummaryDto) -> Vec<String> {
+    let library = match summary.books_updated {
+        0 => "Nothing new".into(),
+        1 => "1 book updated".into(),
+        n => format!("{n} books updated"),
+    };
+    let topics = sent_received(summary.topics_pushed, summary.topics_pulled, "topics");
+    let notes = sent_received(
+        summary.annotations_pushed,
+        summary.annotations_pulled,
+        "notes",
+    );
+    let places = sent_received(
+        summary.progress_pushed,
+        summary.progress_pulled,
+        "places",
+    );
+    let books = if summary.cancelled {
+        match summary.books_downloaded {
+            0 => "Stopped".into(),
+            1 => "Stopped · 1 book downloaded".into(),
+            n => format!("Stopped · {n} books downloaded"),
+        }
+    } else {
+        let mut parts = Vec::new();
+        match summary.books_downloaded {
+            0 => {}
+            1 => parts.push("1 book downloaded".to_string()),
+            n => parts.push(format!("{n} books downloaded")),
+        }
+        match summary.books_failed {
+            0 => {}
+            1 => parts.push("1 failed".to_string()),
+            n => parts.push(format!("{n} failed")),
+        }
+        if let Some(notice) = &summary.low_space_notice {
+            parts.push(notice.clone());
+        }
+        if parts.is_empty() {
+            "Nothing new".into()
+        } else {
+            parts.join(" · ")
+        }
+    };
+    vec![
+        "Connected".into(),
+        library,
+        topics,
+        notes,
+        places,
+        books,
+        "Off".into(),
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub struct Book {
     pub id: String,
@@ -279,7 +378,7 @@ fn placeholder_document(title: &str, author: &str, downloaded: bool) -> BookDocu
     let text = if downloaded {
         format!("Opening '{title}' by {author}…")
     } else {
-        format!("'{title}' by {author} is in your Nostos library but not on this Kobo yet. Open it from the library to download it.")
+        format!("'{title}' by {author} · not on this Kobo")
     };
     BookDocument::from_paragraphs(
         title.to_string(),
@@ -725,8 +824,12 @@ pub struct AppState {
     pub sleep_screen_mode: SleepScreenMode,
     pub download_policy: DownloadPolicy,
     pub last_sync_label: String,
+    /// Per-step results of the fixed Sync list (empty until a sync completes).
     pub sync_steps: Vec<String>,
     pub sync_in_progress: bool,
+    pub sync_completed: bool,
+    pub sync_error: Option<String>,
+    /// Daemon step key reported over `sync_progress` while a sync runs.
     pub sync_progress_label: Option<String>,
     pub sync_low_space_message: Option<String>,
     pub wifi_active: bool,
@@ -746,6 +849,7 @@ pub struct AppState {
     pub topic_detail_page: usize,
     pub storage_page: usize,
     pub storage_selected_book_ids: Vec<String>,
+    pub pending_removal: Option<PendingRemoval>,
     pub kbd_shift: bool,
     pub kbd_symbols: bool,
     pub status_banner: Option<String>,
@@ -947,6 +1051,8 @@ impl AppState {
             last_sync_label,
             sync_steps: Vec::new(),
             sync_in_progress: false,
+            sync_completed: false,
+            sync_error: None,
             sync_progress_label: None,
             sync_low_space_message: None,
             wifi_active: false,
@@ -962,6 +1068,7 @@ impl AppState {
             topic_detail_page: 0,
             storage_page: 0,
             storage_selected_book_ids: Vec::new(),
+            pending_removal: None,
             kbd_shift: false,
             kbd_symbols: false,
             status_banner: None,
@@ -1336,14 +1443,10 @@ impl AppState {
             sleep_screen_mode: SleepScreenMode::BookCover,
             download_policy: DownloadPolicy::All,
             last_sync_label: "2h ago".into(),
-            sync_steps: vec![
-                "Wi-Fi connected".into(),
-                "Synced 6 Nostos topics".into(),
-                "Pushed 2 highlights & margin notes".into(),
-                "Synced reading progress for 4 books".into(),
-                "Wi-Fi powered off.".into(),
-            ],
+            sync_steps: Vec::new(),
             sync_in_progress: false,
+            sync_completed: false,
+            sync_error: None,
             sync_progress_label: None,
             sync_low_space_message: None,
             wifi_active: false,
@@ -1359,6 +1462,7 @@ impl AppState {
             topic_detail_page: 0,
             storage_page: 0,
             storage_selected_book_ids: Vec::new(),
+            pending_removal: None,
             kbd_shift: false,
             kbd_symbols: false,
             status_banner: None,
@@ -1510,6 +1614,70 @@ impl AppState {
         self.status_banner = None;
     }
 
+    pub fn sync_state(&self) -> SyncState {
+        if self.sync_in_progress {
+            SyncState::Running
+        } else if let Some(reason) = &self.sync_error {
+            SyncState::Failed(reason.clone())
+        } else if self.sync_completed {
+            SyncState::Done
+        } else {
+            SyncState::Idle
+        }
+    }
+
+    pub fn begin_sync(&mut self) {
+        self.sync_in_progress = true;
+        self.sync_completed = false;
+        self.sync_error = None;
+        self.sync_steps.clear();
+        self.sync_low_space_message = None;
+        self.sync_progress_label = Some(ruelle_protocol::SYNC_STEP_WIFI.to_string());
+        self.status_banner = None;
+    }
+
+    /// Store the latest daemon step key; higher steps fill the fixed list.
+    pub fn set_sync_progress(&mut self, step: Option<&str>) -> bool {
+        let next = step.map(str::to_string);
+        if self.sync_progress_label != next {
+            self.sync_progress_label = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn sync_progress_step(&self) -> Option<usize> {
+        let key = self.sync_progress_label.as_deref()?;
+        SYNC_STEP_KEYS.iter().position(|k| *k == key)
+    }
+
+    pub fn finish_sync(&mut self, summary: &SyncSummaryDto) {
+        self.sync_in_progress = false;
+        self.sync_progress_label = None;
+        self.sync_error = None;
+        self.sync_completed = true;
+        self.sync_steps = sync_step_results(summary);
+        self.sync_low_space_message = summary.low_space_notice.clone();
+        self.status_banner = None;
+    }
+
+    pub fn record_sync_summary(&mut self, summary: &SyncSummaryDto) {
+        self.sync_progress_label = None;
+        self.sync_error = None;
+        self.sync_completed = true;
+        self.sync_steps = sync_step_results(summary);
+        self.sync_low_space_message = summary.low_space_notice.clone();
+    }
+
+    pub fn fail_sync(&mut self, reason: impl Into<String>) {
+        self.sync_in_progress = false;
+        self.sync_completed = false;
+        self.sync_error = Some(reason.into());
+        self.sync_steps.clear();
+        self.status_banner = None;
+    }
+
     pub fn toggle_auto_sync_progress(&mut self) {
         self.auto_sync_progress = !self.auto_sync_progress;
         let _ = self.store.set_kv(
@@ -1631,6 +1799,7 @@ impl AppState {
             .unwrap_or_default();
         self.storage_selected_book_ids
             .retain(|id| self.books.iter().any(|b| &b.id == id && b.is_downloaded()));
+        self.pending_removal = None;
 
         let still_there = prev_book_id
             .as_ref()
@@ -1741,8 +1910,7 @@ impl AppState {
                     book.author.clone(),
                     book.title.clone(),
                     vec![
-                        "Ruelle could not open this book. The file may be damaged or incomplete.".into(),
-                        "Copy it to the Kobo again, or for a Nostos book, remove the file over USB and sync to download it again.".into(),
+                        "Ruelle could not open this book.".into(),
                         format!("Details: {e}"),
                     ],
                 )
@@ -2873,26 +3041,87 @@ impl AppState {
         }
     }
 
+    /// Book IDs that can be removed now: downloaded and not currently open
+    /// in the reader screen.
+    pub fn removal_candidates(&self, ids: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(idx) = self.books.iter().position(|b| &b.id == id) else {
+                continue;
+            };
+            let book = &self.books[idx];
+            if !book.is_downloaded() {
+                continue;
+            }
+            if self.screen == Screen::Reader && idx == self.active_book_index {
+                continue;
+            }
+            out.push(id.clone());
+        }
+        out
+    }
+
+    pub fn removal_bytes(&self, ids: &[String]) -> u64 {
+        ids.iter()
+            .filter_map(|id| self.books.iter().find(|b| &b.id == id))
+            .fold(0u64, |total, b| total.saturating_add(b.file_size))
+    }
+
+    /// Ask to remove downloads: one book removes at once, several wait for
+    /// the reader's confirmation.
+    pub fn request_remove_downloads(&mut self, ids: &[String]) -> Option<usize> {
+        let ids = self.removal_candidates(ids);
+        if ids.len() > 1 {
+            let bytes_freed = self.removal_bytes(&ids);
+            self.pending_removal = Some(PendingRemoval {
+                book_ids: ids,
+                bytes_freed,
+            });
+            return None;
+        }
+        Some(self.remove_downloaded_books(&ids))
+    }
+
+    pub fn confirm_pending_removal(&mut self) -> usize {
+        let Some(pending) = self.pending_removal.take() else {
+            return 0;
+        };
+        self.remove_downloaded_books(&pending.book_ids)
+    }
+
+    pub fn cancel_pending_removal(&mut self) {
+        self.pending_removal = None;
+    }
+
     /// Remove local files for the given book IDs while keeping the book rows,
-    /// reading progress, highlights, and notes intact (#82).
+    /// reading progress, highlights, notes, and the removal mark in the store.
+    /// An open book is never removed.
     pub fn remove_downloaded_books(&mut self, ids: &[String]) -> usize {
         let mut removed = 0usize;
         let scaled = self.scaled_typography();
         let (vw, vh) = (self.viewport_w, self.viewport_h);
         for id in ids {
-            let Some(book) = self.books.iter_mut().find(|b| &b.id == id) else {
+            let Some(idx) = self.books.iter().position(|b| &b.id == id) else {
                 continue;
             };
-            if !book.is_downloaded() {
+            if self.screen == Screen::Reader && idx == self.active_book_index {
                 continue;
             }
-            if let Some(path) = book.file_path.take() {
+            if !self.books[idx].is_downloaded() {
+                continue;
+            }
+            let path = self.books[idx].file_path.take();
+            if let Some(path) = path {
                 let p = Path::new(&path);
                 if p.exists() {
                     let _ = std::fs::remove_file(p);
                 }
             }
-            let _ = self.store.clear_book_file(&book.id);
+            let _ = self.store.clear_book_file(&self.books[idx].id);
+            let _ = self
+                .store
+                .set_book_removed_from_device(&self.books[idx].id, true);
+            let book = &mut self.books[idx];
             book.needs_download = true;
             book.loaded = true;
             book.open_failed = false;
@@ -2908,48 +3137,39 @@ impl AppState {
         removed
     }
 
-    /// Count finished downloaded books eligible for one-tap removal (skipping
-    /// books currently being read or tagged `"kobo"`).
-    pub fn removable_finished_count(&self) -> usize {
-        self.books
-            .iter()
-            .filter(|b| b.is_downloaded() && b.is_finished() && !b.is_protected_from_auto_removal())
-            .count()
-    }
-
-    /// One-tap `"Remove finished books"` (#82). Never removes books currently
-    /// being read or tagged `"kobo"`.
-    pub fn remove_finished_downloads(&mut self) -> usize {
-        let ids: Vec<String> = self
-            .books
-            .iter()
-            .filter(|b| b.is_downloaded() && b.is_finished() && !b.is_protected_from_auto_removal())
-            .map(|b| b.id.clone())
-            .collect();
-        self.remove_downloaded_books(&ids)
-    }
-
-    /// Book to feature on the sleep screen (#78): the open book when reading,
-    /// otherwise the most recently opened/read book in the library.
-    pub fn sleep_screen_book(&self) -> Option<&Book> {
-        if self.screen == Screen::Reader {
-            if let Some(book) = self.active_book() {
-                return Some(book);
-            }
-        }
+    /// Downloaded finished books eligible for "Remove finished books"
+    /// (skipping books currently reading, tagged `"kobo"`, or open).
+    pub fn finished_download_ids(&self) -> Vec<String> {
         self.books
             .iter()
             .enumerate()
-            .max_by(|(ia, a), (ib, b)| {
-                a.last_opened_at
-                    .cmp(&b.last_opened_at)
-                    .then_with(|| {
-                        (*ia == self.active_book_index).cmp(&(*ib == self.active_book_index))
-                    })
-                    .then_with(|| ib.cmp(ia))
+            .filter(|(idx, b)| {
+                b.is_downloaded()
+                    && b.is_finished()
+                    && !b.is_protected_from_auto_removal()
+                    && !(self.screen == Screen::Reader && *idx == self.active_book_index)
             })
-            .map(|(_, b)| b)
-            .or_else(|| self.active_book())
+            .map(|(_, b)| b.id.clone())
+            .collect()
+    }
+
+    /// Count finished downloaded books eligible for removal.
+    pub fn removable_finished_count(&self) -> usize {
+        self.finished_download_ids().len()
+    }
+
+    /// Remove finished books (the shell asks for confirmation when several
+    /// qualify). Never removes books currently being read or tagged `"kobo"`.
+    pub fn remove_finished_downloads(&mut self) -> usize {
+        let ids = self.finished_download_ids();
+        self.remove_downloaded_books(&ids)
+    }
+
+    /// Book to feature on the sleep screen (#78): always the same work and
+    /// edition as "Continue reading" in the library.
+    pub fn sleep_screen_book(&self) -> Option<&Book> {
+        self.continue_reading_book()
+            .and_then(|idx| self.books.get(idx))
     }
 }
 

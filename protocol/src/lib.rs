@@ -470,8 +470,30 @@ pub struct WifiNetworkDto {
     pub saved: bool,
 }
 
+/// Step keys `ruelled` reports over the existing `sync_progress` IPC field
+/// while a sync runs, in the same order as the shell's fixed Sync steps.
+pub const SYNC_STEP_WIFI: &str = "wifi";
+pub const SYNC_STEP_LIBRARY: &str = "library";
+pub const SYNC_STEP_TOPICS: &str = "topics";
+pub const SYNC_STEP_NOTES: &str = "notes";
+pub const SYNC_STEP_PROGRESS: &str = "progress";
+pub const SYNC_STEP_BOOKS: &str = "books";
+pub const SYNC_STEP_WIFI_OFF: &str = "wifi_off";
+
+pub const SYNC_STEP_KEYS: [&str; 7] = [
+    SYNC_STEP_WIFI,
+    SYNC_STEP_LIBRARY,
+    SYNC_STEP_TOPICS,
+    SYNC_STEP_NOTES,
+    SYNC_STEP_PROGRESS,
+    SYNC_STEP_BOOKS,
+    SYNC_STEP_WIFI_OFF,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncSummaryDto {
+    #[serde(default)]
+    pub topics_pushed: usize,
     pub topics_pulled: usize,
     pub topics_remapped: usize,
     pub annotations_pushed: usize,
@@ -483,9 +505,12 @@ pub struct SyncSummaryDto {
     #[serde(default)]
     pub books_skipped_space: usize,
     #[serde(default)]
+    pub books_failed: usize,
+    #[serde(default)]
     pub cancelled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub low_space_notice: Option<String>,
+    #[serde(default)]
     pub steps: Vec<String>,
 }
 
