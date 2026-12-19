@@ -549,6 +549,31 @@ pub struct Topic {
     pub description: Option<String>,
 }
 
+fn build_topic_index(topics: &[Topic]) -> std::collections::HashMap<String, usize> {
+    topics
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.id.clone(), i))
+        .collect()
+}
+
+fn count_highlights(
+    highlights: &[Highlight],
+) -> (
+    std::collections::HashMap<String, usize>,
+    std::collections::HashMap<String, usize>,
+) {
+    let mut by_book = std::collections::HashMap::new();
+    let mut by_topic = std::collections::HashMap::new();
+    for h in highlights {
+        *by_book.entry(h.book_id.clone()).or_insert(0) += 1;
+        for tid in &h.topic_ids {
+            *by_topic.entry(tid.clone()).or_insert(0) += 1;
+        }
+    }
+    (by_book, by_topic)
+}
+
 #[derive(Debug, Clone)]
 pub struct Highlight {
     pub id: String,
@@ -585,6 +610,9 @@ pub struct AppState {
     pub active_kind_filter: Option<String>,
     pub selected_topic_id: Option<String>,
     pub highlights: Vec<Highlight>,
+    pub book_highlight_counts: std::collections::HashMap<String, usize>,
+    pub topic_highlight_counts: std::collections::HashMap<String, usize>,
+    topic_index: std::collections::HashMap<String, usize>,
     pub active_highlight_index: Option<usize>,
     pub active_pen: HighlightColour,
 
@@ -736,6 +764,8 @@ impl AppState {
                 }
             })
             .collect();
+        let (book_highlight_counts, topic_highlight_counts) = count_highlights(&highlights);
+        let topic_index = build_topic_index(&topics);
 
         let server_url = store
             .get_kv("server_url")?
@@ -791,6 +821,9 @@ impl AppState {
             active_kind_filter: None,
             selected_topic_id: None,
             highlights,
+            book_highlight_counts,
+            topic_highlight_counts,
+            topic_index,
             active_highlight_index: None,
             active_pen,
             reader_overlay_open: false,
@@ -1158,6 +1191,8 @@ impl AppState {
                 description: t.description,
             })
             .collect();
+        let (book_highlight_counts, topic_highlight_counts) = count_highlights(&highlights);
+        let topic_index = build_topic_index(&topics);
 
         Self {
             store,
@@ -1175,6 +1210,9 @@ impl AppState {
             active_kind_filter: None,
             selected_topic_id: Some("t-solitude".into()),
             highlights,
+            book_highlight_counts,
+            topic_highlight_counts,
+            topic_index,
             active_highlight_index: Some(0),
             active_pen: HighlightColour::default(),
             reader_overlay_open: false,
@@ -1411,6 +1449,7 @@ impl AppState {
                 description: t.description,
             })
             .collect();
+        self.topic_index = build_topic_index(&self.topics);
 
         let stored_books = self.store.list_books()?;
         let mut progress = self.store.list_progress()?;
@@ -1461,6 +1500,10 @@ impl AppState {
                 }
             })
             .collect();
+
+        let (book_highlight_counts, topic_highlight_counts) = count_highlights(&self.highlights);
+        self.book_highlight_counts = book_highlight_counts;
+        self.topic_highlight_counts = topic_highlight_counts;
 
         if let Some(url) = self.store.get_kv("server_url")? {
             if !url.trim().is_empty() {
@@ -1863,17 +1906,17 @@ impl AppState {
     }
 
     pub fn highlights_for_book(&self, book_id: &str) -> usize {
-        self.highlights
-            .iter()
-            .filter(|h| h.book_id == book_id)
-            .count()
+        self.book_highlight_counts
+            .get(book_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn highlights_for_topic(&self, topic_id: &str) -> usize {
-        self.highlights
-            .iter()
-            .filter(|h| h.topic_ids.iter().any(|id| id == topic_id))
-            .count()
+        self.topic_highlight_counts
+            .get(topic_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn book_title(&self, book_id: &str) -> &str {
@@ -1893,6 +1936,13 @@ impl AppState {
     }
 
     pub fn topic_name(&self, topic_id: &str) -> Option<&str> {
+        if let Some(&index) = self.topic_index.get(topic_id) {
+            if let Some(topic) = self.topics.get(index) {
+                if topic.id == topic_id {
+                    return Some(topic.name.as_str());
+                }
+            }
+        }
         self.topics
             .iter()
             .find(|t| t.id == topic_id)
@@ -2065,6 +2115,8 @@ impl AppState {
             .ensure_topic(name, kind_id.as_deref(), None)
             .expect("ensure_topic sqlite");
         let id = stored.topic_id.clone();
+        let index = self.topics.len();
+        self.topic_index.insert(id.clone(), index);
         self.topics.push(Topic {
             id: stored.topic_id,
             name: stored.name,
@@ -2167,6 +2219,13 @@ impl AppState {
             })
             .expect("persist annotation");
 
+        *self
+            .book_highlight_counts
+            .entry(book_id.clone())
+            .or_insert(0) += 1;
+        for tid in &stored.topic_ids {
+            *self.topic_highlight_counts.entry(tid.clone()).or_insert(0) += 1;
+        }
         self.highlights.push(Highlight {
             id: stored.note_id,
             book_id,
@@ -2267,9 +2326,16 @@ impl AppState {
         };
         if let Some(pos) = h.topic_ids.iter().position(|id| id == topic_id) {
             h.topic_ids.remove(pos);
+            if let Some(count) = self.topic_highlight_counts.get_mut(topic_id) {
+                *count = count.saturating_sub(1);
+            }
             let _ = self.store.detach_topic(&h.id, topic_id);
         } else {
             h.topic_ids.push(topic_id.to_string());
+            *self
+                .topic_highlight_counts
+                .entry(topic_id.to_string())
+                .or_insert(0) += 1;
             let _ = self.store.attach_topic(&h.id, topic_id);
         }
         h.synced = false;
@@ -2282,17 +2348,22 @@ impl AppState {
         for name in linked {
             new_tids.push(self.ensure_topic(&name, None));
         }
+        let mut added_topics = Vec::new();
         if let Some(idx) = self.active_highlight_index {
             if let Some(h) = self.highlights.get_mut(idx) {
                 h.note = draft.clone();
                 for tid in new_tids {
                     if !h.topic_ids.contains(&tid) {
-                        h.topic_ids.push(tid);
+                        h.topic_ids.push(tid.clone());
+                        added_topics.push(tid);
                     }
                 }
                 h.synced = false;
                 let _ = self.store.update_annotation_note(&h.id, &draft);
             }
+        }
+        for tid in added_topics {
+            *self.topic_highlight_counts.entry(tid).or_insert(0) += 1;
         }
         self.screen = Screen::Reader;
         self.annotation_sheet_open = true;
@@ -2302,6 +2373,14 @@ impl AppState {
         if let Some(idx) = self.active_highlight_index.take() {
             if idx < self.highlights.len() {
                 let removed = self.highlights.remove(idx);
+                if let Some(count) = self.book_highlight_counts.get_mut(&removed.book_id) {
+                    *count = count.saturating_sub(1);
+                }
+                for tid in &removed.topic_ids {
+                    if let Some(count) = self.topic_highlight_counts.get_mut(tid) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
                 let _ = self.store.soft_delete_annotation(&removed.id);
             }
         }
