@@ -53,7 +53,7 @@ impl std::fmt::Display for SyncError {
                 f,
                 "Nostos no longer accepts this Kobo. Open Settings, unpair, and pair it again."
             ),
-            Self::Cancelled => write!(f, "sync cancelled"),
+            Self::Cancelled => f.write_str(ruelle_protocol::SYNC_CANCELLED),
             Self::Io(e) => write!(f, "storage error: {}", friendly_io_error(e)),
             Self::Store(e) => write!(f, "store error: {e}"),
             Self::Radio(e) => write!(f, "radio error: {e}"),

@@ -4604,6 +4604,9 @@ impl Shell {
             }
             ruelle_core::SyncState::Running => "Syncing".to_string(),
             ruelle_core::SyncState::Done => "Sync done".to_string(),
+            ruelle_core::SyncState::Failed(reason) if reason == ruelle_protocol::SYNC_CANCELLED => {
+                "Sync stopped".into()
+            }
             ruelle_core::SyncState::Failed(reason) => format!("Sync failed: {reason}"),
         };
         let ss = m.sp(30.0);
