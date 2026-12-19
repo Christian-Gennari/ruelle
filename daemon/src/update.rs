@@ -18,7 +18,7 @@ use crate::sync::{RadioGate, RadioGuard};
 use ruelle_protocol::UpdateInfoDto;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -210,21 +210,107 @@ fn download_verified_with_free_space(
 
     let dir = update_dir(data_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let part = dir.join("KoboRoot.tgz.part");
+    let final_path = dir.join("KoboRoot.tgz");
     let free = fixed_free_space.or_else(|| ruelle_core::disk_space_bytes(&dir).map(|(f, _)| f));
     if let Some(free) = free {
         let needed = manifest.size_bytes.saturating_mul(3) + UPDATE_SPACE_RESERVE;
         if free < needed {
+            let _ = fs::remove_file(&part);
             return Err("not enough free space for the update. Manage storage".into());
         }
     }
 
-    let part = dir.join("KoboRoot.tgz.part");
-    let final_path = dir.join("KoboRoot.tgz");
-    let resp = agent
-        .get(&manifest.url)
-        .call()
-        .map_err(|e| format!("download failed: {e}"))?;
-    receive_download(resp.into_reader(), &part, &final_path, manifest)
+    download_with_resume(agent, manifest, &part, &final_path)
+}
+
+fn sync_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+fn part_file_len(part: &Path) -> u64 {
+    fs::metadata(part)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+fn content_range_start(header: &str) -> Option<u64> {
+    let rest = header.trim().strip_prefix("bytes ")?;
+    let (range, _) = rest.split_once('/')?;
+    let (start, _) = range.split_once('-')?;
+    start.trim().parse().ok()
+}
+
+/// Downloads the package, resuming a partial `.part` file with an HTTP Range
+/// request. A truncated transfer keeps the partial file for the next try; a
+/// complete file with the wrong size or hash is removed.
+fn download_with_resume(
+    agent: &ureq::Agent,
+    manifest: &Manifest,
+    part: &Path,
+    final_path: &Path,
+) -> Result<PathBuf, String> {
+    let mut existing = part_file_len(part);
+    if existing >= manifest.size_bytes {
+        let _ = fs::remove_file(part);
+        existing = 0;
+    }
+    let mut fresh_retry = false;
+    loop {
+        let mut req = agent.get(&manifest.url);
+        if existing > 0 {
+            req = req.set("Range", &format!("bytes={existing}-"));
+        }
+        let resp = match req.call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(416, _)) if existing > 0 && !fresh_retry => {
+                let _ = fs::remove_file(part);
+                existing = 0;
+                fresh_retry = true;
+                continue;
+            }
+            Err(e) => return Err(format!("download failed: {e}")),
+        };
+        if existing > 0 && resp.status() == 206 {
+            let resume_ok = resp
+                .header("Content-Range")
+                .and_then(content_range_start)
+                .is_some_and(|start| start == existing);
+            if !resume_ok {
+                let _ = fs::remove_file(part);
+                if !fresh_retry {
+                    fresh_retry = true;
+                    existing = 0;
+                    continue;
+                }
+                return Err("the download did not resume from the expected position".into());
+            }
+            match download_into(
+                resp.into_reader(),
+                part,
+                final_path,
+                manifest,
+                existing,
+                true,
+            ) {
+                Ok(path) => return Ok(path),
+                Err(e) if e.contains("does not match") && !fresh_retry => {
+                    let _ = fs::remove_file(part);
+                    existing = 0;
+                    fresh_retry = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        return receive_download(resp.into_reader(), part, final_path, manifest);
+    }
 }
 
 fn receive_download<R: Read>(
@@ -233,17 +319,52 @@ fn receive_download<R: Read>(
     final_path: &Path,
     manifest: &Manifest,
 ) -> Result<PathBuf, String> {
-    let _ = fs::remove_file(part);
-    let mut file = File::create(part).map_err(|e| format!("cannot write the download: {e}"))?;
+    download_into(reader, part, final_path, manifest, 0, false)
+}
+
+fn download_into<R: Read>(
+    reader: R,
+    part: &Path,
+    final_path: &Path,
+    manifest: &Manifest,
+    offset: u64,
+    append: bool,
+) -> Result<PathBuf, String> {
     let mut hasher = Sha256::new();
-    let total = match copy_download(reader.take(manifest.size_bytes + 1), &mut file, &mut hasher) {
-        Ok(total) => total,
-        Err(e) => {
-            drop(file);
-            let _ = fs::remove_file(part);
-            return Err(e);
+    let mut file = if append {
+        let mut existing =
+            File::open(part).map_err(|e| format!("cannot resume the download: {e}"))?;
+        let len = existing
+            .metadata()
+            .map_err(|e| format!("cannot resume the download: {e}"))?
+            .len();
+        if len != offset {
+            return Err("cannot resume the download: wrong size".into());
         }
+        // Hash the partial file so the final checksum covers all bytes.
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = existing
+                .read(&mut buf)
+                .map_err(|_| "cannot resume the download".to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        OpenOptions::new()
+            .append(true)
+            .open(part)
+            .map_err(|e| format!("cannot resume the download: {e}"))?
+    } else {
+        let _ = fs::remove_file(part);
+        File::create(part).map_err(|e| format!("cannot write the download: {e}"))?
     };
+    let limit = manifest.size_bytes.saturating_sub(offset).saturating_add(1);
+    if let Err(e) = copy_download(reader.take(limit), &mut file, &mut hasher) {
+        let _ = file.sync_all();
+        return Err(e);
+    }
     if let Err(e) = file.sync_all() {
         drop(file);
         let _ = fs::remove_file(part);
@@ -251,8 +372,16 @@ fn receive_download<R: Read>(
     }
     drop(file);
 
+    let actual_len = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if actual_len < manifest.size_bytes {
+        return Err("download interrupted".into());
+    }
+    if actual_len > manifest.size_bytes {
+        let _ = fs::remove_file(part);
+        return Err("the download does not match the signed release".into());
+    }
     let sha = format!("{:x}", hasher.finalize());
-    if total != manifest.size_bytes || !sha.eq_ignore_ascii_case(manifest.sha256.trim()) {
+    if !sha.eq_ignore_ascii_case(manifest.sha256.trim()) {
         let _ = fs::remove_file(part);
         return Err("the download does not match the signed release".into());
     }
@@ -260,6 +389,7 @@ fn receive_download<R: Read>(
         let _ = fs::remove_file(part);
         format!("cannot keep the download: {e}")
     })?;
+    sync_parent(final_path);
     Ok(final_path.to_path_buf())
 }
 
@@ -324,31 +454,56 @@ fn restore_file(backup: &Path, live: &Path, mode: u32) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot restore {}: {e}", live.display()))?;
     }
-    let name = live
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
-    let tmp = live.with_file_name(format!(".{name}.ruelle-restore"));
-    let _ = fs::remove_file(&tmp);
-    fs::copy(backup, &tmp).map_err(|e| format!("cannot restore {}: {e}", live.display()))?;
-    set_mode(&tmp, mode);
-    fs::rename(&tmp, live).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot restore {}: {e}", live.display())
-    })
+    // The backup stays in place until the whole rollback succeeds. Removing
+    // the live file first means restoring on a full disk needs no extra space;
+    // a power loss repeats the copy from the same backup.
+    match fs::remove_file(live) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+        Err(e) => return Err(format!("cannot restore {}: {e}", live.display())),
+    }
+    fs::copy(backup, live).map_err(|e| format!("cannot restore {}: {e}", live.display()))?;
+    set_mode(live, mode);
+    if let Ok(file) = File::open(live) {
+        let _ = file.sync_all();
+    }
+    Ok(())
 }
 
 /// Undoes a half-finished update after power loss and removes stale download
 /// fragments. The old files are copied back into place while the rollback
 /// folder stays until every file is restored.
 pub fn recover_interrupted_update(data_dir: &Path, etc_root: &Path) -> Result<(), String> {
-    let _ = fs::remove_file(update_dir(data_dir).join("KoboRoot.tgz.part"));
+    recover_update(data_dir, etc_root, None)
+}
+
+fn recover_update(
+    data_dir: &Path,
+    etc_root: &Path,
+    keep_package: Option<&Path>,
+) -> Result<(), String> {
+    let update_root = update_dir(data_dir);
+    let _ = fs::remove_file(update_root.join("KoboRoot.tgz.part"));
+    let _ = fs::remove_dir_all(update_root.join("staged"));
+    let downloaded = update_root.join("KoboRoot.tgz");
+    let keep = keep_package.and_then(|p| fs::canonicalize(p).ok());
+    let downloaded_canonical = fs::canonicalize(&downloaded).ok();
+    if keep.is_none() || keep != downloaded_canonical {
+        let _ = fs::remove_file(&downloaded);
+    }
     let rollback = rollback_dir(data_dir);
     if !rollback.exists() {
         return Ok(());
     }
     if !rollback.is_dir() {
         let _ = fs::remove_file(&rollback);
+        return Ok(());
+    }
+    // A completed update waits for the boot shim to confirm the new shell
+    // starts. The backups must stay in place until then.
+    if rollback.join("installed").is_file() {
         return Ok(());
     }
     if !rollback.join("prepared").is_file() {
@@ -458,6 +613,19 @@ impl<'a> UpdateTxn<'a> {
         File::open(&manifest_path)
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("cannot write update backup list: {e}"))?;
+        // Plain newline list so the boot shim can restore files without a
+        // JSON parser when a new version crashes at start.
+        let files_body = if txn.entries.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", txn.entries.join("\n"))
+        };
+        let files_path = txn.dir.join("files");
+        fs::write(&files_path, files_body)
+            .map_err(|e| format!("cannot write update backup list: {e}"))?;
+        File::open(&files_path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("cannot write update backup list: {e}"))?;
         let marker = txn.dir.join("prepared");
         fs::write(&marker, b"1\n").map_err(|e| format!("cannot write update backup list: {e}"))?;
         File::open(&marker)
@@ -471,10 +639,20 @@ impl<'a> UpdateTxn<'a> {
     }
 
     fn commit(mut self) -> Result<(), String> {
+        let marker = self.dir.join("installed");
+        fs::write(&marker, b"1\n").map_err(|e| format!("cannot finish the update: {e}"))?;
+        File::open(&marker)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("cannot finish the update: {e}"))?;
         self.committed = true;
-        discard_rollback(&self.dir)
-            .map_err(|e| format!("cannot finish the update: {e}"))
-            .inspect_err(|_| self.committed = false)
+        // The installed marker makes this a pending update: keep the old
+        // files until the boot shim sees the new shell start well (or rolls
+        // them back if it crashes). Removing prepared means a crash from
+        // here on is still a completed swap, never a half-replaced one.
+        let _ = fs::remove_file(self.dir.join("prepared"));
+        // SAFETY: sync(2) takes no arguments and cannot fail.
+        unsafe { libc::sync() };
+        Ok(())
     }
 }
 
@@ -494,7 +672,10 @@ impl Drop for UpdateTxn<'_> {
 /// Unpacks `package` into a staging folder, checks it, then moves Ruelle's
 /// files into `data_dir` and the udev rule under `etc_root`. Nothing is
 /// replaced unless the whole package unpacked cleanly. Returns the number of
-/// files installed.
+/// files installed. The previous files stay in `update/rollback` until the
+/// boot shim confirms the new shell starts; reader data (`ruelle.db`, notes,
+/// books, saved networks) is never in the package, so a rollback after a
+/// newer database schema was written leaves that database in place.
 pub fn apply_package(package: &Path, data_dir: &Path, etc_root: &Path) -> Result<usize, String> {
     apply_package_inner(package, data_dir, etc_root, None)
 }
@@ -505,7 +686,7 @@ fn apply_package_inner(
     etc_root: &Path,
     power_loss_after: Option<usize>,
 ) -> Result<usize, String> {
-    recover_interrupted_update(data_dir, etc_root)?;
+    recover_update(data_dir, etc_root, Some(package))?;
     let staging = update_dir(data_dir).join("staged");
     let _ = fs::remove_dir_all(&staging);
     let result = stage_and_install(package, data_dir, etc_root, &staging, power_loss_after);
@@ -769,8 +950,14 @@ mod tests {
         let changed = download_verified(&agent, &m, &pk, dir.path(), "0.3.1", "0.3.3");
         assert!(changed.unwrap_err().contains("changed"));
 
+        // Same version twice is refused: no update loop.
         let older = download_verified(&agent, &m, &pk, dir.path(), "0.3.2", "0.3.2");
         assert!(older.unwrap_err().contains("up to date"));
+
+        // An older signed release is refused too: no downgrade.
+        let downgrade = signed_manifest(&kp, "0.3.0");
+        let old = download_verified(&agent, &downgrade, &pk, dir.path(), "0.3.2", "0.3.0");
+        assert!(old.unwrap_err().contains("up to date"));
 
         let mut unsigned = m.clone();
         unsigned.ota_signature = "00".repeat(64);
@@ -781,6 +968,121 @@ mod tests {
         http.url = "http://example.invalid/KoboRoot.tgz".into();
         let plain = download_verified(&agent, &http, &pk, dir.path(), "0.3.1", "0.3.2");
         assert!(plain.unwrap_err().contains("HTTPS"));
+    }
+
+    #[test]
+    fn sign_ota_script_signs_a_test_key_and_refuses_a_foreign_key() {
+        use std::process::Command;
+        let openssl_ok = Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(openssl_ok, "openssl is required in the dev container");
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("test-key.pem");
+        let gen = Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ED25519", "-out"])
+            .arg(&key)
+            .status()
+            .unwrap();
+        assert!(gen.success());
+        let der = Command::new("openssl")
+            .args(["pkey", "-in"])
+            .arg(&key)
+            .args(["-pubout", "-outform", "DER"])
+            .output()
+            .unwrap();
+        assert!(der.status.success());
+        let pk_bytes = der.stdout[der.stdout.len() - 32..].to_vec();
+        let pk_hex = hex(&pk_bytes);
+
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("kobo/release")).unwrap();
+        fs::create_dir_all(repo.join("daemon/src")).unwrap();
+        let src_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("kobo/release/sign-ota.sh");
+        let script = repo.join("kobo/release/sign-ota.sh");
+        fs::copy(&src_script, &script).unwrap();
+        fs::write(
+            repo.join("daemon/src/update.rs"),
+            format!("pub const OTA_PUBLIC_KEY_HEX: &str =\n    \"{pk_hex}\";\n"),
+        )
+        .unwrap();
+
+        let package = dir.path().join("KoboRoot.tgz");
+        let data = b"test package bytes\n";
+        fs::write(&package, data).unwrap();
+        let out = Command::new("bash")
+            .arg(&script)
+            .args(["1.2.3"])
+            .arg(&package)
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(str::trim)
+                .map(str::to_string)
+                .unwrap_or_else(|| panic!("missing {name} in {text}"))
+        };
+        let sha = field("sha256:");
+        let size: u64 = field("size_bytes:").parse().unwrap();
+        let sig = field("ota_signature:");
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        assert_eq!(sha, format!("{:x}", hasher.finalize()));
+        assert_eq!(size, data.len() as u64);
+        let manifest = Manifest {
+            available: true,
+            version: "1.2.3".into(),
+            url: "https://example.invalid/KoboRoot.tgz".into(),
+            size_bytes: size,
+            sha256: sha.clone(),
+            ota_signature: sig.clone(),
+        };
+        assert!(verify_manifest(&manifest, &pk_bytes).is_ok());
+        assert!(verify_manifest(&manifest, keypair().public_key().as_ref()).is_err());
+
+        let bad_version = Command::new("bash")
+            .arg(&script)
+            .args(["1.2"])
+            .arg(&package)
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(!bad_version.status.success());
+
+        let other_key = dir.path().join("other-key.pem");
+        let gen_other = Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ED25519", "-out"])
+            .arg(&other_key)
+            .status()
+            .unwrap();
+        assert!(gen_other.success());
+        let mismatch = Command::new("bash")
+            .arg(&script)
+            .args(["1.2.3"])
+            .arg(&package)
+            .arg(&other_key)
+            .output()
+            .unwrap();
+        assert!(!mismatch.status.success());
+        assert!(
+            String::from_utf8_lossy(&mismatch.stderr).contains("does not match"),
+            "stderr: {}",
+            String::from_utf8_lossy(&mismatch.stderr)
+        );
     }
 
     fn build_package(dir: &Path, entries: &[(&str, &[u8])]) -> PathBuf {
@@ -960,7 +1262,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("interrupted"), "{err}");
-        assert!(!part.exists(), "partial update download must be removed");
+        assert_eq!(
+            fs::read(&part).unwrap().len(),
+            2,
+            "a partial download stays for resume"
+        );
         assert_eq!(fs::read(&final_path).unwrap(), b"old bootable package");
 
         // Wrong size/checksum leaves the old package in place too.
@@ -1055,5 +1361,132 @@ mod tests {
         assert_old_install(&data, &etc);
         assert!(!update_dir(&data).join("rollback").exists());
         assert!(!data.join("extra/file").exists());
+    }
+
+    #[test]
+    fn resuming_a_truncated_download_uses_the_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("pkg.part");
+        let final_path = dir.path().join("pkg.tgz");
+        let payload = b"hello world";
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let manifest = Manifest {
+            available: true,
+            version: "0.3.2".into(),
+            url: "https://example.invalid/KoboRoot.tgz".into(),
+            size_bytes: payload.len() as u64,
+            sha256: format!("{:x}", hasher.finalize()),
+            ota_signature: String::new(),
+        };
+        assert_eq!(content_range_start("bytes 6-10/11"), Some(6));
+        assert_eq!(content_range_start("bytes */11"), None);
+        assert_eq!(content_range_start("garbage"), None);
+
+        fs::write(&part, b"hello ").unwrap();
+        let err = download_into(&b"wor"[..], &part, &final_path, &manifest, 6, true).unwrap_err();
+        assert!(err.contains("interrupted"), "{err}");
+        assert_eq!(fs::read(&part).unwrap(), b"hello wor");
+        assert!(!final_path.exists());
+        let out = download_into(&b"ld"[..], &part, &final_path, &manifest, 9, true).unwrap();
+        assert_eq!(out, final_path);
+        assert_eq!(fs::read(&final_path).unwrap(), payload);
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn pending_update_is_kept_until_boot_confirmation_and_leftovers_are_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, etc) = old_install(dir.path());
+        fs::create_dir_all(data.join("logs")).unwrap();
+        fs::write(data.join("ruelle.db"), b"notes and places").unwrap();
+        let pkg = build_package(dir.path(), GOOD);
+        assert_eq!(apply_package(&pkg, &data, &etc).unwrap(), 4);
+        let rollback = update_dir(&data).join("rollback");
+        assert!(rollback.join("installed").is_file());
+        assert!(!rollback.join("prepared").exists());
+        assert_eq!(
+            fs::read(rollback.join("data/bin/ruelle-shell")).unwrap(),
+            b"shell v1"
+        );
+        let files = fs::read_to_string(rollback.join("files")).unwrap();
+        assert!(files.contains("data/bin/ruelle-shell"));
+        assert!(files.contains("etc/udev/rules.d/99-ruelle-os.rules"));
+        // A daemon restart while the update waits for its health check must
+        // not roll the new files back and must clean stray staging files.
+        let staged = update_dir(&data).join("staged");
+        fs::create_dir_all(staged.join("data")).unwrap();
+        fs::write(staged.join("data/junk"), b"x").unwrap();
+        fs::write(update_dir(&data).join("KoboRoot.tgz.part"), b"x").unwrap();
+        fs::write(update_dir(&data).join("KoboRoot.tgz"), b"leftover").unwrap();
+        recover_interrupted_update(&data, &etc).unwrap();
+        assert_eq!(
+            fs::read(data.join("bin/ruelle-shell")).unwrap(),
+            b"shell v2"
+        );
+        assert_eq!(
+            fs::read(data.join("ruelle.db")).unwrap(),
+            b"notes and places"
+        );
+        assert!(rollback.join("installed").is_file());
+        assert!(!staged.exists());
+        assert!(!update_dir(&data).join("KoboRoot.tgz.part").exists());
+        assert!(!update_dir(&data).join("KoboRoot.tgz").exists());
+    }
+
+    #[test]
+    fn rollback_keeps_reader_data_and_an_older_binary_can_open_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, etc) = old_install(dir.path());
+        let store = ruelle_core::store::RuelleStore::open(data.join("ruelle.db")).unwrap();
+        let book = ruelle_core::store::StoredBook {
+            id: "book-1".into(),
+            title: "Kept Book".into(),
+            author: "Author".into(),
+            format: "epub".into(),
+            file_path: None,
+            file_sha256: String::new(),
+            file_size: 0,
+            cover_sha256: None,
+            shelf_tags: vec![],
+            reading_status: "reading".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+            deleted: false,
+            work_id: None,
+            has_file: true,
+        };
+        store.upsert_book(&book).unwrap();
+        store.set_kv("device_name", "Kobo Test").unwrap();
+        drop(store);
+
+        let pkg = build_package(dir.path(), GOOD);
+        assert_eq!(apply_package(&pkg, &data, &etc).unwrap(), 4);
+        // Simulate rollback by restoring the backed-up files, leaving data.
+        let rollback = update_dir(&data).join("rollback");
+        for line in fs::read_to_string(rollback.join("files")).unwrap().lines() {
+            let (kind, rel) = line.split_once('/').unwrap();
+            let live = match kind {
+                "data" => data.join(rel),
+                "etc" => etc.join(rel),
+                _ => continue,
+            };
+            let backup = rollback.join(kind).join(rel);
+            if backup.is_file() {
+                fs::copy(&backup, &live).unwrap();
+            }
+        }
+        assert_eq!(
+            fs::read(data.join("bin/ruelle-shell")).unwrap(),
+            b"shell v1"
+        );
+        let reopened = ruelle_core::store::RuelleStore::open(data.join("ruelle.db")).unwrap();
+        assert_eq!(
+            reopened.get_book("book-1").unwrap().unwrap().title,
+            "Kept Book"
+        );
+        assert_eq!(
+            reopened.get_kv("device_name").unwrap().as_deref(),
+            Some("Kobo Test")
+        );
     }
 }

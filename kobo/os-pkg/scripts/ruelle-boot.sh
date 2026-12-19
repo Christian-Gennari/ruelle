@@ -68,6 +68,9 @@ NICKEL_FIFO="${RUELLE_NICKEL_FIFO:-/tmp/nickel-hardware-status}"
 RELAUNCH_FILE="${RUELLE_RELAUNCH_FILE:-/tmp/ruelle-relaunch}"
 # Carried across exec of a freshly installed shim to bound relaunch loops.
 RELAUNCH_COUNT="${RUELLE_RELAUNCH_COUNT:-0}"
+UPDATE_DIR="${RUELLE_UPDATE_DIR:-$RUELLE_DIR/update}"
+ROLLBACK_DIR="$UPDATE_DIR/rollback"
+ETC_DIR="${RUELLE_ETC_DIR:-/etc}"
 
 ENABLED_FILE="$RUELLE_DIR/enabled"
 REVERT_FILE="$RUELLE_DIR/revert"
@@ -209,6 +212,83 @@ flush_logs_to_onboard() {
   if [ "$RUN_LOG_DIR" != "$LOG_DIR" ] && [ -d "$LOG_DIR" ]; then
     cp -f "$RUN_LOG_DIR"/*.log "$LOG_DIR/" 2>/dev/null || true
   fi
+}
+
+# A new shell that runs long enough is healthy: drop the pending update backup.
+commit_pending_update() {
+  [ -f "$ROLLBACK_DIR/installed" ] || return 0
+  rm -f "$ROLLBACK_DIR/prepared" 2>/dev/null || true
+  rm -f "$ROLLBACK_DIR/installed" 2>/dev/null || true
+  sync 2>/dev/null || true
+  rm -rf "$ROLLBACK_DIR" 2>/dev/null || true
+  sync 2>/dev/null || true
+  return 0
+}
+
+# Restore the files of the previous version if the new one keeps crashing at
+# start. The backups stay until every copy succeeded, so a power loss repeats.
+rollback_pending_update() {
+  [ -f "$ROLLBACK_DIR/installed" ] || return 1
+  [ -f "$ROLLBACK_DIR/files" ] || return 1
+  _rb_ok=1
+  while IFS= read -r _rb_entry; do
+    [ -n "$_rb_entry" ] || continue
+    _rb_kind="${_rb_entry%%/*}"
+    _rb_rel="${_rb_entry#*/}"
+    case "$_rb_kind" in
+      data|etc) ;;
+      *) continue ;;
+    esac
+    case "$_rb_rel" in
+      ''|/*|..|../*|*/..|*/../*) continue ;;
+    esac
+    case "$_rb_kind" in
+      data)
+        _rb_live="$RUELLE_DIR/$_rb_rel"
+        _rb_mode=0755
+        ;;
+      etc)
+        _rb_live="$ETC_DIR/$_rb_rel"
+        _rb_mode=0644
+        ;;
+    esac
+    _rb_backup="$ROLLBACK_DIR/$_rb_kind/$_rb_rel"
+    if [ -f "$_rb_backup" ]; then
+      _rb_parent="${_rb_live%/*}"
+      [ -d "$_rb_parent" ] || mkdir -p "$_rb_parent" 2>/dev/null || true
+      if ! cp -f "$_rb_backup" "$_rb_live" 2>/dev/null; then
+        _rb_ok=0
+        break
+      fi
+      chmod "$_rb_mode" "$_rb_live" 2>/dev/null || true
+    else
+      rm -f "$_rb_live" 2>/dev/null || true
+    fi
+  done < "$ROLLBACK_DIR/files"
+  if [ "$_rb_ok" -ne 1 ]; then
+    return 1
+  fi
+  sync 2>/dev/null || true
+  rm -f "$ROLLBACK_DIR/prepared" 2>/dev/null || true
+  rm -f "$ROLLBACK_DIR/installed" 2>/dev/null || true
+  sync 2>/dev/null || true
+  rm -rf "$ROLLBACK_DIR" 2>/dev/null || true
+  sync 2>/dev/null || true
+  return 0
+}
+
+relaunch_previous_ruelle() {
+  cleanup_daemon
+  sync
+  _rp_shim="$SCRIPTS_DIR/ruelle-boot.sh"
+  if [ -f "$_rp_shim" ]; then
+    echo "$(date) starting the previous Ruelle after update rollback" >> "$RUN_LOG_DIR/shell.log"
+    trim_logs
+    flush_logs_to_onboard
+    export RUELLE_RELAUNCH_COUNT=0
+    exec /bin/sh "$_rp_shim"
+  fi
+  return 1
 }
 
 # Persist only the small crash-log write, not unrelated log traffic.
@@ -377,6 +457,7 @@ watch_shell() {
       if [ -x "$RUN_SCRIPTS_DIR/boot-count.sh" ]; then
         "$RUN_SCRIPTS_DIR/boot-count.sh" reset >> "$RUN_LOG_DIR/shell.log" 2>&1 || true
       fi
+      commit_pending_update
     fi
 
     _ws_raw=0
@@ -481,6 +562,18 @@ record_crash_and_check() {
   fi
 
   if [ "$_rc_count" -ge "$CRASH_LIMIT" ]; then
+    # A pending in-app update gets one rollback to the previous version before
+    # falling back to stock Nickel.
+    if [ -f "$ROLLBACK_DIR/installed" ] && rollback_pending_update; then
+      rm -f "$CRASH_LOG" 2>/dev/null || true
+      MEM_LOADED=0
+      MEM_CRASH_MONO=""
+      echo "$(date) rolled back the last update after $_rc_count failed starts" >> "$RUN_LOG_DIR/shell.log" 2>/dev/null || true
+      trim_logs
+      flush_logs_to_onboard
+      sync 2>/dev/null || true
+      return 2
+    fi
     rm -f "$ENABLED_FILE" 2>/dev/null || true
     echo "auto-reverted after $_rc_count crashes within ${CRASH_WINDOW}s at $_rc_now_mono" > "$CRASH_REVERT" 2>/dev/null || true
     trim_logs
@@ -532,6 +625,12 @@ start_daemon
 # only wakes for the watchdog.
 while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   if [ ! -x "$RUN_BIN_DIR/ruelle-shell" ]; then
+    if [ -f "$ROLLBACK_DIR/installed" ] && rollback_pending_update; then
+      relaunch_previous_ruelle || {
+        revert_to_nickel "previous Ruelle missing after update rollback"
+        break
+      }
+    fi
     revert_to_nickel "ruelle-shell missing; reverting to stock Nickel"
     break
   fi
@@ -564,12 +663,21 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   # Clean exit (e.g. user tapped Return to Kobo Nickel)
   if [ "$status" -eq 0 ]; then
     if [ ! -f "$ENABLED_FILE" ] || [ -f "$REVERT_FILE" ]; then
+      commit_pending_update
       rm -f "$ENABLED_FILE" "$REVERT_FILE" 2>/dev/null || true
       break
     fi
     # Clean exit without revert requested -> count it in the crash loop guard.
     echo "$(date) ruelle-shell exited 0 without clearing enabled; counting as restart" >> "$RUN_LOG_DIR/shell.log"
-    if ! record_crash_and_check; then
+    record_crash_and_check
+    crash_rc=$?
+    if [ "$crash_rc" -eq 2 ]; then
+      relaunch_previous_ruelle || {
+        revert_to_nickel "previous Ruelle missing after update rollback"
+        break
+      }
+    fi
+    if [ "$crash_rc" -ne 0 ]; then
       break
     fi
     sleep "$CRASH_PAUSE"
@@ -627,7 +735,15 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   fi
 
   # Non-zero exit -> evaluate crash-loop guard
-  if ! record_crash_and_check; then
+  record_crash_and_check
+  crash_rc=$?
+  if [ "$crash_rc" -eq 2 ]; then
+    relaunch_previous_ruelle || {
+      revert_to_nickel "previous Ruelle missing after update rollback"
+      break
+    }
+  fi
+  if [ "$crash_rc" -ne 0 ]; then
     break
   fi
   sleep "$CRASH_PAUSE"

@@ -126,6 +126,20 @@ fn install_hook_inserts_before_nickel_once_and_uninstall_restores_stock_rcs() {
     let stock_rcs = "#!/bin/sh\nmount -a\n/usr/local/Kobo/nickel -platform kobo &\n";
     fs::write(&rcs, stock_rcs).unwrap();
     fs::set_permissions(&rcs, fs::Permissions::from_mode(0o755)).unwrap();
+    let ruelle_dir = dir.path().join("ruelle");
+    fs::create_dir_all(ruelle_dir.join("scripts")).unwrap();
+    fs::create_dir_all(ruelle_dir.join("bin")).unwrap();
+    fs::write(
+        ruelle_dir.join("scripts/ruelle-boot.sh"),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .unwrap();
+    fs::write(ruelle_dir.join("bin/ruelle-shell"), "#!/bin/sh\n").unwrap();
+    fs::write(ruelle_dir.join("bin/ruelled"), "#!/bin/sh\n").unwrap();
+    let version = dir.path().join("version");
+    fs::write(&version, "N365,4.9,00000000-0000-0000-0000-000000000391\n").unwrap();
+    let config = dir.path().join("kobo_config.sh");
+    fs::write(&config, "PRODUCT=spaBW\n").unwrap();
 
     let install_script = repo_root().join("kobo/os-pkg/scripts/install-hook.sh");
     let uninstall_script = repo_root().join("kobo/os-pkg/scripts/uninstall.sh");
@@ -135,6 +149,9 @@ fn install_hook_inserts_before_nickel_once_and_uninstall_restores_stock_rcs() {
         let st = Command::new("sh")
             .arg(&install_script)
             .env("RUELLE_RCS_PATH", &rcs)
+            .env("RUELLE_DIR", &ruelle_dir)
+            .env("RUELLE_KOBO_VERSION_FILE", &version)
+            .env("RUELLE_KOBO_CONFIG_FILE", &config)
             .status()
             .unwrap();
         assert!(st.success());
@@ -155,6 +172,7 @@ fn install_hook_inserts_before_nickel_once_and_uninstall_restores_stock_rcs() {
         .arg(&uninstall_script)
         .env("RUELLE_DIR", dir.path().join("ruelle"))
         .env("RUELLE_RCS_PATH", &rcs)
+        .env("RUELLE_UDEV_RULE", dir.path().join("99-ruelle-os.rules"))
         .status()
         .unwrap();
     assert!(st.success());
@@ -1535,4 +1553,149 @@ fn boot_crash_guard_counts_in_memory_when_crash_log_cannot_be_written() {
             );
         }
     }
+}
+
+#[test]
+fn boot_shim_rolls_back_a_crashing_update_to_the_previous_version() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let d = fx.dir.path();
+        let runs = d.join("runs.log");
+        let etc = d.join("etc");
+        fs::create_dir_all(etc.join("udev/rules.d")).unwrap();
+        fs::write(etc.join("udev/rules.d/99-ruelle-os.rules"), "rule v2").unwrap();
+
+        let shim = repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh");
+        fs::copy(&shim, fx.scripts_dir.join("ruelle-boot.sh")).unwrap();
+        fs::set_permissions(
+            fx.scripts_dir.join("ruelle-boot.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let rollback = fx.ruelle_dir.join("update/rollback");
+        fs::create_dir_all(rollback.join("data/bin")).unwrap();
+        fs::create_dir_all(rollback.join("etc/udev/rules.d")).unwrap();
+        write_executable(
+            &rollback.join("data/bin/ruelle-shell"),
+            &format!(
+                "#!/bin/sh\necho old >> \"{}\"\nrm -f \"$RUELLE_DIR/enabled\"\nexit 0\n",
+                runs.display()
+            ),
+        );
+        fs::write(
+            rollback.join("etc/udev/rules.d/99-ruelle-os.rules"),
+            "rule v1",
+        )
+        .unwrap();
+        fs::write(
+            rollback.join("files"),
+            "data/bin/ruelle-shell\netc/udev/rules.d/99-ruelle-os.rules\ndata/scripts/added.sh\n",
+        )
+        .unwrap();
+        fs::write(rollback.join("installed"), "1\n").unwrap();
+
+        fx.write_shell(&format!(
+            "#!/bin/sh\necho new >> \"{}\"\nexit 42\n",
+            runs.display()
+        ));
+        fs::create_dir_all(fx.ruelle_dir.join("scripts")).unwrap();
+        fs::write(fx.ruelle_dir.join("scripts/added.sh"), "new file\n").unwrap();
+        fs::write(fx.ruelle_dir.join("ruelle.db"), "notes and places\n").unwrap();
+
+        let mut cmd = fx.command(shell);
+        cmd.env("RUELLE_CRASH_LIMIT", "2")
+            .env("RUELLE_CRASH_WINDOW", "600")
+            .env("RUELLE_CRASH_PAUSE", "0")
+            .env("RUELLE_ETC_DIR", &etc);
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap(),
+            "new\nnew\nold\n",
+            "{shell:?}: the previous version must start after the rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(etc.join("udev/rules.d/99-ruelle-os.rules")).unwrap(),
+            "rule v1",
+            "{shell:?}"
+        );
+        assert!(
+            !fx.ruelle_dir.join("scripts/added.sh").exists(),
+            "{shell:?}: files added by the new version must be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.ruelle_dir.join("ruelle.db")).unwrap(),
+            "notes and places\n",
+            "{shell:?}: reader data must stay"
+        );
+        assert!(!rollback.exists(), "{shell:?}: rollback leftovers");
+        assert!(!fx.ruelle_dir.join("enabled").exists(), "{shell:?}");
+        assert!(!fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+        assert!(!fx.ruelle_dir.join("crash-log").exists(), "{shell:?}");
+        let log = fs::read_to_string(fx.ruelle_dir.join("logs/shell.log")).unwrap();
+        assert!(
+            log.contains("rolled back the last update after 2 failed starts"),
+            "{shell:?}: {log}"
+        );
+        assert!(
+            log.contains("starting the previous Ruelle after update rollback"),
+            "{shell:?}: {log}"
+        );
+    }
+}
+
+#[test]
+fn boot_shim_commits_a_pending_update_after_the_new_shell_starts_well() {
+    let fx = SuperFixture::new();
+    let d = fx.dir.path();
+    let runs = d.join("runs.log");
+    let shim = repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh");
+    fs::copy(&shim, fx.scripts_dir.join("ruelle-boot.sh")).unwrap();
+    fs::set_permissions(
+        fx.scripts_dir.join("ruelle-boot.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let rollback = fx.ruelle_dir.join("update/rollback");
+    fs::create_dir_all(rollback.join("data/bin")).unwrap();
+    write_executable(
+        &rollback.join("data/bin/ruelle-shell"),
+        &format!(
+            "#!/bin/sh\necho old >> \"{}\"\nrm -f \"$RUELLE_DIR/enabled\"\nexit 0\n",
+            runs.display()
+        ),
+    );
+    fs::write(rollback.join("files"), "data/bin/ruelle-shell\n").unwrap();
+    fs::write(rollback.join("installed"), "1\n").unwrap();
+
+    fx.write_shell(&format!(
+        "#!/bin/sh\nsleep 2\necho new > \"{}\"\nrm -f \"$RUELLE_DIR/enabled\"\nexit 0\n",
+        runs.display()
+    ));
+
+    let shell = ShellSpec {
+        program: "/bin/sh",
+        args: &[],
+    };
+    let mut cmd = fx.command(shell);
+    cmd.env("RUELLE_GOOD_START_SECS", "1")
+        .env("RUELLE_WATCHDOG_INTERVAL", "1")
+        .env("RUELLE_STARTUP_GRACE", "30");
+    let status = run_with_timeout(cmd, Duration::from_secs(15));
+    assert!(status.success());
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "new\n");
+    assert!(
+        !rollback.exists(),
+        "a healthy new shell must remove the update backup"
+    );
+    assert!(
+        fs::read_to_string(fx.ruelle_dir.join("bin/ruelle-shell"))
+            .unwrap()
+            .contains("sleep 2"),
+        "the new shell must not be rolled back"
+    );
+    assert!(!fx.ruelle_dir.join("enabled").exists());
+    assert!(!fx.ruelle_dir.join("crash-revert").exists());
 }
