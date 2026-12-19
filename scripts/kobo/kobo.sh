@@ -89,7 +89,7 @@ case "$cmd" in
         "$HERE/kobo.sh" tap 800 700
         sleep 2
         "$HERE/screenshot.sh" "$REPO_ROOT/out/kobo/02-after-tap.png"
-        "$HERE/kobo.sh" key page-next
+        "$HERE/kobo.sh" tap 1000 700
         sleep 2
         "$HERE/screenshot.sh" "$REPO_ROOT/out/kobo/03-next-page.png"
         ;;

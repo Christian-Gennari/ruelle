@@ -1,14 +1,16 @@
 //! `ruelle-hil-tool`: self-contained ARMv7 hardware-in-the-loop utility for
 //! real Kobo devices — captures `/dev/fb0` straight to PNG and injects touch,
-//! swipe, long-press, and hardware key events via `/dev/uinput`.
+//! swipe, long-press, and hardware key events through the real input
+//! devices.
 
 mod dhcp;
 
 use ruelle_platform::kobo::detect::detect;
 use ruelle_platform::kobo::epdc::{FbFixScreeninfo, FbVarScreeninfo, PixelFormat};
 use ruelle_platform::kobo::input::{
-    RawEvdevEvent, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID, BTN_TOUCH, EV_ABS,
-    EV_KEY, EV_SYN, KEY_F23, KEY_F24, KEY_POWER, KEY_SLEEP, KEY_WAKEUP, SYN_REPORT,
+    touch_range, RawEvdevEvent, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID,
+    BTN_TOUCH, EV_ABS, EV_KEY, EV_SYN, KEY_F23, KEY_F24, KEY_POWER, KEY_SLEEP, KEY_WAKEUP,
+    SYN_REPORT,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -19,44 +21,6 @@ use std::time::Duration;
 
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
 const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
-
-// Linux uinput ioctl constants (architecture-independent on Linux ARMv7/x86_64)
-const UI_DEV_CREATE: libc::c_ulong = 0x5501;
-const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
-const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
-const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
-const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567;
-
-#[repr(C)]
-struct UinputUserDev {
-    name: [u8; 80],
-    id_bustype: u16,
-    id_vendor: u16,
-    id_product: u16,
-    id_version: u16,
-    ff_effects_max: u32,
-    absmax: [i32; 64],
-    absmin: [i32; 64],
-    absfuzz: [i32; 64],
-    absflat: [i32; 64],
-}
-
-impl Default for UinputUserDev {
-    fn default() -> Self {
-        Self {
-            name: [0; 80],
-            id_bustype: 0x06, // BUS_VIRTUAL
-            id_vendor: 0x1234,
-            id_product: 0x5678,
-            id_version: 1,
-            ff_effects_max: 0,
-            absmax: [0; 64],
-            absmin: [0; 64],
-            absfuzz: [0; 64],
-            absflat: [0; 64],
-        }
-    }
-}
 
 /// Decode raw Linux framebuffer bytes (Gray8, RGB565, or BGRA32) into RGBA8888.
 pub fn decode_fb_to_rgba(
@@ -281,51 +245,27 @@ fn capture_framebuffer(fb_path: &str, out_path: &Path) -> Result<(), String> {
     write_png(out_path, vinfo.xres, vinfo.yres, &rgba)
 }
 
-fn emit_uinput_events(events: &[RawEvdevEvent], step_delay_ms: u64) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open("/dev/uinput")
-        .map_err(|e| format!("open /dev/uinput: {e}"))?;
-    let fd = file.as_raw_fd();
+/// Opens the first input device that `wanted` accepts.
+fn open_input(wanted: impl Fn(&File) -> bool) -> Option<File> {
+    (0..8).find_map(|i| {
+        let path = format!("/dev/input/event{i}");
+        let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+        wanted(&file).then_some(file)
+    })
+}
 
-    unsafe {
-        libc::ioctl(fd, UI_SET_EVBIT as _, EV_SYN as libc::c_int);
-        libc::ioctl(fd, UI_SET_EVBIT as _, EV_KEY as libc::c_int);
-        libc::ioctl(fd, UI_SET_EVBIT as _, EV_ABS as libc::c_int);
-        for key in [
-            BTN_TOUCH, KEY_F23, KEY_F24, KEY_POWER, KEY_SLEEP, KEY_WAKEUP,
-        ] {
-            libc::ioctl(fd, UI_SET_KEYBIT as _, key as libc::c_int);
-        }
-        for abs in [ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID] {
-            libc::ioctl(fd, UI_SET_ABSBIT as _, abs as libc::c_int);
-        }
-    }
+fn has_key(file: &File, code: u16) -> bool {
+    // EVIOCGBIT(EV_KEY, 96)
+    const EVIOCGBIT_KEY: libc::c_ulong = 0x8060_4521;
+    let mut bits = [0u8; 96];
+    // SAFETY: the ioctl writes at most the 96 bytes its number names.
+    let ret = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGBIT_KEY as _, bits.as_mut_ptr()) };
+    ret >= 0 && bits[code as usize / 8] & (1 << (code % 8)) != 0
+}
 
-    let mut udev = UinputUserDev::default();
-    let label = b"ruelle-hil-uinput";
-    udev.name[..label.len()].copy_from_slice(label);
-    udev.absmax[ABS_MT_POSITION_X as usize] = 2048;
-    udev.absmax[ABS_MT_POSITION_Y as usize] = 2048;
-    udev.absmax[ABS_MT_TRACKING_ID as usize] = 65535;
-
-    let udev_bytes = unsafe {
-        std::slice::from_raw_parts(
-            (&udev as *const UinputUserDev) as *const u8,
-            std::mem::size_of::<UinputUserDev>(),
-        )
-    };
-    file.write_all(udev_bytes).map_err(|e| e.to_string())?;
-    unsafe {
-        if libc::ioctl(fd, UI_DEV_CREATE as _) < 0 {
-            return Err(format!(
-                "UI_DEV_CREATE failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-    }
-    thread::sleep(Duration::from_millis(80));
-
+/// Writes events into a real input device. A new virtual device would not
+/// work: Ruelle and Nickel only listen to the devices present when they start.
+fn emit(mut file: File, events: &[RawEvdevEvent], step_delay_ms: u64) -> Result<(), String> {
     for ev in events {
         let mut raw_ev: libc::input_event = unsafe { std::mem::zeroed() };
         raw_ev.type_ = ev.ev_type;
@@ -342,11 +282,30 @@ fn emit_uinput_events(events: &[RawEvdevEvent], step_delay_ms: u64) -> Result<()
             thread::sleep(Duration::from_millis(step_delay_ms));
         }
     }
-
-    unsafe {
-        let _ = libc::ioctl(fd, UI_DEV_DESTROY as _);
-    }
     Ok(())
+}
+
+/// Sends touch events with screen coordinates to the touchscreen.
+fn emit_touch(events: &[RawEvdevEvent], step_delay_ms: u64) -> Result<(), String> {
+    let info = detect().ok_or("no Kobo hardware detected")?;
+    let file = open_input(|f| touch_range(f).is_some()).ok_or("no touchscreen found")?;
+    let mut transform = info.touch_transform;
+    (transform.raw_max_x, transform.raw_max_y) = touch_range(&file).ok_or("no touch range")?;
+    let mut raw = events.to_vec();
+    for pair in 1..raw.len() {
+        let (x, y) = (raw[pair - 1], raw[pair]);
+        if x.code == ABS_MT_POSITION_X && y.code == ABS_MT_POSITION_Y {
+            (raw[pair - 1].value, raw[pair].value) =
+                transform.unmap_point(x.value, y.value, info.display.width, info.display.height);
+        }
+    }
+    emit(file, &raw, step_delay_ms)
+}
+
+fn emit_key(name: &str, code: u16, events: &[RawEvdevEvent]) -> Result<(), String> {
+    let file =
+        open_input(|f| has_key(f, code)).ok_or_else(|| format!("this Kobo has no {name} key"))?;
+    emit(file, events, 40)
 }
 
 fn main() -> Result<(), String> {
@@ -392,7 +351,7 @@ fn main() -> Result<(), String> {
                 .ok_or("usage: tap <x> <y>")?
                 .parse()
                 .map_err(|_| "invalid y")?;
-            emit_uinput_events(&build_tap_events(x, y), 30)
+            emit_touch(&build_tap_events(x, y), 30)
         }
         "long-press" => {
             let x: i32 = args
@@ -406,7 +365,7 @@ fn main() -> Result<(), String> {
                 .parse()
                 .map_err(|_| "invalid y")?;
             let ms: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(700);
-            emit_uinput_events(&build_tap_events(x, y), ms)
+            emit_touch(&build_tap_events(x, y), ms)
         }
         "swipe" => {
             let x1: i32 = args
@@ -429,7 +388,7 @@ fn main() -> Result<(), String> {
                 .ok_or("usage: swipe <x1> <y1> <x2> <y2>")?
                 .parse()
                 .map_err(|_| "y2")?;
-            emit_uinput_events(&build_swipe_events(x1, y1, x2, y2, 8), 25)
+            emit_touch(&build_swipe_events(x1, y1, x2, y2, 8), 25)
         }
         "key" => {
             let name = args
@@ -458,7 +417,7 @@ fn main() -> Result<(), String> {
                     value: 0,
                 },
             ];
-            emit_uinput_events(&evs, 40)
+            emit_key(name, code, &evs)
         }
         "dhcp-serve" => {
             let usage = "usage: dhcp-serve <interface> <own-ip> <client-ip>";
@@ -495,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn generates_valid_uinput_tap_and_swipe_sequences() {
+    fn generates_valid_tap_and_swipe_sequences() {
         let tap = build_tap_events(500, 700);
         assert_eq!(tap.len(), 8);
         assert_eq!(tap[0].code, ABS_MT_TRACKING_ID);

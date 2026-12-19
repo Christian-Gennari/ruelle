@@ -74,6 +74,35 @@ impl TouchTransform {
             sy.clamp(0, screen_h.saturating_sub(1) as i32),
         )
     }
+
+    /// The raw touchscreen coordinates that `map_point` maps to screen `(x, y)`.
+    pub fn unmap_point(self, x: i32, y: i32, screen_w: u32, screen_h: u32) -> (i32, i32) {
+        let sx = if self.mirror_x {
+            screen_w as i32 - 1 - x
+        } else {
+            x
+        };
+        let sy = if self.mirror_y {
+            screen_h as i32 - 1 - y
+        } else {
+            y
+        };
+        let (max_x, max_y) = if self.swap_xy {
+            (self.raw_max_y, self.raw_max_x)
+        } else {
+            (self.raw_max_x, self.raw_max_y)
+        };
+        // Round up, because `map_point` rounds down.
+        let raw = |v: i32, max: u32, size: u32| {
+            (v.max(0) as u64 * max as u64).div_ceil(size.max(1) as u64) as i32
+        };
+        let (rx, ry) = (raw(sx, max_x, screen_w), raw(sy, max_y, screen_h));
+        if self.swap_xy {
+            (ry, rx)
+        } else {
+            (rx, ry)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

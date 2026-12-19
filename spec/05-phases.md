@@ -52,7 +52,7 @@ Each work package (WP) is one branch and one PR. A WP is done only when its
 
 ### WP5 · Kobo Dev Agent & Live HIL Harness (`kobo/dev-agent`)
 - Reversible `KoboRoot.tgz` dev bundle with key-only Dropbear SSH (Wi-Fi /
-  Tailscale / USBNet), framebuffer screenshot capture, and `uinput` gesture
+  Tailscale / USBNet), framebuffer screenshot capture, and touch gesture
   injector.
 - `make kobo-deploy`, `make kobo-shot`, and `make kobo-logs` workflows.
 - **Gate:** Single command cross-compiles, deploys to physical Kobo, turns
