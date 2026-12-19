@@ -2635,6 +2635,21 @@ fn page_start_keys(pages: &[RenderedPage]) -> Vec<(usize, usize, usize)> {
     keys
 }
 
+/// `normalize_for_match(p).contains(key)` without allocating when `p` is
+/// plain single-spaced printable ASCII (where normalization is the identity).
+fn paragraph_contains(p: &str, key: &str) -> bool {
+    let bytes = p.as_bytes();
+    let plain = !bytes.is_empty()
+        && bytes[0] != b' '
+        && bytes[bytes.len() - 1] != b' '
+        && bytes.iter().all(|&b| b == b' ' || b.is_ascii_graphic());
+    let single_spaced = plain && !bytes.windows(2).any(|pair| pair == b"  ");
+    if single_spaced {
+        return p.contains(key);
+    }
+    normalize_for_match(p).contains(key)
+}
+
 /// Fold the differences between Nostos' stored selection and the text Ruelle
 /// extracts: curly quotes, dashes, soft hyphens and runs of whitespace.
 fn normalize_for_match(s: &str) -> String {
@@ -2691,23 +2706,39 @@ fn resolve_highlight_position(
     if key.chars().count() < 4 {
         return fallback;
     }
-    // The locator already names a paragraph: if the passage is there it has
-    // distance 0 and no other match can beat it, so skip scanning the book.
-    if book
+    // The locator already names a chapter and paragraph. Any match in that
+    // chapter beats one in another chapter, so look outward from the locator
+    // paragraph (nearer first, then lower index for ties) and stop at the
+    // first match. Most CFIs are exact or off by one paragraph, avoiding a
+    // full-book scan per highlight.
+    if let Some(ch) = book
         .document
         .chapters
         .iter()
         .find(|c| c.index == fallback.0)
-        .and_then(|c| c.paragraphs.get(fallback.1))
-        .is_some_and(|p| normalize_for_match(p).contains(&key))
     {
-        return fallback;
+        if ch.paragraphs.len() < 100_000 && fallback.1 < ch.paragraphs.len() {
+            let max_delta = fallback.1.max(ch.paragraphs.len() - 1 - fallback.1);
+            for delta in 0..=max_delta {
+                if let Some(idx) = fallback.1.checked_sub(delta) {
+                    if paragraph_contains(&ch.paragraphs[idx], &key) {
+                        return (fallback.0, idx);
+                    }
+                }
+                if delta > 0 {
+                    let idx = fallback.1 + delta;
+                    if idx < ch.paragraphs.len() && paragraph_contains(&ch.paragraphs[idx], &key) {
+                        return (fallback.0, idx);
+                    }
+                }
+            }
+        }
     }
     // Several matches (a repeated phrase): prefer the one nearest the locator.
     let mut best: Option<(usize, usize)> = None;
     for ch in book.document.chapters.iter() {
         for (pi, p) in ch.paragraphs.iter().enumerate() {
-            if normalize_for_match(p).contains(&key) {
+            if paragraph_contains(p, &key) {
                 let cand = (ch.index, pi);
                 let dist = |c: (usize, usize)| {
                     c.0.abs_diff(fallback.0) * 100_000 + c.1.abs_diff(fallback.1)
