@@ -131,13 +131,15 @@ fn many_per_page_full_range_cmaps_stay_within_memory_and_time_limits() {
     let elapsed = start.elapsed();
     let growth_mb = vm_hwm_kb().saturating_sub(before_kb) as f64 / 1024.0;
 
-    assert_eq!(doc.chapters.len(), PAGES);
-    for (index, chapter) in doc.chapters.iter().enumerate() {
-        let text = chapter.paragraphs.join(" ");
+    // Consecutive PDF pages flow in one chapter unless an outline/heading
+    // starts a new one; every page's words are still present.
+    for page in 1..=PAGES {
+        let needle = format!("Hello page {page}.");
         assert!(
-            text.contains(&format!("Hello page {}.", index + 1)),
-            "page {}: {text}",
-            index + 1
+            doc.chapters
+                .iter()
+                .any(|c| c.paragraphs.iter().any(|p| p.contains(&needle))),
+            "page {page} missing"
         );
     }
     assert!(

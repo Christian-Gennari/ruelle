@@ -1,0 +1,278 @@
+use lopdf::content::{Content, Operation};
+use lopdf::{dictionary, Document, Object, Stream};
+use ruelle_core::reader::Typeface;
+use ruelle_core::{AppState, PdfViewMode, PdfZoom, Screen};
+use ruelle_platform::{
+    DeviceProfile, Display, DisplaySpec, HardwareButton, InputEvent, Rect, RefreshMode,
+};
+use ruelle_shell::{Action, FontPack, Shell};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+struct TestDisplay {
+    spec: DisplaySpec,
+    pixels: Vec<u8>,
+    flushes: Vec<RefreshMode>,
+}
+
+impl TestDisplay {
+    fn new(profile: DeviceProfile) -> Self {
+        let spec = profile.spec();
+        Self {
+            spec,
+            pixels: vec![255; (spec.width * spec.height * 4) as usize],
+            flushes: Vec::new(),
+        }
+    }
+}
+
+impl Display for TestDisplay {
+    fn spec(&self) -> DisplaySpec {
+        self.spec
+    }
+    fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+    fn flush(&mut self, _rect: Rect, mode: RefreshMode) {
+        self.flushes.push(mode);
+    }
+}
+
+fn text_pdf(path: &Path) {
+    let mut doc = Document::with_version("1.5");
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    for page in 1..=2 {
+        let mut ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 14.into()]),
+        ];
+        for line in 0..26 {
+            ops.push(Operation::new(
+                "Tm",
+                vec![
+                    1.into(),
+                    0.into(),
+                    0.into(),
+                    1.into(),
+                    40.into(),
+                    (800 - line * 26).into(),
+                ],
+            ));
+            ops.push(Operation::new(
+                "Tj",
+                vec![Object::string_literal(format!(
+                    "Page {page} line {line}: Ruelle page view renders this line with real PDF layout and text."
+                ))],
+            ));
+        }
+        ops.push(Operation::new("ET", vec![]));
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            Content { operations: ops }.encode().unwrap(),
+        ));
+        let resources = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.0.into(), 595.into(), 900.into()],
+        });
+        kids.push(page_id.into());
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => 2,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(path).unwrap();
+}
+
+fn state_with_pdf(dir: &Path, pdf: &Path) -> AppState {
+    let mut state = AppState::open(dir.join("ruelle.db"), 1072, 1448).unwrap();
+    state
+        .store
+        .upsert_book(&ruelle_core::store::StoredBook {
+            id: "b1".into(),
+            title: "PDF Book".into(),
+            author: "Author".into(),
+            format: "pdf".into(),
+            file_path: Some(pdf.to_string_lossy().into_owned()),
+            file_sha256: "sha".into(),
+            file_size: 1,
+            cover_sha256: None,
+            shelf_tags: vec![],
+            reading_status: "reading".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+            deleted: false,
+            work_id: None,
+            has_file: true,
+        })
+        .unwrap();
+    state.reload_from_store().unwrap();
+    state
+}
+
+fn wait_for<F: FnMut(&mut Shell, &mut TestDisplay) -> bool>(
+    shell: &mut Shell,
+    display: &mut TestDisplay,
+    mut ready: F,
+) {
+    let start = Instant::now();
+    loop {
+        shell.poll_background(display);
+        if ready(shell, display) {
+            return;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            panic!("background work timed out");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("book.pdf");
+    text_pdf(&pdf);
+    let mut shell = Shell::new(
+        state_with_pdf(dir.path(), &pdf),
+        FontPack::load_default().unwrap(),
+    );
+    let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    assert_eq!(shell.state.screen, Screen::Reader);
+    assert!(shell.state.books[0].is_pdf_page_view());
+    assert_eq!(shell.state.books[0].current_page, 0);
+    assert_eq!(shell.state.books[0].total_pages, 2);
+    assert!(shell.hit_center(&Action::NextPage).is_some());
+    let pdf_handle = shell.state.books[0].pdf.clone().unwrap();
+    wait_for(&mut shell, &mut display, |_, _| {
+        let key = pdf_handle.key_for(0, 0, 1072, 1448, PdfZoom::FitPage);
+        pdf_handle.displayed_page().is_some_and(|(k, _)| k == key)
+    });
+
+    // Centre tap opens the reader menu; Display sheet in Page view hides
+    // typography controls and offers View + Zoom.
+    let (cx, cy) = shell.hit_center(&Action::ToggleReaderOverlay).unwrap();
+    shell.handle_input(InputEvent::TouchUp { x: cx, y: cy }, &mut display);
+    assert!(shell.state.reader_overlay_open);
+    shell.apply_action(Action::ToggleTypography, &mut display);
+    assert!(shell.state.typography_sheet_open);
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Text),
+        &mut display,
+    );
+    assert!(shell.state.books[0].pdf_has_text());
+    assert!(shell
+        .hit_center(&Action::SetPdfViewMode(PdfViewMode::Page))
+        .is_some());
+    assert!(shell
+        .hit_center(&Action::SetPdfViewMode(PdfViewMode::Text))
+        .is_some());
+    assert!(shell
+        .hit_center(&Action::SetPdfZoom(PdfZoom::FitPage))
+        .is_some());
+    assert!(shell
+        .hit_center(&Action::SetPdfZoom(PdfZoom::FitWidth))
+        .is_some());
+    assert!(shell.hit_center(&Action::FontLarger).is_none());
+    assert!(shell
+        .hit_center(&Action::SetTypeface(Typeface::Sans))
+        .is_none());
+    assert!(shell.hit_center(&Action::SetLineHeightStop(0)).is_none());
+    assert!(shell.hit_center(&Action::SetMarginStop(0)).is_none());
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
+        &mut display,
+    );
+    assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(false)).is_some());
+
+    // Fit width splits the tall page into overlapping parts; a page turn
+    // advances the part before the page.
+    shell.apply_action(Action::SetPdfZoom(PdfZoom::FitWidth), &mut display);
+    assert_eq!(shell.state.books[0].pdf_zoom, PdfZoom::FitWidth);
+    shell.apply_action(Action::CloseReaderOverlay, &mut display);
+    let parts = pdf_handle.parts_for_page(0, 1072, 1448, PdfZoom::FitWidth);
+    assert!(parts >= 2, "expected parts, got {parts}");
+    shell.apply_action(Action::NextPage, &mut display);
+    assert_eq!(shell.state.books[0].current_page, 0);
+    assert_eq!(shell.state.books[0].pdf_part, 1);
+    let key1 = pdf_handle.key_for(0, 1, 1072, 1448, PdfZoom::FitWidth);
+    wait_for(&mut shell, &mut display, |_, _| {
+        pdf_handle.displayed_page().is_some_and(|(k, _)| k == key1)
+    });
+    shell.apply_action(Action::PrevPage, &mut display);
+    assert_eq!(shell.state.books[0].pdf_part, 0);
+    assert_eq!(shell.state.books[0].current_page, 0);
+}
+
+#[test]
+fn switching_pdf_to_text_loads_background_and_keeps_text_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("book.pdf");
+    text_pdf(&pdf);
+    let mut shell = Shell::new(
+        state_with_pdf(dir.path(), &pdf),
+        FontPack::load_default().unwrap(),
+    );
+    let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    shell.apply_action(Action::NextPage, &mut display);
+    assert_eq!(shell.state.books[0].current_page, 1);
+
+    shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Text), &mut display);
+    assert_eq!(shell.state.books[0].pdf_view_mode, PdfViewMode::Text);
+    wait_for(&mut shell, &mut display, |shell, _| {
+        shell.state.books[0].pdf_text_loaded
+    });
+    let book = &shell.state.books[0];
+    assert!(book.total_pages >= 1);
+    assert!(book.pages[book.current_page]
+        .locator
+        .starts_with("pdf:page:"));
+
+    shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+    shell.apply_action(Action::ToggleTypography, &mut display);
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Text),
+        &mut display,
+    );
+    assert!(shell.hit_center(&Action::FontLarger).is_some());
+    assert!(shell
+        .hit_center(&Action::SetPdfViewMode(PdfViewMode::Page))
+        .is_some());
+    // The Light tab also has the View row in Text view.
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
+        &mut display,
+    );
+    assert!(shell
+        .hit_center(&Action::SetPdfViewMode(PdfViewMode::Page))
+        .is_some());
+    // Switching back keeps the place and restores page view.
+    shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Page), &mut display);
+    assert!(shell.state.books[0].is_pdf_page_view());
+    assert_eq!(shell.state.books[0].current_page, 1);
+    assert_eq!(shell.state.books[0].total_pages, 2);
+    let _ = HardwareButton::PageNext;
+}
