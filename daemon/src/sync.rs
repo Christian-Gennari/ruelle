@@ -714,21 +714,17 @@ impl SyncClient {
                 book_clears.push(b.book_id.clone());
             }
         }
-        if !book_upserts.is_empty() || !book_clears.is_empty() {
-            store.apply_library_sync(&book_upserts, &book_clears, &lib_resp.cursor)?;
-        } else {
-            store.set_kv("library_cursor", &lib_resp.cursor)?;
-        }
+        store.apply_library_sync(&book_upserts, &book_clears, &lib_resp.cursor)?;
         self.check_cancel()?;
         self.set_progress(Some(SYNC_STEP_TOPICS.to_string()));
 
         // 1. Topics & TopicKinds
-        let dirty_topics = store.dirty_topics()?;
+        let dirty_topics = store.dirty_topics_versions()?;
         let topics_pushed = dirty_topics.len();
         let topics_req = TopicsSyncRequest {
             since: store.get_kv("topics_cursor")?,
             kinds_cursor: store.get_kv("kinds_cursor")?,
-            topics_upserted: dirty_topics.iter().map(StoredTopic::to_dto).collect(),
+            topics_upserted: dirty_topics.iter().map(|d| d.row.to_dto()).collect(),
         };
         let topics_resp: TopicsSyncResponse = Self::parse_json(self.request(|agent| {
             agent
@@ -738,18 +734,18 @@ impl SyncClient {
                 .map_err(Box::new)
         })?)?;
 
-        if !topics_resp.topic_kinds.is_empty() {
-            store.upsert_topic_kinds(&topics_resp.topic_kinds)?;
-        }
-
-        // Apply remapped IDs FIRST so annotation_topics point to canonical Nostos UUIDs!
-        for (local_id, canonical_id) in &topics_resp.remapped_ids {
-            store.remap_topic_id(local_id, canonical_id)?;
-        }
-        let mut topics_pulled = 0;
-        for remote_topic in &topics_resp.topics {
-            let existing = store.get_topic(&remote_topic.topic_id)?;
-            let updated = StoredTopic {
+        // Apply remapped IDs FIRST so annotation_topics point to canonical
+        // Nostos UUIDs, then pulled topics, marks and both cursors atomically.
+        let mut remapped_ids: Vec<(String, String)> = topics_resp
+            .remapped_ids
+            .iter()
+            .map(|(local, canonical)| (local.clone(), canonical.clone()))
+            .collect();
+        remapped_ids.sort();
+        let remote_topics: Vec<StoredTopic> = topics_resp
+            .topics
+            .iter()
+            .map(|remote_topic| StoredTopic {
                 topic_id: remote_topic.topic_id.clone(),
                 name: remote_topic.name.clone(),
                 normalized_name: remote_topic.normalized_name.clone(),
@@ -759,45 +755,25 @@ impl SyncClient {
                 updated_at: remote_topic.updated_at.clone(),
                 deleted: remote_topic.deleted,
                 dirty: false,
-            };
-            if existing.as_ref() != Some(&updated) {
-                store.upsert_topic(&updated)?;
-                let same_content = existing.is_some_and(|e| {
-                    e == StoredTopic {
-                        updated_at: e.updated_at.clone(),
-                        dirty: e.dirty,
-                        ..updated
-                    }
-                });
-                if !same_content {
-                    topics_pulled += 1;
-                }
-            }
-        }
-        let pushed_topic_ids: Vec<String> = dirty_topics
-            .iter()
-            .map(|t| {
-                topics_resp
-                    .remapped_ids
-                    .get(&t.topic_id)
-                    .cloned()
-                    .unwrap_or_else(|| t.topic_id.clone())
             })
             .collect();
-        store.mark_topics_synced(&pushed_topic_ids)?;
-        store.set_kv("topics_cursor", &topics_resp.cursor)?;
-        if let Some(ref kc) = topics_resp.kinds_cursor {
-            store.set_kv("kinds_cursor", kc)?;
-        }
+        let topics_pulled = store.apply_topics_sync(
+            &dirty_topics,
+            &topics_resp.topic_kinds,
+            &remapped_ids,
+            &remote_topics,
+            &topics_resp.cursor,
+            topics_resp.kinds_cursor.as_deref(),
+        )?;
         self.check_cancel()?;
         self.set_progress(Some(SYNC_STEP_NOTES.to_string()));
 
         // 2. Highlights, Passages & Margin Notes
-        let dirty_anns = store.dirty_annotations()?;
+        let dirty_anns = store.dirty_annotations_versions()?;
         let anns_pushed = dirty_anns.len();
         let anns_req = AnnotationsSyncRequest {
             since: store.get_kv("annotations_cursor")?,
-            annotations: dirty_anns.iter().map(StoredAnnotation::to_dto).collect(),
+            annotations: dirty_anns.iter().map(|d| d.row.to_dto()).collect(),
         };
         let anns_resp: AnnotationsSyncResponse = Self::parse_json(self.request(|agent| {
             agent
@@ -807,15 +783,10 @@ impl SyncClient {
                 .map_err(Box::new)
         })?)?;
 
-        let mut anns_pulled = 0usize;
-        for dto in &anns_resp.annotations {
-            // Skip annotations for books Nostos no longer lists (hard-deleted or
-            // not shared with this device) instead of failing the whole sync.
-            if store.get_book(&dto.book_id)?.is_none() {
-                continue;
-            }
-            anns_pulled += 1;
-            store.upsert_annotation(&StoredAnnotation {
+        let pulled_anns: Vec<StoredAnnotation> = anns_resp
+            .annotations
+            .iter()
+            .map(|dto| StoredAnnotation {
                 note_id: dto.note_id.clone(),
                 book_id: dto.book_id.clone(),
                 kind: dto.kind,
@@ -835,19 +806,19 @@ impl SyncClient {
                 base_updated_at: Some(dto.updated_at.clone()),
                 deleted_at: dto.deleted_at.clone(),
                 dirty: false,
-            })?;
-        }
-        let pushed_note_ids: Vec<String> = dirty_anns.into_iter().map(|a| a.note_id).collect();
-        store.mark_annotations_synced(&pushed_note_ids)?;
-        store.set_kv("annotations_cursor", &anns_resp.cursor)?;
+            })
+            .collect();
+        let anns_pulled =
+            store.apply_annotations_sync(&dirty_anns, &pulled_anns, &anns_resp.cursor)?;
         self.check_cancel()?;
         self.set_progress(Some(SYNC_STEP_PROGRESS.to_string()));
 
         // 3. Automatic Two-Way Reading Progress
-        let dirty_prog = store.dirty_progress()?;
+        let dirty_prog = store.dirty_progress_versions()?;
         let progress_pushed = dirty_prog.len();
         let mut entries: Vec<ProgressEntryDto> = Vec::with_capacity(dirty_prog.len());
-        for p in &dirty_prog {
+        for item in &dirty_prog {
+            let p = &item.row;
             let status = progress_status(p, store.get_book(&p.book_id)?.as_ref());
             // Nostos counts a book as finished exactly when it is at 100 %.
             let percent = match status {
@@ -874,24 +845,20 @@ impl SyncClient {
                 .map_err(Box::new)
         })?)?;
 
-        for p in &dirty_prog {
-            store.mark_progress_synced(&p.book_id)?;
-        }
-        let mut progress_pulled = 0usize;
-        for remote in &prog_resp.entries {
-            let pct = remote.percent.round().clamp(0.0, 100.0) as u8;
-            if store.get_book(&remote.book_id)?.is_some()
-                && store.record_remote_progress(
-                    &remote.book_id,
-                    &remote.locator,
-                    pct,
-                    &remote.updated_at,
-                )?
-            {
-                progress_pulled += 1;
-            }
-        }
-        store.set_kv("progress_cursor", &prog_resp.cursor)?;
+        let remote_progress: Vec<(String, String, u8, String)> = prog_resp
+            .entries
+            .iter()
+            .map(|remote| {
+                (
+                    remote.book_id.clone(),
+                    remote.locator.clone(),
+                    remote.percent.round().clamp(0.0, 100.0) as u8,
+                    remote.updated_at.clone(),
+                )
+            })
+            .collect();
+        let progress_pulled =
+            store.apply_progress_sync(&dirty_prog, &remote_progress, &prog_resp.cursor)?;
         self.check_cancel()?;
         self.set_progress(Some(SYNC_STEP_BOOKS.to_string()));
 

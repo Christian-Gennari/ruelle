@@ -1,10 +1,10 @@
 //! Every Ruelle screen, drawn with the page furniture from [`crate::ui`].
 
 use crate::draw::{
-    decode_image_to_pixmap, draw_chevron, draw_hline, draw_pen_mark, draw_pixmap_fit,
-    draw_ruelle_glyph, draw_ruelle_mark, draw_search_icon, draw_text, draw_text_centered,
-    fill_circle, fill_rect, ink, measure_text, measure_tracked, stroke_rect, truncate_to_width,
-    truncate_tracked_to_width, wrap_clamped, wrap_clamped_len, wrap_text,
+    draw_chevron, draw_hline, draw_pen_mark, draw_pixmap_fit, draw_ruelle_glyph, draw_ruelle_mark,
+    draw_search_icon, draw_text, draw_text_centered, fill_circle, fill_rect, ink, measure_text,
+    measure_tracked, stroke_rect, truncate_to_width, truncate_tracked_to_width, wrap_clamped,
+    wrap_clamped_len, wrap_text,
 };
 use crate::ui::{
     count_label, fit_wrapped_text, ButtonIcon, CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H,
@@ -2066,167 +2066,194 @@ impl Shell {
             .unwrap_or_default();
         let page_chapter = book.active_page().map(|p| p.chapter_index).unwrap_or(0);
 
-        for pp in &page_paragraphs {
-            if y > frame.last_baseline + 0.5 {
-                break;
+        let rich_page = ruelle_core::layout::rich_pages_for(
+            &book.document,
+            w as u32,
+            h as u32,
+            &scaled_typo,
+            frame,
+        )
+        .filter(|(_, layouts)| book.current_page < layouts.len());
+        if let Some((rich, pages_owned)) = rich_page.as_ref() {
+            if let Some(page_layout) = pages_owned.get(book.current_page) {
+                self.draw_rich_reader_page(
+                    pixmap,
+                    m,
+                    &book,
+                    rich,
+                    page_layout,
+                    &scaled_typo,
+                    is_color,
+                    &mut line_bands,
+                    margin,
+                    max_w,
+                    w,
+                    h,
+                );
             }
-            let para_start_y = y - font_size * 0.85;
-            let lines = wrap_text(&body_font, &pp.text, font_size, max_w);
-            let full_para_chars: Option<Vec<char>> = book
-                .document
-                .chapters
-                .get(page_chapter)
-                .and_then(|c| c.paragraphs.get(pp.paragraph_index))
-                .map(|p| p.chars().collect());
-
-            // Collect all highlights matching this paragraph (supports multiple & sub-paragraph spans).
-            let para_highlights: Vec<_> = self
-                .state
-                .highlights
-                .iter()
-                .enumerate()
-                .filter(|(_, hl)| {
-                    !book.open_failed
-                        && hl.book_id == book.id
-                        && hl.chapter_index == page_chapter
-                        && hl.paragraph_index == pp.paragraph_index
-                })
-                .map(|(i, hl)| (i, hl.colour, hl.start_char.zip(hl.end_char)))
-                .collect();
-
-            let live_span = self
-                .active_selection
-                .filter(|s| {
-                    s.chapter_index == page_chapter && s.paragraph_index == pp.paragraph_index
-                })
-                .map(|s| s.char_range());
-
-            let mut line_char_start = pp.start_char;
-            for line in &lines {
+        } else {
+            for pp in &page_paragraphs {
                 if y > frame.last_baseline + 0.5 {
                     break;
                 }
-                if !line.trim().is_empty() {
-                    line_bands.push((y - font_size * 0.90, y + font_size * 0.32));
-                }
-                let line_chars: Vec<(usize, char)> = line.char_indices().collect();
-                let line_char_len = line_chars.len();
-                let line_char_end = line_char_start + line_char_len;
-                let line_top = (y - font_size * 0.85).max(0.0);
+                let para_start_y = y - font_size * 0.85;
+                let lines = wrap_text(&body_font, &pp.text, font_size, max_w);
+                let full_para_chars: Option<Vec<char>> = book
+                    .document
+                    .chapters
+                    .get(page_chapter)
+                    .and_then(|c| c.paragraphs.get(pp.paragraph_index))
+                    .map(|p| p.chars().collect());
 
-                // Record each word's hit box for long-press+drag and tap-word selection (#76).
-                let mut wi = 0usize;
-                while wi < line_char_len {
-                    while wi < line_char_len && line_chars[wi].1.is_whitespace() {
-                        wi += 1;
-                    }
-                    if wi >= line_char_len {
+                // Collect all highlights matching this paragraph (supports multiple & sub-paragraph spans).
+                let para_highlights: Vec<_> = self
+                    .state
+                    .highlights
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, hl)| {
+                        !book.open_failed
+                            && hl.book_id == book.id
+                            && hl.chapter_index == page_chapter
+                            && hl.paragraph_index == pp.paragraph_index
+                    })
+                    .map(|(i, hl)| (i, hl.colour, hl.start_char.zip(hl.end_char)))
+                    .collect();
+
+                let live_span = self
+                    .active_selection
+                    .filter(|s| {
+                        s.chapter_index == page_chapter && s.paragraph_index == pp.paragraph_index
+                    })
+                    .map(|s| s.char_range());
+
+                let mut line_char_start = pp.start_char;
+                for line in &lines {
+                    if y > frame.last_baseline + 0.5 {
                         break;
                     }
-                    let w_start = wi;
-                    while wi < line_char_len && !line_chars[wi].1.is_whitespace() {
-                        wi += 1;
+                    if !line.trim().is_empty() {
+                        line_bands.push((y - font_size * 0.90, y + font_size * 0.32));
                     }
-                    let w_end = wi;
-                    let b0 = line_chars[w_start].0;
-                    let b1 = if w_end < line_char_len {
-                        line_chars[w_end].0
-                    } else {
-                        line.len()
-                    };
-                    let wx = margin + measure_text(&body_font, &line[..b0], font_size);
-                    let wx_end = margin + measure_text(&body_font, &line[..b1], font_size);
-                    let pad = m.px(4.0);
-                    self.word_boxes.push(crate::WordBox {
-                        rect: Rect {
-                            x: (wx - pad).max(0.0) as u32,
-                            y: line_top as u32,
-                            width: ((wx_end - wx) + pad * 2.0).max(m.px(12.0)) as u32,
-                            height: line_h.max(1.0) as u32,
-                        },
-                        chapter_index: page_chapter,
-                        paragraph_index: pp.paragraph_index,
-                        start_char: line_char_start + w_start,
-                        end_char: line_char_start + w_end,
-                    });
-                }
+                    let line_chars: Vec<(usize, char)> = line.char_indices().collect();
+                    let line_char_len = line_chars.len();
+                    let line_char_end = line_char_start + line_char_len;
+                    let line_top = (y - font_size * 0.85).max(0.0);
 
-                // Helper to map a paragraph-relative char span onto this line's [sx, width].
-                let span_rect = |span: Option<(usize, usize)>| -> Option<(f32, f32)> {
-                    match span {
-                        None => {
-                            let lw = measure_text(&body_font, line, font_size);
-                            (lw > 0.0).then_some((margin, lw))
+                    // Record each word's hit box for long-press+drag and tap-word selection (#76).
+                    let mut wi = 0usize;
+                    while wi < line_char_len {
+                        while wi < line_char_len && line_chars[wi].1.is_whitespace() {
+                            wi += 1;
                         }
-                        Some((hs, he)) => {
-                            let lo = hs.max(line_char_start);
-                            let hi = he.min(line_char_end);
-                            if lo >= hi {
-                                return None;
+                        if wi >= line_char_len {
+                            break;
+                        }
+                        let w_start = wi;
+                        while wi < line_char_len && !line_chars[wi].1.is_whitespace() {
+                            wi += 1;
+                        }
+                        let w_end = wi;
+                        let b0 = line_chars[w_start].0;
+                        let b1 = if w_end < line_char_len {
+                            line_chars[w_end].0
+                        } else {
+                            line.len()
+                        };
+                        let wx = margin + measure_text(&body_font, &line[..b0], font_size);
+                        let wx_end = margin + measure_text(&body_font, &line[..b1], font_size);
+                        let pad = m.px(4.0);
+                        self.word_boxes.push(crate::WordBox {
+                            rect: Rect {
+                                x: (wx - pad).max(0.0) as u32,
+                                y: line_top as u32,
+                                width: ((wx_end - wx) + pad * 2.0).max(m.px(12.0)) as u32,
+                                height: line_h.max(1.0) as u32,
+                            },
+                            chapter_index: page_chapter,
+                            paragraph_index: pp.paragraph_index,
+                            start_char: line_char_start + w_start,
+                            end_char: line_char_start + w_end,
+                        });
+                    }
+
+                    // Helper to map a paragraph-relative char span onto this line's [sx, width].
+                    let span_rect = |span: Option<(usize, usize)>| -> Option<(f32, f32)> {
+                        match span {
+                            None => {
+                                let lw = measure_text(&body_font, line, font_size);
+                                (lw > 0.0).then_some((margin, lw))
                             }
-                            let local_lo = lo - line_char_start;
-                            let local_hi = hi - line_char_start;
-                            let b0 = line_chars[local_lo].0;
-                            let b1 = if local_hi < line_char_len {
-                                line_chars[local_hi].0
-                            } else {
-                                line.len()
-                            };
-                            let sx = margin + measure_text(&body_font, &line[..b0], font_size);
-                            let ex = margin + measure_text(&body_font, &line[..b1], font_size);
-                            Some((sx, (ex - sx).max(m.px(8.0))))
+                            Some((hs, he)) => {
+                                let lo = hs.max(line_char_start);
+                                let hi = he.min(line_char_end);
+                                if lo >= hi {
+                                    return None;
+                                }
+                                let local_lo = lo - line_char_start;
+                                let local_hi = hi - line_char_start;
+                                let b0 = line_chars[local_lo].0;
+                                let b1 = if local_hi < line_char_len {
+                                    line_chars[local_hi].0
+                                } else {
+                                    line.len()
+                                };
+                                let sx = margin + measure_text(&body_font, &line[..b0], font_size);
+                                let ex = margin + measure_text(&body_font, &line[..b1], font_size);
+                                Some((sx, (ex - sx).max(m.px(8.0))))
+                            }
+                        }
+                    };
+
+                    for &(hl_idx, pen, span) in &para_highlights {
+                        if let Some((sx, sw)) = span_rect(span) {
+                            draw_pen_mark(pixmap, sx, y, sw, font_size, pen, is_color, m.px(2.0));
+                            if !self.reader_has_modal() {
+                                self.register_hit(
+                                    sx,
+                                    line_top,
+                                    sw,
+                                    line_h,
+                                    Action::OpenHighlight(hl_idx),
+                                );
+                            }
                         }
                     }
-                };
-
-                for &(hl_idx, pen, span) in &para_highlights {
-                    if let Some((sx, sw)) = span_rect(span) {
-                        draw_pen_mark(pixmap, sx, y, sw, font_size, pen, is_color, m.px(2.0));
-                        if !self.reader_has_modal() {
-                            self.register_hit(
-                                sx,
-                                line_top,
-                                sw,
-                                line_h,
-                                Action::OpenHighlight(hl_idx),
-                            );
-                        }
+                    if let Some((sx, sw)) = live_span.and_then(|s| span_rect(Some(s))) {
+                        draw_pen_mark(
+                            pixmap,
+                            sx,
+                            y,
+                            sw,
+                            font_size,
+                            self.state.active_pen,
+                            is_color,
+                            m.px(2.0),
+                        );
                     }
-                }
-                if let Some((sx, sw)) = live_span.and_then(|s| span_rect(Some(s))) {
-                    draw_pen_mark(
-                        pixmap,
-                        sx,
-                        y,
-                        sw,
-                        font_size,
-                        self.state.active_pen,
-                        is_color,
-                        m.px(2.0),
-                    );
+
+                    draw_text(pixmap, &body_font, line, font_size, margin, y, ink::ink());
+                    if let Some(ref chars) = full_para_chars {
+                        line_char_start = advance_line_char_offset(chars, line_char_start, line);
+                    } else {
+                        line_char_start = line_char_end + 1;
+                    }
+                    y += line_h;
                 }
 
-                draw_text(pixmap, &body_font, line, font_size, margin, y, ink::ink());
-                if let Some(ref chars) = full_para_chars {
-                    line_char_start = advance_line_char_offset(chars, line_char_start, line);
-                } else {
-                    line_char_start = line_char_end + 1;
-                }
-                y += line_h;
+                let para_h = (y - para_start_y).max(line_h);
+                self.paragraph_zones.push((
+                    Rect {
+                        x: margin.max(0.0) as u32,
+                        y: para_start_y.max(0.0) as u32,
+                        width: max_w.max(1.0) as u32,
+                        height: para_h as u32,
+                    },
+                    pp.paragraph_index,
+                ));
+
+                y += frame.paragraph_gap;
             }
-
-            let para_h = (y - para_start_y).max(line_h);
-            self.paragraph_zones.push((
-                Rect {
-                    x: margin.max(0.0) as u32,
-                    y: para_start_y.max(0.0) as u32,
-                    width: max_w.max(1.0) as u32,
-                    height: para_h as u32,
-                },
-                pp.paragraph_index,
-            ));
-
-            y += frame.paragraph_gap;
         }
 
         // Bottom prompt bar during tap-start -> tap-end word selection (#76).
@@ -2420,6 +2447,311 @@ impl Shell {
                 erase_lines_overlapping(pixmap, &line_bands, sy, h, 0.0, w);
                 self.draw_annotation_sheet(pixmap, m, &book.id, &hl, sheet_h, is_color);
             }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::type_complexity
+    )]
+    fn draw_rich_reader_page(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        book: &ruelle_core::Book,
+        rich: &ruelle_core::layout::RichDocument,
+        page: &ruelle_core::layout::RichPageLayout,
+        typo: &ruelle_core::reader::TypographySettings,
+        is_color: bool,
+        line_bands: &mut Vec<(f32, f32)>,
+        margin: f32,
+        max_w: f32,
+        w: f32,
+        h: f32,
+    ) {
+        let page_chapter = book.active_page().map(|p| p.chapter_index).unwrap_or(0);
+        let Some(chapter) = book.document.chapters.get(page_chapter) else {
+            return;
+        };
+        let Some(rich_chapter) = rich.chapters.get(page_chapter) else {
+            return;
+        };
+        let para_highlights: Vec<(
+            usize,
+            usize,
+            ruelle_protocol::HighlightColour,
+            Option<(usize, usize)>,
+        )> = self
+            .state
+            .highlights
+            .iter()
+            .enumerate()
+            .filter(|(_, hl)| {
+                !book.open_failed && hl.book_id == book.id && hl.chapter_index == page_chapter
+            })
+            .map(|(i, hl)| {
+                (
+                    i,
+                    hl.paragraph_index,
+                    hl.colour,
+                    hl.start_char.zip(hl.end_char),
+                )
+            })
+            .collect();
+        let live_span = self
+            .active_selection
+            .filter(|s| s.chapter_index == page_chapter)
+            .map(|s| (s.paragraph_index, s.char_range()));
+        let body_font = match typo.typeface {
+            Typeface::Serif => self.fonts.serif.clone(),
+            Typeface::Sans => self.fonts.sans.clone(),
+        };
+        let mut paragraph_zones: Vec<(usize, f32, f32)> = Vec::new();
+        let dark = self.state.typography.night_mode;
+        let _ = (w, h);
+
+        for unit in &page.units {
+            match unit {
+                ruelle_core::layout::RichUnit::Line(line) => {
+                    let Some(para) = rich_chapter.paragraphs.get(line.paragraph_index as usize)
+                    else {
+                        continue;
+                    };
+                    let Some(text) = chapter.paragraphs.get(line.paragraph_index as usize) else {
+                        continue;
+                    };
+                    let y = line.baseline;
+                    let font_size = line.font_size.max(1.0);
+                    let line_h = font_size * typo.line_height;
+                    if line.end_char > line.start_char {
+                        line_bands.push((y - font_size * 0.90, y + font_size * 0.32));
+                    }
+                    let top = (y - font_size * 0.85).max(0.0);
+                    // Pen marks go under the glyphs; positions come from a
+                    // cheap advance-only pass that matches the drawing pass.
+                    let line_para = line.paragraph_index as usize;
+                    let intersects = |paragraph: usize, span: Option<(usize, usize)>| {
+                        paragraph == line_para
+                            && span.is_none_or(|(hs, he)| {
+                                hs < line.end_char as usize && he > line.start_char as usize
+                            })
+                    };
+                    let has_pen = para_highlights
+                        .iter()
+                        .any(|&(_, p, _, span)| intersects(p, span))
+                        || live_span.is_some_and(|(p, span)| intersects(p, Some(span)));
+                    let (metrics, draw_after_marks) = if has_pen {
+                        (
+                            crate::draw::rich_line_positions(
+                                &self.fonts,
+                                typo.typeface,
+                                para,
+                                text,
+                                line,
+                            ),
+                            true,
+                        )
+                    } else {
+                        (
+                            crate::draw::draw_rich_line(
+                                pixmap,
+                                &self.fonts,
+                                typo.typeface,
+                                para,
+                                text,
+                                line,
+                            ),
+                            false,
+                        )
+                    };
+                    let char_x = &metrics.char_x;
+                    let char_count = char_x.len().saturating_sub(1);
+                    let line_x_end = if char_count > 0 {
+                        char_x[char_count]
+                    } else {
+                        line.x
+                    };
+                    let span_rect = |span: Option<(usize, usize)>| -> Option<(f32, f32)> {
+                        match span {
+                            None => {
+                                let lw = line_x_end - line.x;
+                                (lw > 0.0).then_some((line.x, lw))
+                            }
+                            Some((hs, he)) => {
+                                let ls = line.start_char as usize;
+                                let le = line.end_char as usize;
+                                let lo = hs.max(ls);
+                                let hi = he.min(le);
+                                if lo >= hi {
+                                    return None;
+                                }
+                                let local_lo = (lo - ls).min(char_count);
+                                let local_hi = (hi - ls).min(char_count);
+                                let sx = char_x[local_lo];
+                                let ex = char_x[local_hi];
+                                Some((sx, (ex - sx).max(m.px(8.0))))
+                            }
+                        }
+                    };
+                    for &(hl_idx, hl_para, pen, span) in &para_highlights {
+                        if intersects(hl_para, span) {
+                            if let Some((sx, sw)) = span_rect(span) {
+                                draw_pen_mark(
+                                    pixmap,
+                                    sx,
+                                    y,
+                                    sw,
+                                    font_size,
+                                    pen,
+                                    is_color,
+                                    m.px(2.0),
+                                );
+                                if !self.reader_has_modal() {
+                                    self.register_hit(
+                                        sx,
+                                        top,
+                                        sw,
+                                        line_h,
+                                        Action::OpenHighlight(hl_idx),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some((live_para, span)) = live_span {
+                        if intersects(live_para, Some(span)) {
+                            if let Some((sx, sw)) = span_rect(Some(span)) {
+                                draw_pen_mark(
+                                    pixmap,
+                                    sx,
+                                    y,
+                                    sw,
+                                    font_size,
+                                    self.state.active_pen,
+                                    is_color,
+                                    m.px(2.0),
+                                );
+                            }
+                        }
+                    }
+
+                    // List markers sit in the hanging indent before the text.
+                    if line.flags & ruelle_core::layout::LINE_FIRST != 0 {
+                        if let Some(marker) = para.block.marker_text() {
+                            let msize = font_size * 0.92;
+                            let mw = measure_text(&body_font, &marker, msize);
+                            let mx = (line.x - mw - font_size * 0.35).max(margin * 0.5);
+                            draw_text(pixmap, &body_font, &marker, msize, mx, y, ink::ink());
+                        }
+                    }
+
+                    // Word hit boxes for long-press selection.
+                    if (line.start_byte as usize) <= (line.end_byte as usize)
+                        && (line.end_byte as usize) <= text.len()
+                    {
+                        let slice = &text[line.start_byte as usize..line.end_byte as usize];
+                        let mut local_char = 0usize;
+                        let mut word_start: Option<usize> = None;
+                        for ch in slice.chars() {
+                            if ch.is_whitespace() {
+                                if let Some(ws) = word_start.take() {
+                                    if local_char < char_x.len() {
+                                        let wx = char_x[ws];
+                                        let wx_end = char_x[local_char.min(char_count)];
+                                        let pad = m.px(4.0);
+                                        self.word_boxes.push(crate::WordBox {
+                                            rect: Rect {
+                                                x: (wx - pad).max(0.0) as u32,
+                                                y: top as u32,
+                                                width: ((wx_end - wx) + pad * 2.0).max(m.px(12.0))
+                                                    as u32,
+                                                height: line_h.max(1.0) as u32,
+                                            },
+                                            chapter_index: page_chapter,
+                                            paragraph_index: line.paragraph_index as usize,
+                                            start_char: line.start_char as usize + ws,
+                                            end_char: line.start_char as usize + local_char,
+                                        });
+                                    }
+                                }
+                            } else if word_start.is_none() {
+                                word_start = Some(local_char);
+                            }
+                            local_char += 1;
+                            if local_char > char_count {
+                                break;
+                            }
+                        }
+                        if let Some(ws) = word_start {
+                            if local_char > ws && local_char <= char_x.len() {
+                                let wx = char_x[ws];
+                                let wx_end = char_x[local_char.min(char_count)];
+                                let pad = m.px(4.0);
+                                self.word_boxes.push(crate::WordBox {
+                                    rect: Rect {
+                                        x: (wx - pad).max(0.0) as u32,
+                                        y: top as u32,
+                                        width: ((wx_end - wx) + pad * 2.0).max(m.px(12.0)) as u32,
+                                        height: line_h.max(1.0) as u32,
+                                    },
+                                    chapter_index: page_chapter,
+                                    paragraph_index: line.paragraph_index as usize,
+                                    start_char: line.start_char as usize + ws,
+                                    end_char: line.start_char as usize + local_char,
+                                });
+                            }
+                        }
+                    }
+
+                    if draw_after_marks {
+                        crate::draw::draw_rich_line(
+                            pixmap,
+                            &self.fonts,
+                            typo.typeface,
+                            para,
+                            text,
+                            line,
+                        );
+                    }
+                    if let Some(zone) = paragraph_zones
+                        .iter_mut()
+                        .find(|z| z.0 == line.paragraph_index as usize)
+                    {
+                        zone.2 = zone.2.max(y + font_size * 0.35);
+                    } else {
+                        paragraph_zones.push((
+                            line.paragraph_index as usize,
+                            top,
+                            y + font_size * 0.35,
+                        ));
+                    }
+                }
+                ruelle_core::layout::RichUnit::Image(img) => {
+                    crate::draw::draw_epub_image(
+                        pixmap,
+                        &book.document,
+                        img,
+                        &self.fonts,
+                        dark,
+                        is_color,
+                    );
+                }
+                ruelle_core::layout::RichUnit::Rule(rule) => {
+                    fill_rect(pixmap, rule.x, rule.y, rule.width, rule.height, ink::rule());
+                }
+            }
+        }
+        for (p_idx, top, bottom) in paragraph_zones {
+            self.paragraph_zones.push((
+                Rect {
+                    x: margin.max(0.0) as u32,
+                    y: top.max(0.0) as u32,
+                    width: max_w.max(1.0) as u32,
+                    height: (bottom - top).max(1.0) as u32,
+                },
+                p_idx,
+            ));
         }
     }
 
@@ -6860,7 +7192,9 @@ impl Shell {
             .as_deref()
             .filter(|_| book.format == BookFormat::Epub)
             .and_then(ruelle_core::reader::extract_epub_cover)
-            .and_then(|bytes| decode_image_to_pixmap(&bytes));
+            .and_then(|bytes| {
+                crate::draw::decode_image_to_pixmap_with_fonts(&bytes, Some(&self.fonts))
+            });
 
         let cover_bottom = if let Some(cover_pm) = embedded_cover {
             let (dx, dy, dw, dh) = draw_pixmap_fit(
