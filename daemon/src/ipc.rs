@@ -2,17 +2,26 @@
 //! and `ruelled` (the sole process allowed to open network connections).
 
 use crate::boot;
-use crate::sync::{DaemonPaths, RadioGate, SyncClient};
+use crate::sync::{DaemonPaths, ForceOff, RadioGate, SyncClient};
 use crate::usb::{reindex_books_dir, run_usb_handoff, ScriptUsbStorageDriver};
 use ruelle_core::store::RuelleStore;
 use ruelle_protocol::{DaemonRequest, DaemonResponse};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
+use std::time::Duration;
 
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+
+/// An accepted client must send its one request line within this time.
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A client that stops reading must not block the worker forever.
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest accepted request line (a sync request with many notes is far smaller).
+const MAX_IPC_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 fn ok_response(message: impl Into<String>) -> DaemonResponse {
     DaemonResponse::Ok {
@@ -267,6 +276,26 @@ fn write_response(stream: &mut UnixStream, resp: &DaemonResponse) -> std::io::Re
     stream.flush()
 }
 
+fn read_request_line(stream: &UnixStream) -> std::io::Result<String> {
+    let clone = stream.try_clone()?;
+    let mut limited = BufReader::new(clone.take((MAX_IPC_REQUEST_BYTES + 1) as u64));
+    let mut line = String::new();
+    let read = limited.read_line(&mut line)?;
+    if read == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "empty request",
+        ));
+    }
+    if line.len() > MAX_IPC_REQUEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request too long",
+        ));
+    }
+    Ok(line)
+}
+
 /// Handle a single newline-delimited JSON IPC request on an accepted stream.
 pub fn serve_one<R: RadioGate>(
     listener: &UnixListener,
@@ -276,9 +305,9 @@ pub fn serve_one<R: RadioGate>(
     paths: &DaemonPaths,
 ) -> std::io::Result<()> {
     let (mut stream, _) = listener.accept()?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let _ = stream.set_read_timeout(Some(IPC_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT));
+    let line = read_request_line(&stream)?;
     let resp = match serde_json::from_str::<DaemonRequest>(line.trim()) {
         Ok(req) => handle_request(req, client, radio, store, paths),
         Err(e) => DaemonResponse::Error {
@@ -288,9 +317,92 @@ pub fn serve_one<R: RadioGate>(
     write_response(&mut stream, &resp)
 }
 
+fn handle_connection(
+    mut stream: UnixStream,
+    tx: mpsc::Sender<(DaemonRequest, UnixStream)>,
+    client: Arc<SyncClient>,
+    force_off: Arc<Mutex<ForceOff>>,
+) {
+    let _ = stream.set_read_timeout(Some(IPC_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT));
+    let line = match read_request_line(&stream) {
+        Ok(line) => line,
+        Err(e) => {
+            eprintln!("ruelled ipc read error: {e}");
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                let message = if e.to_string().contains("request too long") {
+                    "invalid request json: request too long"
+                } else {
+                    "invalid request json"
+                };
+                let _ = write_response(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: message.into(),
+                    },
+                );
+            }
+            return;
+        }
+    };
+    match serde_json::from_str::<DaemonRequest>(line.trim()) {
+        Ok(DaemonRequest::CancelSync) => {
+            client.request_cancel();
+            let _ = write_response(&mut stream, &ok_response("Cancelling sync…"));
+        }
+        Ok(DaemonRequest::RadioOff) => {
+            client.request_cancel();
+            let result = {
+                let guard = force_off.lock().unwrap_or_else(|e| e.into_inner());
+                guard()
+            };
+            let resp = match result {
+                Ok(()) => ok_response("Wi-Fi is off"),
+                Err(message) => DaemonResponse::Error { message },
+            };
+            let _ = write_response(&mut stream, &resp);
+        }
+        Ok(DaemonRequest::Status) => {
+            let progress = client.current_progress();
+            let resp = DaemonResponse::Ok {
+                message: progress
+                    .clone()
+                    .unwrap_or_else(|| format!("ruelled v{}", env!("CARGO_PKG_VERSION"))),
+                pair: None,
+                pair_poll: None,
+                sync: None,
+                sync_progress: progress,
+                wifi_networks: Vec::new(),
+                update: None,
+            };
+            let _ = write_response(&mut stream, &resp);
+        }
+        Ok(req) => {
+            if let Err(e) = tx.send((req, stream)) {
+                let (_, mut stream) = e.0;
+                let _ = write_response(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        message: "ruelled is shutting down".into(),
+                    },
+                );
+            }
+        }
+        Err(e) => {
+            let _ = write_response(
+                &mut stream,
+                &DaemonResponse::Error {
+                    message: format!("invalid request json: {e}"),
+                },
+            );
+        }
+    }
+}
+
 /// Run the daemon IPC accept loop with a serialized worker for radio/store
 /// operations so `CancelSync`, `RadioOff` and `Status` (live download progress) answer
-/// immediately while a large sync is running (#82).
+/// immediately while a large sync is running (#82). Each connection is read on
+/// its own thread, so a slow or stuck client never blocks other clients.
 pub fn serve_loop<R: RadioGate + Send + 'static>(
     listener: UnixListener,
     client: Arc<SyncClient>,
@@ -300,10 +412,20 @@ pub fn serve_loop<R: RadioGate + Send + 'static>(
 ) {
     let (tx, rx) = mpsc::channel::<(DaemonRequest, UnixStream)>();
     let worker_client = Arc::clone(&client);
-    let force_off = radio.force_off_handle();
+    let force_off = Arc::new(Mutex::new(radio.force_off_handle()));
     thread::spawn(move || {
         while let Ok((req, mut stream)) = rx.recv() {
-            let resp = handle_request(req, &worker_client, &mut radio, &mut store, &paths);
+            let resp = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                handle_request(req, &worker_client, &mut radio, &mut store, &paths)
+            })) {
+                Ok(resp) => resp,
+                Err(_) => {
+                    eprintln!("ruelled ipc request panicked");
+                    DaemonResponse::Error {
+                        message: "daemon request failed".into(),
+                    }
+                }
+            };
             if let Err(e) = write_response(&mut stream, &resp) {
                 eprintln!("ruelled ipc write error: {e}");
             }
@@ -311,67 +433,17 @@ pub fn serve_loop<R: RadioGate + Send + 'static>(
     });
 
     for incoming in listener.incoming() {
-        let mut stream = match incoming {
+        let stream = match incoming {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("ruelled ipc accept error: {e}");
                 continue;
             }
         };
-        let mut reader = match stream.try_clone() {
-            Ok(s) => BufReader::new(s),
-            Err(e) => {
-                eprintln!("ruelled ipc clone error: {e}");
-                continue;
-            }
-        };
-        let mut line = String::new();
-        if let Err(e) = reader.read_line(&mut line) {
-            eprintln!("ruelled ipc read error: {e}");
-            continue;
-        }
-        match serde_json::from_str::<DaemonRequest>(line.trim()) {
-            Ok(DaemonRequest::CancelSync) => {
-                client.request_cancel();
-                let _ = write_response(&mut stream, &ok_response("Cancelling sync…"));
-            }
-            Ok(DaemonRequest::RadioOff) => {
-                client.request_cancel();
-                let resp = match force_off() {
-                    Ok(()) => ok_response("Wi-Fi is off"),
-                    Err(message) => DaemonResponse::Error { message },
-                };
-                let _ = write_response(&mut stream, &resp);
-            }
-            Ok(DaemonRequest::Status) => {
-                let progress = client.current_progress();
-                let resp = DaemonResponse::Ok {
-                    message: progress
-                        .clone()
-                        .unwrap_or_else(|| format!("ruelled v{}", env!("CARGO_PKG_VERSION"))),
-                    pair: None,
-                    pair_poll: None,
-                    sync: None,
-                    sync_progress: progress,
-                    wifi_networks: Vec::new(),
-                    update: None,
-                };
-                let _ = write_response(&mut stream, &resp);
-            }
-            Ok(req) => {
-                if tx.send((req, stream)).is_err() {
-                    break;
-                }
-            }
-            Err(e) => {
-                let _ = write_response(
-                    &mut stream,
-                    &DaemonResponse::Error {
-                        message: format!("invalid request json: {e}"),
-                    },
-                );
-            }
-        }
+        let tx = tx.clone();
+        let client = Arc::clone(&client);
+        let force_off = Arc::clone(&force_off);
+        thread::spawn(move || handle_connection(stream, tx, client, force_off));
     }
 }
 
@@ -382,6 +454,8 @@ pub fn send_request<P: AsRef<Path>>(
     req: &DaemonRequest,
 ) -> std::io::Result<DaemonResponse> {
     let mut stream = UnixStream::connect(socket_path)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30 * 60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let encoded = serde_json::to_string(req)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     stream.write_all(encoded.as_bytes())?;
@@ -391,6 +465,12 @@ pub fn send_request<P: AsRef<Path>>(
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "daemon closed the connection",
+        ));
+    }
     serde_json::from_str(line.trim())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }

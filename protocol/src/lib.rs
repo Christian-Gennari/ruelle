@@ -470,6 +470,9 @@ pub struct WifiNetworkDto {
     pub saved: bool,
 }
 
+/// Error text of a sync that the user stopped.
+pub const SYNC_CANCELLED: &str = "sync cancelled";
+
 /// Step keys `ruelled` reports over the existing `sync_progress` IPC field
 /// while a sync runs, in the same order as the shell's fixed Sync steps.
 /// A key can be followed by a space and a count, such as `books 2 of 10`.

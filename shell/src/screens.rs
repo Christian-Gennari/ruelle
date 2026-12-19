@@ -512,11 +512,6 @@ impl Shell {
             self.content_bottom(m, h, true)
         };
 
-        if self.state.library_entries().is_empty() {
-            self.draw_library_empty(pixmap, m, y, bottom, is_color);
-            return;
-        }
-
         // Inline search bar (#83): opens with keyboard, updates results as you type.
         if search_open {
             let row_h = m.px(TAP_H);
@@ -639,6 +634,14 @@ impl Shell {
                 ink::ink(),
             );
             y += row_h;
+        }
+
+        if self.state.library_entries().is_empty() {
+            self.draw_library_empty(pixmap, m, y, bottom, is_color);
+            if show_keyboard {
+                self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+            }
+            return;
         }
 
         // Continue reading: the open work, else the first work in progress.
@@ -4932,6 +4935,9 @@ impl Shell {
             }
             ruelle_core::SyncState::Running => "Syncing".to_string(),
             ruelle_core::SyncState::Done => "Sync done".to_string(),
+            ruelle_core::SyncState::Failed(reason) if reason == ruelle_protocol::SYNC_CANCELLED => {
+                "Sync stopped".into()
+            }
             ruelle_core::SyncState::Failed(reason) => format!("Sync failed: {reason}"),
         };
         let ss = m.sp(30.0);
