@@ -673,6 +673,14 @@ impl Shell {
         self.handle_input_at(event, now, display)
     }
 
+    fn highlight_at(&self, x: i32, y: i32) -> Option<Action> {
+        self.hit_zones
+            .iter()
+            .rev()
+            .find(|z| matches!(z.action, Action::OpenHighlight(_)) && z.rect.contains(x, y))
+            .map(|z| z.action.clone())
+    }
+
     /// `at_ms` is when the event happened, not when it is handled: a tap that
     /// waited for a slow screen update must not become a long press.
     pub fn handle_input_at<D: Display>(
@@ -932,6 +940,10 @@ impl Shell {
                         && dy.abs() < long_press_jitter
                         && at_ms - started >= Self::LONG_PRESS_MS
                     {
+                        if let Some(open) = self.highlight_at(x, y) {
+                            self.apply_action(open, display);
+                            return true;
+                        }
                         if let Some(para_idx) = self.paragraph_at(x, y) {
                             self.apply_action(Action::HighlightParagraph(para_idx), display);
                             return true;
@@ -939,11 +951,20 @@ impl Shell {
                     }
                 }
 
+                // A tap at the page edge always turns the page, also on
+                // highlighted words; a long press opens them there.
+                let width = display.spec().width as i32;
+                let at_page_edge = self.state.screen == Screen::Reader
+                    && !self.reader_has_modal()
+                    && (x < width / 6 || x >= width - width / 6);
                 let hit = self
                     .hit_zones
                     .iter()
                     .rev()
-                    .find(|z| z.rect.contains(x, y))
+                    .find(|z| {
+                        z.rect.contains(x, y)
+                            && !(at_page_edge && matches!(z.action, Action::OpenHighlight(_)))
+                    })
                     .map(|z| z.action.clone());
                 if let Some(action) = hit {
                     self.apply_action(action, display);
@@ -2434,6 +2455,47 @@ mod tests {
         // Page buttons step through Notes pages.
         shell.apply_action(Action::NotesNextPage, &mut display);
         assert_eq!(shell.state.notes_page, 0, "one page clamps back to 0");
+    }
+
+    #[test]
+    fn page_edge_taps_turn_the_page_on_highlighted_words() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let para = shell.word_boxes[0].paragraph_index;
+        shell.apply_action(Action::HighlightParagraph(para), &mut display);
+        let idx = shell.state.active_highlight_index.expect("highlighted");
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        let zone = shell
+            .hit_zones
+            .iter()
+            .filter(|z| matches!(z.action, Action::OpenHighlight(_)))
+            .find(|z| z.rect.x < 100 && z.rect.width > 400)
+            .expect("a highlighted line from the left margin")
+            .rect;
+        let edge = (zone.x + 4) as i32;
+        let middle = (zone.x + zone.width / 2) as i32;
+        let y = (zone.y + zone.height / 2) as i32;
+        let press = |shell: &mut Shell, display: &mut TestDisplay, x, ms| {
+            shell.handle_input_at(InputEvent::TouchDown { x, y }, 0, display);
+            shell.handle_input_at(InputEvent::TouchUp { x, y }, ms, display);
+        };
+        let highlights = shell.state.highlights.len();
+
+        press(&mut shell, &mut display, edge, 80);
+        assert!(
+            !shell.state.annotation_sheet_open,
+            "an edge tap turns the page"
+        );
+        shell.apply_action(Action::OpenHighlight(idx), &mut display);
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        press(&mut shell, &mut display, edge, Shell::LONG_PRESS_MS);
+        assert!(shell.state.annotation_sheet_open, "a long press opens it");
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        press(&mut shell, &mut display, middle, 80);
+        assert!(shell.state.annotation_sheet_open, "a tap inside opens it");
+        assert_eq!(shell.state.highlights.len(), highlights, "no new highlight");
     }
 
     #[test]
