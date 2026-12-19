@@ -10,10 +10,18 @@ needs no font files on disk.
 | `Newsreader-DisplayMedium.ttf` | Newsreader, opsz 36, wght 500 | Page titles, cover titles |
 | `HankenGrotesk-Regular.ttf` | Hanken Grotesk, wght 400 | Small UI text and numbers |
 | `HankenGrotesk-SemiBold.ttf` | Hanken Grotesk, wght 600 | Running heads, labels, buttons |
+| `GreekFallback-Serif.otf` | EB Garamond 12 Regular (Greek subset) | Fallback glyphs missing from the serif/display faces |
+| `GreekFallback-SerifItalic.otf` | EB Garamond 12 Italic (Greek subset) | Fallback glyphs missing from Newsreader Italic |
+| `GreekFallback-Sans.otf` | DejaVu Sans (Greek subset) | Fallback glyphs missing from Hanken Grotesk |
+| `GreekFallback-SansBold.otf` | DejaVu Sans Bold (Greek subset) | Fallback glyphs missing from Hanken Grotesk SemiBold |
 
 Source: the variable fonts in [google/fonts](https://github.com/google/fonts)
 (`ofl/newsreader`, `ofl/hankengrotesk`). Each file is a static instance made
 with `fontTools.varLib.instancer` and subset to Latin with `pyftsubset`.
+The Greek fallbacks are subsets of EB Garamond (from `fonts-ebgaramond`) and
+DejaVu Sans (from `fonts-dejavu-core`) and are used only for glyphs the Latin
+subsets do not cover.
 
-Licence: SIL Open Font License 1.1. See `OFL-Newsreader.txt` and
-`OFL-HankenGrotesk.txt`.
+Licence: SIL Open Font License 1.1 and the Bitstream Vera licence. See
+`OFL-Newsreader.txt`, `OFL-HankenGrotesk.txt`, `OFL-EBGaramond.txt` and
+`BitstreamVera-DejaVu.txt`.
