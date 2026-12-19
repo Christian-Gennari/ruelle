@@ -788,8 +788,10 @@ fn sync_reports_each_fixed_step_through_progress_ipc() {
     let store = RuelleStore::open(paths.db_path()).unwrap();
     let client = SyncClient::new(paths.clone());
     mock_state.lock().unwrap().progress_probe = Some(client.progress_handle());
-    let mut radio = CountingRadio::default();
-    radio.progress = Some(client.progress_handle());
+    let mut radio = CountingRadio {
+        progress: Some(client.progress_handle()),
+        ..Default::default()
+    };
     let start = client
         .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
         .unwrap();

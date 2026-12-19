@@ -2184,24 +2184,20 @@ impl Shell {
                 let bytes = self
                     .state
                     .removal_bytes(&self.state.removal_candidates(&ids));
-                match self.state.request_remove_downloads(&ids) {
-                    Some(removed) => self.report_removed_downloads(removed, bytes),
-                    None => {}
+                if let Some(removed) = self.state.request_remove_downloads(&ids) {
+                    self.report_removed_downloads(removed, bytes);
                 }
                 self.render(display, RefreshMode::Partial);
             }
             Action::RemoveFinishedDownloads => {
                 let ids = self.state.finished_download_ids();
                 let bytes = self.state.removal_bytes(&ids);
-                match self.state.request_remove_downloads(&ids) {
-                    Some(removed) => {
-                        if removed > 0 {
-                            self.report_removed_downloads(removed, bytes);
-                        } else {
-                            self.state.set_status("No finished books");
-                        }
+                if let Some(removed) = self.state.request_remove_downloads(&ids) {
+                    if removed > 0 {
+                        self.report_removed_downloads(removed, bytes);
+                    } else {
+                        self.state.set_status("No finished books");
                     }
-                    None => {}
                 }
                 self.render(display, RefreshMode::Partial);
             }

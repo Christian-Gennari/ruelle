@@ -824,7 +824,6 @@ impl Shell {
 
     /// Square −/+ stepper with a value and small-caps caption between.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stepper(
         &mut self,
         pixmap: &mut Pixmap,
