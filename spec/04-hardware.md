@@ -76,6 +76,13 @@ for `mxcfb`, `sunxi`, and `mtk/hwtcon`):
   flushes SQLite, renders the sleep screen (current book cover or monochrome
   `r.` mark) with a `Full` refresh, turns off the frontlight, ensures Wi-Fi is
   powered down, and writes `mem` to `/sys/power/state`.
+- **Never suspend a MediaTek Kobo on external power.** The kernel hangs on
+  resume and the Kobo restarts (seen on a Clara BW; KOReader has the same
+  guard). After five such restarts the stock boot script shows the erase screen.
+  While the battery status is not `Discharging`, Ruelle stays on behind the
+  sleep screen and suspends when the cable is gone.
+- **Auto sleep:** after 15 minutes without a touch or button press, except
+  during a sync the reader started.
 - **Wake:** Kernel resumes directly into `ruelle-shell`, restores frontlight
   smoothly, and redraws the open page in under 1 second.
 - **Wi-Fi gating:** Outside user-initiated Sync, Pairing, or Wi-Fi Settings,
