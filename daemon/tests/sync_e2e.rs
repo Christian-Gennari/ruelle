@@ -12,13 +12,13 @@ use ruelle_protocol::{
 use ruelled::ipc::{send_request, serve_loop, serve_one};
 use ruelled::sync::{DaemonPaths, RadioGate, SyncClient, SyncConfig};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
@@ -160,6 +160,8 @@ struct MockNostosState {
     corrupt_download_once: bool,
     annotation_pushes: HashMap<String, usize>,
     progress_pushes: HashMap<String, usize>,
+    delay_ms: u64,
+    annotations_delta: bool,
 }
 
 impl MockNostosState {
@@ -236,6 +238,8 @@ impl MockNostosState {
             corrupt_download_once: false,
             annotation_pushes: HashMap::new(),
             progress_pushes: HashMap::new(),
+            delay_ms: 0,
+            annotations_delta: false,
         }
     }
 
@@ -307,6 +311,10 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
         let _ = reader.read_exact(&mut body);
     }
 
+    let delay_ms = state.lock().unwrap().delay_ms;
+    if delay_ms > 0 {
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
     let mut st = state.lock().unwrap();
 
     // Unauthenticated pairing routes
@@ -433,11 +441,13 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
 
     if method == "POST" && path == "/ruelle/v1/annotations/sync" {
         let req: AnnotationsSyncRequest = serde_json::from_slice(&body).unwrap();
+        let delta = st.annotations_delta;
+        let mut changed_for_client = Vec::new();
         for incoming in req.annotations {
             *st.annotation_pushes
                 .entry(incoming.note_id.clone())
                 .or_default() += 1;
-            if let Some(existing) = st.annotations.get(&incoming.note_id).cloned() {
+            let stored = if let Some(existing) = st.annotations.get(&incoming.note_id).cloned() {
                 // Concurrent edit conflict if server changed since base_updated_at!
                 let base = incoming.base_updated_at.as_deref();
                 if incoming.deleted_at.is_none()
@@ -445,18 +455,25 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
                     && base != Some(existing.updated_at.as_str())
                     && existing.content != incoming.content
                 {
-                    let merged =
-                        merge_annotation_conflict(&incoming, &existing, "2026-12-07T07:30:00Z");
-                    st.annotations.insert(merged.note_id.clone(), merged);
+                    merge_annotation_conflict(&incoming, &existing, "2026-12-07T07:30:00Z")
                 } else {
-                    st.annotations.insert(incoming.note_id.clone(), incoming);
+                    incoming.clone()
                 }
             } else {
-                st.annotations.insert(incoming.note_id.clone(), incoming);
+                incoming.clone()
+            };
+            if delta && stored != incoming {
+                changed_for_client.push(stored.clone());
             }
+            st.annotations.insert(incoming.note_id.clone(), stored);
         }
+        let response_annotations = if delta {
+            changed_for_client
+        } else {
+            st.annotations.values().cloned().collect()
+        };
         let resp = AnnotationsSyncResponse {
-            annotations: st.annotations.values().cloned().collect(),
+            annotations: response_annotations,
             cursor: "anns-c2".into(),
         };
         send_json_resp(&mut stream, 200, &resp, st.unknown_fields);
@@ -3020,4 +3037,789 @@ fn daemon_ipc_survives_slow_garbage_and_disconnected_clients() {
     drop(slow);
     let resp = send_request(&sock, &DaemonRequest::Status).unwrap();
     assert!(matches!(resp, DaemonResponse::Ok { .. }));
+}
+
+#[test]
+fn edit_during_blocked_annotation_sync_is_not_lost_and_is_pushed_next() {
+    let mut initial = MockNostosState::new(vec![b'E'; 1024]);
+    initial.truncate_first_download = false;
+    let gate = BlockGate::new("annotations");
+    initial.gate = Some(gate.clone());
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    let sync_paths = paths.clone();
+    let handle = thread::spawn(move || {
+        let sync_store = RuelleStore::open(sync_paths.db_path()).unwrap();
+        let client = fast_client(&sync_paths);
+        let mut radio = CountingRadio::default();
+        let result = client.sync_all(&mut radio, &sync_store, SyncReason::BookClosed);
+        assert_radio_off(&radio);
+        result
+    });
+    assert!(gate.wait_reached(Duration::from_secs(10)));
+    // The daemon already read and sent the old row. The reader edits it now.
+    store
+        .update_annotation_note(&note_id, "Edited while sync ran.")
+        .unwrap();
+    store
+        .update_annotation_colour(&note_id, HighlightColour::Rose)
+        .unwrap();
+    gate.release();
+    let first = handle.join().unwrap().unwrap();
+    assert_eq!(first.annotations_pushed, 1);
+    let local = store.get_annotation(&note_id).unwrap().unwrap();
+    assert_eq!(local.content, "Edited while sync ran.");
+    assert_eq!(local.highlight_colour, HighlightColour::Rose);
+    assert!(local.dirty, "the newer local edit must stay dirty");
+    state.lock().unwrap().gate = None;
+
+    let second = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(second.annotations_pushed, 1);
+    let remote = state
+        .lock()
+        .unwrap()
+        .annotations
+        .get(&note_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(remote.content, "Edited while sync ran.");
+    assert_eq!(remote.highlight_colour, Some(HighlightColour::Rose));
+    assert!(!store.get_annotation(&note_id).unwrap().unwrap().dirty);
+}
+
+#[test]
+fn progress_edit_during_blocked_sync_stays_local_and_is_pushed_next() {
+    let mut initial = MockNostosState::new(vec![b'E'; 1024]);
+    initial.truncate_first_download = false;
+    let gate = BlockGate::new("progress");
+    initial.gate = Some(gate.clone());
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let _note = seed_offline_work(&store, "book-meditations");
+
+    let sync_paths = paths.clone();
+    let handle = thread::spawn(move || {
+        let sync_store = RuelleStore::open(sync_paths.db_path()).unwrap();
+        let client = fast_client(&sync_paths);
+        let mut radio = CountingRadio::default();
+        let result = client.sync_all(&mut radio, &sync_store, SyncReason::BookClosed);
+        assert_radio_off(&radio);
+        result
+    });
+    assert!(gate.wait_reached(Duration::from_secs(10)));
+    store
+        .save_progress(&StoredProgress {
+            book_id: "book-meditations".into(),
+            locator: "epubcfi(/6/8!/4/8)".into(),
+            chapter_index: 1,
+            page_index: 7,
+            total_pages: 40,
+            percent: 61,
+            updated_at: "2026-12-19T05:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: true,
+        })
+        .unwrap();
+    gate.release();
+    let _first = handle.join().unwrap().unwrap();
+    let local = store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(local.locator, "epubcfi(/6/8!/4/8)");
+    assert_eq!(local.percent, 61);
+    assert!(local.dirty, "newer page turn must stay dirty");
+    state.lock().unwrap().gate = None;
+
+    let second = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(second.progress_pushed, 1);
+    let local = store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(local.locator, "epubcfi(/6/8!/4/8)");
+    assert!(!local.dirty);
+    let remote = state.lock().unwrap().progress["book-meditations"].clone();
+    assert_eq!(remote.locator, "epubcfi(/6/8!/4/8)");
+    assert_eq!(remote.percent.round() as u8, 61);
+}
+
+#[test]
+fn library_pull_does_not_override_reading_status_set_during_sync() {
+    let mut initial = MockNostosState::new(vec![b'E'; 1024]);
+    initial.truncate_first_download = false;
+    let gate = BlockGate::new("library");
+    initial.gate = Some(gate.clone());
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let _note = seed_offline_work(&store, "book-meditations");
+
+    let sync_paths = paths.clone();
+    let handle = thread::spawn(move || {
+        let sync_store = RuelleStore::open(sync_paths.db_path()).unwrap();
+        let client = fast_client(&sync_paths);
+        let mut radio = CountingRadio::default();
+        let result = client.sync_all(&mut radio, &sync_store, SyncReason::BookClosed);
+        assert_radio_off(&radio);
+        result
+    });
+    assert!(gate.wait_reached(Duration::from_secs(10)));
+    store
+        .set_reading_status("book-meditations", "finished", "2026-12-19T09:00:00Z")
+        .unwrap();
+    gate.release();
+    let _first = handle.join().unwrap().unwrap();
+    state.lock().unwrap().gate = None;
+    assert_eq!(
+        store
+            .get_book("book-meditations")
+            .unwrap()
+            .unwrap()
+            .reading_status,
+        "finished"
+    );
+    let pushed = state.lock().unwrap().progress["book-meditations"].clone();
+    assert_eq!(pushed.reading_status.as_deref(), Some("finished"));
+    assert_eq!(pushed.percent, 100.0);
+}
+
+#[test]
+fn cursor_is_only_saved_with_all_rows_and_injected_failure_rolls_back() {
+    for stream in ["library", "topics", "annotations", "progress"] {
+        let payload = vec![b'E'; 1024];
+        let mut initial = MockNostosState::new(payload.clone());
+        initial.truncate_first_download = false;
+        let state = Arc::new(Mutex::new(initial));
+        let server_url = spawn_mock_nostos(Arc::clone(&state));
+        let dir = tempdir().unwrap();
+        let paths = env_paths(&dir);
+        let store = RuelleStore::open(paths.db_path()).unwrap();
+        let client = fast_client(&paths);
+        let mut radio = CountingRadio::default();
+        pair_fast(&client, &mut radio, &store, &server_url);
+        let _ = client
+            .sync_all(&mut radio, &store, SyncReason::BookClosed)
+            .unwrap();
+
+        let cursor_key = match stream {
+            "library" => {
+                let mut st = state.lock().unwrap();
+                let _extra = make_library_book(
+                    "remote-book-2",
+                    "Remote Two",
+                    &payload,
+                    "unread",
+                    vec![],
+                    "2026-12-18T00:00:00Z",
+                );
+                st.books.push(_extra);
+                "library_cursor"
+            }
+            "topics" => {
+                state.lock().unwrap().topics.insert(
+                    "remote-topic-1".into(),
+                    TopicDto {
+                        topic_id: "remote-topic-1".into(),
+                        name: "Remote Topic".into(),
+                        normalized_name: normalize_topic_name("Remote Topic"),
+                        description: Some("pulled".into()),
+                        kind_id: None,
+                        kind_source: Some(TopicKindSource::Reader),
+                        updated_at: "2026-12-18T00:00:00Z".into(),
+                        deleted: false,
+                    },
+                );
+                "topics_cursor"
+            }
+            "annotations" => {
+                state.lock().unwrap().annotations.insert(
+                    "remote-ann-1".into(),
+                    AnnotationDto {
+                        note_id: "remote-ann-1".into(),
+                        book_id: "book-meditations".into(),
+                        kind: NoteKind::Note,
+                        selected_text: Some("from server".into()),
+                        content: "remote note".into(),
+                        highlight_colour: Some(HighlightColour::Blue),
+                        cfi_range: None,
+                        source_anchor_kind: SourceAnchorKind::EpubCfi,
+                        source_anchor_value: None,
+                        context_before: None,
+                        context_after: None,
+                        passage_title: None,
+                        passage_end: None,
+                        topic_ids: vec![],
+                        created_at: "2026-12-18T00:00:00Z".into(),
+                        updated_at: "2026-12-18T00:00:00Z".into(),
+                        base_updated_at: None,
+                        deleted_at: None,
+                    },
+                );
+                "annotations_cursor"
+            }
+            _ => {
+                state.lock().unwrap().progress.insert(
+                    "book-meditations".into(),
+                    ProgressEntryDto {
+                        book_id: "book-meditations".into(),
+                        locator: "remote-progress-locator".into(),
+                        percent: 66.0,
+                        reading_status: Some("reading".into()),
+                        updated_at: "2026-12-20T00:00:00Z".into(),
+                    },
+                );
+                "progress_cursor"
+            }
+        };
+        store.set_kv(cursor_key, "cursor-before").unwrap();
+        let db = paths.db_path();
+        {
+            let conn = ruelle_core::store::sqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_cursor_insert BEFORE INSERT ON sync_kv
+                   WHEN NEW.key = '{cursor_key}'
+                   BEGIN SELECT RAISE(ABORT, 'injected cursor failure'); END;
+                 CREATE TRIGGER fail_cursor_update BEFORE UPDATE ON sync_kv
+                   WHEN NEW.key = '{cursor_key}'
+                   BEGIN SELECT RAISE(ABORT, 'injected cursor failure'); END;"
+            ))
+            .unwrap();
+        }
+        let failed = client.sync_all(&mut radio, &store, SyncReason::BookClosed);
+        assert!(failed.is_err(), "{stream}: injected failure must fail sync");
+        assert_radio_off(&radio);
+        assert_eq!(
+            store.get_kv(cursor_key).unwrap().as_deref(),
+            Some("cursor-before"),
+            "{stream}: cursor must not move on failure"
+        );
+        match stream {
+            "library" => assert!(store.get_book("remote-book-2").unwrap().is_none()),
+            "topics" => assert!(store.get_topic("remote-topic-1").unwrap().is_none()),
+            "annotations" => assert!(store.get_annotation("remote-ann-1").unwrap().is_none()),
+            _ => assert_eq!(
+                store
+                    .get_progress("book-meditations")
+                    .unwrap()
+                    .unwrap()
+                    .remote_locator,
+                None
+            ),
+        }
+        {
+            let conn = ruelle_core::store::sqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_cursor_insert; DROP TRIGGER fail_cursor_update;")
+                .unwrap();
+        }
+        client
+            .sync_all(&mut radio, &store, SyncReason::BookClosed)
+            .unwrap();
+        assert_radio_off(&radio);
+        assert_ne!(
+            store.get_kv(cursor_key).unwrap().as_deref(),
+            Some("cursor-before"),
+            "{stream}: next clean sync repairs the cursor"
+        );
+        match stream {
+            "library" => assert!(store.get_book("remote-book-2").unwrap().is_some()),
+            "topics" => assert!(store.get_topic("remote-topic-1").unwrap().is_some()),
+            "annotations" => assert!(store.get_annotation("remote-ann-1").unwrap().is_some()),
+            _ => assert_eq!(
+                store
+                    .get_progress("book-meditations")
+                    .unwrap()
+                    .unwrap()
+                    .remote_locator
+                    .as_deref(),
+                Some("remote-progress-locator")
+            ),
+        }
+    }
+}
+
+#[test]
+fn sync_and_writes_survive_a_write_lock_held_by_the_other_process() {
+    let mut initial = MockNostosState::new(vec![b'E'; 1024]);
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    let locker_db = paths.db_path();
+    let locker = thread::spawn(move || {
+        let conn = ruelle_core::store::sqlite::Connection::open(&locker_db).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        thread::sleep(Duration::from_millis(1300));
+        conn.execute_batch("ROLLBACK;").unwrap();
+    });
+    thread::sleep(Duration::from_millis(150));
+    let started = Instant::now();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(summary.annotations_pushed, 1);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    locker.join().unwrap();
+    assert_radio_off(&radio);
+    store
+        .update_annotation_note(&note_id, "saved after the lock")
+        .unwrap();
+    assert_eq!(
+        store.get_annotation(&note_id).unwrap().unwrap().content,
+        "saved after the lock"
+    );
+}
+
+#[test]
+fn wrong_clock_highlight_is_sent_and_local_reading_place_is_kept() {
+    let payload = vec![b'E'; 1024];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+    {
+        let conn = ruelle_core::store::sqlite::Connection::open(paths.db_path()).unwrap();
+        conn.execute_batch(&format!(
+            "UPDATE annotations
+             SET created_at = '1970-01-01T00:00:01Z', updated_at = '1970-01-01T00:00:01Z'
+             WHERE note_id = '{note_id}';
+             UPDATE progress
+             SET updated_at = '1970-01-01T00:00:01Z' WHERE book_id = 'book-meditations';"
+        ))
+        .unwrap();
+    }
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(summary.annotations_pushed, 1);
+    assert_radio_off(&radio);
+    let remote = state
+        .lock()
+        .unwrap()
+        .annotations
+        .get(&note_id)
+        .cloned()
+        .expect("wrong-clock highlight must reach Nostos");
+    assert_eq!(remote.content, "Offline note written on Kobo.");
+    let local_ann = store.get_annotation(&note_id).unwrap().unwrap();
+    assert_eq!(local_ann.content, "Offline note written on Kobo.");
+    let local_progress = store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(
+        local_progress.locator, "epubcfi(/6/8!/4/2)",
+        "the local reading place stays local despite the server clock"
+    );
+    assert_eq!(
+        local_progress.remote_locator.as_deref(),
+        Some("epubcfi(/6/6!/4/12)"),
+        "the newer server clock is still offered instead of silently losing"
+    );
+    assert_eq!(
+        state.lock().unwrap().progress["book-meditations"].percent,
+        58.0,
+        "the fake server keeps its later wall-clock progress"
+    );
+}
+
+struct StressRng(u64);
+
+impl StressRng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+#[test]
+fn two_connection_stress_with_random_edits_and_failed_syncs_converges_exactly() {
+    let rounds: usize = std::env::var("RUELLE_STRESS_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let seed: u64 = std::env::var("RUELLE_STRESS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x0005_eed4_u64);
+    assert!(rounds > 0);
+
+    let mut initial = MockNostosState::new(vec![b'S'; 512]);
+    initial.truncate_first_download = false;
+    initial.delay_ms = 2;
+    initial.annotations_delta = true;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_radio_off(&radio);
+    // A topic created on Nostos after the first sync, colliding with one the
+    // user will create offline, exercises topic remapping under load.
+    state.lock().unwrap().topics.insert(
+        "server-remapped-topic".into(),
+        TopicDto {
+            topic_id: "server-remapped-topic".into(),
+            name: "Remapped Topic".into(),
+            normalized_name: normalize_topic_name("Remapped Topic"),
+            description: Some("exists on server".into()),
+            kind_id: None,
+            kind_source: Some(TopicKindSource::Reader),
+            updated_at: "2026-12-18T12:00:00Z".into(),
+            deleted: false,
+        },
+    );
+
+    let (user_go_tx, user_go_rx) = mpsc::channel::<()>();
+    let (sync_go_tx, sync_go_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let user_paths = paths.clone();
+    let user_done = done_tx.clone();
+    let user = thread::spawn(move || {
+        let store = RuelleStore::open(user_paths.db_path()).unwrap();
+        let mut rng = StressRng::new(seed ^ 0x00a1_1ce5);
+        let mut notes: Vec<String> = Vec::new();
+        let mut topics: Vec<String> = store
+            .list_topics(None)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.topic_id)
+            .collect();
+        let topic_names = ["Stress Topic 1", "Stress Topic 2", "Remapped Topic"];
+        let colours = HighlightColour::ALL;
+        let mut counter = 0u64;
+
+        for round in 0..rounds {
+            user_go_rx.recv().expect("user round start channel closed");
+            if round == 0 {
+                let t = store
+                    .ensure_topic("Remapped Topic", None, Some("local"))
+                    .unwrap();
+                if !topics.contains(&t.topic_id) {
+                    topics.push(t.topic_id);
+                }
+            }
+            let ops = 3 + (rng.next() as usize % 5);
+            for _ in 0..ops {
+                counter += 1;
+                let op = rng.next() % 7;
+                match op {
+                    0 | 1 => {
+                        let colour = colours[(rng.next() as usize) % colours.len()];
+                        let mut tids = Vec::new();
+                        if !topics.is_empty() && rng.next().is_multiple_of(2) {
+                            tids.push(topics[(rng.next() as usize) % topics.len()].clone());
+                        }
+                        let ann = store
+                            .create_annotation(NewAnnotation {
+                                book_id: "book-meditations".into(),
+                                kind: NoteKind::Note,
+                                selected_text: Some(format!("quote {round}-{counter}")),
+                                content: format!("stress note {round}-{counter}"),
+                                highlight_colour: colour,
+                                cfi_range: Some(format!(
+                                    "epubcfi(/6/2!/4/{},/1:0,/1:5)",
+                                    (counter % 40) + 2
+                                )),
+                                source_anchor_kind: SourceAnchorKind::EpubCfi,
+                                source_anchor_value: Some(format!(
+                                    "epubcfi(/6/2!/4/{})",
+                                    (counter % 40) + 2
+                                )),
+                                context_before: None,
+                                context_after: None,
+                                passage_title: None,
+                                passage_end: None,
+                                topic_ids: tids,
+                            })
+                            .unwrap();
+                        notes.push(ann.note_id);
+                    }
+                    2 => {
+                        if !notes.is_empty() {
+                            let id = notes[(rng.next() as usize) % notes.len()].clone();
+                            if let Some(ann) = store.get_annotation(&id).unwrap() {
+                                if ann.deleted_at.is_none() {
+                                    store
+                                        .update_annotation_note(
+                                            &id,
+                                            &format!("edited note {round}-{counter}"),
+                                        )
+                                        .unwrap();
+                                }
+                            }
+                        }
+                    }
+                    3 => {
+                        if !notes.is_empty() {
+                            let id = notes[(rng.next() as usize) % notes.len()].clone();
+                            if let Some(ann) = store.get_annotation(&id).unwrap() {
+                                if ann.deleted_at.is_none() {
+                                    let colour = colours[(rng.next() as usize) % colours.len()];
+                                    store.update_annotation_colour(&id, colour).unwrap();
+                                }
+                            }
+                        }
+                    }
+                    4 => {
+                        if !topics.is_empty() && !notes.is_empty() {
+                            let id = notes[(rng.next() as usize) % notes.len()].clone();
+                            if let Some(ann) = store.get_annotation(&id).unwrap() {
+                                if ann.deleted_at.is_none() {
+                                    let tid = topics[(rng.next() as usize) % topics.len()].clone();
+                                    if rng.next().is_multiple_of(2) {
+                                        store.attach_topic(&id, &tid).unwrap();
+                                    } else {
+                                        store.detach_topic(&id, &tid).unwrap();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    5 => {
+                        if !notes.is_empty() {
+                            let id = notes[(rng.next() as usize) % notes.len()].clone();
+                            if let Some(ann) = store.get_annotation(&id).unwrap() {
+                                if ann.deleted_at.is_none() {
+                                    store.soft_delete_annotation(&id).unwrap();
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let percent = (rng.next() % 90 + 5) as u8;
+                        let locator = format!("epubcfi(/6/8!/4/{})", (rng.next() % 60) + 2);
+                        let updated_at = format!(
+                            "2026-12-19T00:00:{:02}.{:09}Z",
+                            (counter / 1_000_000_000) % 60,
+                            counter % 1_000_000_000
+                        );
+                        store
+                            .save_progress(&StoredProgress {
+                                book_id: "book-meditations".into(),
+                                locator,
+                                chapter_index: 0,
+                                page_index: percent as usize,
+                                total_pages: 100,
+                                percent,
+                                updated_at,
+                                remote_locator: None,
+                                remote_percent: None,
+                                remote_updated_at: None,
+                                dirty: true,
+                            })
+                            .unwrap();
+                    }
+                }
+            }
+            if round % 5 == 4 {
+                let name = topic_names[(round / 5) % topic_names.len()];
+                let topic = store
+                    .ensure_topic(name, None, Some(&format!("topic {round}")))
+                    .unwrap();
+                if !topics.contains(&topic.topic_id) {
+                    topics.push(topic.topic_id);
+                }
+            }
+            user_done.send(()).expect("user round done channel closed");
+        }
+        notes
+    });
+
+    let sync_state = Arc::clone(&state);
+    let sync_paths = paths.clone();
+    let sync_thread = thread::spawn(move || {
+        let store = RuelleStore::open(sync_paths.db_path()).unwrap();
+        let client = fast_client(&sync_paths);
+        let mut radio = CountingRadio::default();
+        let mut rng = StressRng::new(seed ^ 0x0005_c17c);
+        let endpoints = ["library", "topics", "annotations", "progress"];
+        for round in 0..rounds {
+            sync_go_rx.recv().expect("sync round start channel closed");
+            let mut expect_definite_fail = false;
+            {
+                let mut st = sync_state.lock().unwrap();
+                st.faults.clear();
+                st.cancel_at = None;
+                let roll = rng.next() % 100;
+                if roll < 8 {
+                    let ep = endpoints[(rng.next() as usize) % endpoints.len()];
+                    st.push_fault(ep, Fault::Garbage);
+                    expect_definite_fail = true;
+                } else if roll < 14 {
+                    let ep = endpoints[(rng.next() as usize) % endpoints.len()];
+                    for _ in 0..3 {
+                        st.push_fault(ep, Fault::Status(500));
+                    }
+                    expect_definite_fail = true;
+                } else if roll < 20 {
+                    let ep = endpoints[(rng.next() as usize) % endpoints.len()];
+                    st.push_fault(ep, Fault::Status(503));
+                } else if roll < 23 {
+                    let ep = endpoints[(rng.next() as usize) % endpoints.len()];
+                    st.cancel_at = Some((ep.into(), client.cancel_handle()));
+                }
+            }
+            let result = client.sync_all(&mut radio, &store, SyncReason::BookClosed);
+            assert_radio_off(&radio);
+            if expect_definite_fail {
+                assert!(
+                    result.is_err(),
+                    "injected fault must fail sync round {round}: {result:?}"
+                );
+            }
+            {
+                let mut st = sync_state.lock().unwrap();
+                st.faults.clear();
+                st.cancel_at = None;
+            }
+            done_tx.send(()).expect("sync round done channel closed");
+        }
+    });
+
+    for _ in 0..rounds {
+        user_go_tx.send(()).expect("user worker stopped");
+        sync_go_tx.send(()).expect("sync worker stopped");
+        let mut finished = 0usize;
+        while finished < 2 {
+            match done_rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(()) => finished += 1,
+                Err(err) => panic!("stress round did not finish: {err:?}"),
+            }
+        }
+    }
+    drop(user_go_tx);
+    drop(sync_go_tx);
+    let notes = user.join().expect("user thread");
+    sync_thread.join().expect("sync thread");
+
+    // One clean sync after both stop must settle everything.
+    state.lock().unwrap().delay_ms = 0;
+    let final_summary = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .expect("final clean sync");
+    assert_radio_off(&radio);
+    assert!(
+        store.dirty_annotations().unwrap().is_empty(),
+        "dirty annotations remain after final sync: {final_summary:?}"
+    );
+    assert!(store.dirty_topics().unwrap().is_empty());
+    assert!(store.dirty_progress().unwrap().is_empty());
+
+    let st = state.lock().unwrap();
+    let tracked: BTreeSet<String> = notes.into_iter().collect();
+    let remote_ids: BTreeSet<String> = st.annotations.keys().cloned().collect();
+    assert_eq!(tracked, remote_ids, "every note reached the server");
+    for (note_id, remote) in &st.annotations {
+        let local = store
+            .get_annotation(note_id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{note_id} missing from local store"));
+        assert_eq!(local.book_id, remote.book_id, "{note_id} book");
+        assert_eq!(local.kind, remote.kind, "{note_id} kind");
+        assert_eq!(local.selected_text, remote.selected_text, "{note_id} quote");
+        assert_eq!(local.content, remote.content, "{note_id} content");
+        assert_eq!(
+            local.highlight_colour,
+            remote.highlight_colour.unwrap_or_default(),
+            "{note_id} colour"
+        );
+        assert_eq!(local.cfi_range, remote.cfi_range, "{note_id} cfi");
+        assert_eq!(
+            local.source_anchor_kind, remote.source_anchor_kind,
+            "{note_id} anchor"
+        );
+        assert_eq!(
+            local.source_anchor_value, remote.source_anchor_value,
+            "{note_id} anchor value"
+        );
+        assert_eq!(local.created_at, remote.created_at, "{note_id} created");
+        assert_eq!(local.updated_at, remote.updated_at, "{note_id} updated");
+        assert_eq!(local.deleted_at, remote.deleted_at, "{note_id} deleted");
+        let mut local_topics = local.topic_ids.clone();
+        let mut remote_topics = remote.topic_ids.clone();
+        local_topics.sort();
+        remote_topics.sort();
+        assert_eq!(local_topics, remote_topics, "{note_id} topics");
+    }
+
+    let local_topics = store.list_topics(None).unwrap();
+    assert_eq!(
+        local_topics.len(),
+        st.topics.len(),
+        "local topics: {:?}, server topics: {:?}",
+        local_topics.iter().map(|t| &t.name).collect::<Vec<_>>(),
+        st.topics.values().map(|t| &t.name).collect::<Vec<_>>()
+    );
+    for local in &local_topics {
+        let remote = st
+            .topics
+            .get(&local.topic_id)
+            .unwrap_or_else(|| panic!("topic {} missing on server", local.name));
+        assert_eq!(local.name, remote.name);
+        assert_eq!(local.normalized_name, remote.normalized_name);
+        assert_eq!(local.description, remote.description);
+        assert_eq!(local.kind_id, remote.kind_id);
+        assert_eq!(local.kind_source, remote.kind_source);
+        assert_eq!(local.updated_at, remote.updated_at);
+        assert_eq!(local.deleted, remote.deleted);
+    }
+
+    let local_progress = store.get_progress("book-meditations").unwrap().unwrap();
+    let remote_progress = &st.progress["book-meditations"];
+    assert_eq!(local_progress.locator, remote_progress.locator);
+    assert_eq!(
+        local_progress.percent,
+        remote_progress.percent.round().clamp(0.0, 100.0) as u8
+    );
+    assert_eq!(local_progress.updated_at, remote_progress.updated_at);
+    assert!(!local_progress.dirty);
+    let local_book = store.get_book("book-meditations").unwrap().unwrap();
+    assert_eq!(local_book.reading_status, st.books[0].reading_status);
+    let _ = final_summary;
 }
