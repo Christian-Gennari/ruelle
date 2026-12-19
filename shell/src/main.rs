@@ -5,18 +5,24 @@
 //! `ruelled` over a local Unix domain socket (`/tmp/ruelled.sock`).
 
 use ruelle_core::{AppState, Screen};
-use ruelle_platform::kobo::{detect, KoboControls, KoboDisplay, KoboInput};
+use ruelle_platform::kobo::detect::TouchTransform;
+use ruelle_platform::kobo::input::{touch_range, InputDecoder, RawEvdevEvent};
+use ruelle_platform::kobo::{detect, KoboControls, KoboDisplay};
 use ruelle_platform::{
     DeviceProfile, Display, DisplaySpec, HardwareButton, HardwareControls, InputEvent, Rect,
     RefreshMode,
 };
 use ruelle_protocol::{DaemonRequest, DaemonResponse, SyncReason};
 use ruelle_shell::{Action, FontPack, Shell, ShellSignal};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct HeadlessBuffer {
     spec: DisplaySpec,
@@ -73,9 +79,224 @@ const AUTO_SLEEP: Duration = Duration::from_secs(15 * 60);
 const POWER_CHECK: Duration = Duration::from_secs(2);
 /// Pause between refused suspend attempts.
 const SUSPEND_RETRY_DELAY: Duration = Duration::from_secs(3);
+/// Pause between status requests while a manual sync runs.
+const PROGRESS_POLL: Duration = Duration::from_millis(500);
+/// The watchdog allows 120 s; refresh the promise half as often at most.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 
 /// Longest wait for ruelled to power Wi-Fi off before sleep.
 const RADIO_OFF_LIMIT: Duration = Duration::from_secs(20);
+
+/// Reads `/dev/input/event*` without blocking, with one descriptor set that can
+/// be polled so an idle Kobo sleeps instead of waking 60 times a second.
+struct InputDevices {
+    devices: Vec<File>,
+    decoder: InputDecoder,
+}
+
+impl InputDevices {
+    fn open_all(mut transform: TouchTransform, screen_w: u32, screen_h: u32) -> io::Result<Self> {
+        let mut devices = Vec::new();
+        for idx in 0..8 {
+            let path = format!("/dev/input/event{idx}");
+            if let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                if let Some((mx, my)) = touch_range(&file) {
+                    eprintln!(
+                        "ruelle-input: calibrated touch from {path} raw_max={mx}x{my} (swap_xy={}, mirror_x={}, mirror_y={})",
+                        transform.swap_xy, transform.mirror_x, transform.mirror_y
+                    );
+                    transform.raw_max_x = mx;
+                    transform.raw_max_y = my;
+                }
+                devices.push(file);
+            }
+        }
+        Ok(Self {
+            devices,
+            decoder: InputDecoder::new(transform, screen_w, screen_h),
+        })
+    }
+
+    fn fds(&self) -> Vec<RawFd> {
+        self.devices.iter().map(|d| d.as_raw_fd()).collect()
+    }
+
+    fn poll_events(&mut self) -> Vec<(i64, InputEvent)> {
+        let mut out = Vec::new();
+        let ev_size = std::mem::size_of::<libc::input_event>();
+        let mut raw_buf = vec![0u8; ev_size];
+
+        for dev in &mut self.devices {
+            loop {
+                match dev.read_exact(&mut raw_buf) {
+                    Ok(()) => {
+                        // SAFETY: `raw_buf` has exact size of `libc::input_event`.
+                        let ev: libc::input_event = unsafe {
+                            std::ptr::read_unaligned(raw_buf.as_ptr() as *const libc::input_event)
+                        };
+                        if let Some(decoded) = self.decoder.push(RawEvdevEvent {
+                            ev_type: ev.type_,
+                            code: ev.code,
+                            value: ev.value,
+                        }) {
+                            #[allow(clippy::unnecessary_cast)]
+                            let ms = ev.time.tv_sec as i64 * 1000 + ev.time.tv_usec as i64 / 1000;
+                            out.push((ms, decoded));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Blocks in `poll(2)` until an input descriptor or the wake pipe is ready, or
+/// the timeout expires. Returns true when something is ready.
+fn wait_ready(fds: &[RawFd], wake: Option<RawFd>, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut pollfds: Vec<libc::pollfd> = fds
+        .iter()
+        .chain(wake.iter())
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let millis = if remaining.is_zero() {
+            0
+        } else {
+            remaining
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(i32::MAX as u128) as i32
+        };
+        for p in &mut pollfds {
+            p.revents = 0;
+        }
+        // SAFETY: `pollfds` is a valid mutable array for the syscall duration.
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, millis) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        return Ok(pollfds.iter().any(|p| p.revents != 0));
+    }
+}
+
+struct WakePipe {
+    read: File,
+    write: Arc<File>,
+}
+
+#[derive(Clone)]
+struct Waker {
+    write: Arc<File>,
+}
+
+impl Waker {
+    fn wake(&self) {
+        let _ = (&*self.write).write(&[1u8]);
+    }
+}
+
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` has room for two descriptors.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors are newly created and owned here.
+        let read = unsafe { File::from_raw_fd(fds[0]) };
+        let write = unsafe { File::from_raw_fd(fds[1]) };
+        Ok(Self {
+            read,
+            write: Arc::new(write),
+        })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+
+    fn waker(&self) -> Waker {
+        Waker {
+            write: Arc::clone(&self.write),
+        }
+    }
+
+    fn drain(&mut self) {
+        let mut buf = [0u8; 64];
+        loop {
+            match self.read.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn ipc_timeout_for(req: &DaemonRequest) -> Duration {
+    match req {
+        DaemonRequest::Status => Duration::from_secs(3),
+        DaemonRequest::CancelSync | DaemonRequest::Unpair => Duration::from_secs(5),
+        DaemonRequest::RadioOff => Duration::from_secs(25),
+        DaemonRequest::ExportMarkdown { .. } | DaemonRequest::WifiListSaved => {
+            Duration::from_secs(60)
+        }
+        DaemonRequest::StartPair { .. }
+        | DaemonRequest::PollPair { .. }
+        | DaemonRequest::WifiScan
+        | DaemonRequest::WifiConnect { .. }
+        | DaemonRequest::CheckUpdate => Duration::from_secs(120),
+        DaemonRequest::ReindexBooks | DaemonRequest::InstallUpdate { .. } => {
+            Duration::from_secs(30 * 60)
+        }
+        DaemonRequest::SyncNow { .. } | DaemonRequest::DownloadBook { .. } => {
+            Duration::from_secs(3 * 3600)
+        }
+        DaemonRequest::UsbConnect => Duration::from_secs(7 * 24 * 3600),
+        DaemonRequest::RevertToNickel => Duration::from_secs(10),
+    }
+}
+
+fn ipc_error_text(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => {
+            "ruelled is not running".into()
+        }
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            "ruelled did not answer in time".into()
+        }
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted => "ruelled closed the connection".into(),
+        _ => "ruelled is unreachable".into(),
+    }
+}
 
 /// Sends `req` and waits at most `limit` for the answer.
 fn send_with_limit(
@@ -86,7 +307,7 @@ fn send_with_limit(
     let (tx, rx) = std::sync::mpsc::channel();
     let socket = socket.to_path_buf();
     thread::spawn(move || {
-        let _ = tx.send(send_daemon_ipc(&socket, &req));
+        let _ = tx.send(send_daemon_ipc_with_timeout(&socket, &req, limit));
     });
     rx.recv_timeout(limit).ok()
 }
@@ -115,20 +336,29 @@ fn radio_off_before_sleep(socket: &Path) {
 
 /// Waits up to `delay`, returning true as soon as the power button is pressed
 /// or the cover is opened.
-fn wake_requested(input: &mut KoboInput, delay: Duration) -> bool {
-    let deadline = std::time::Instant::now() + delay;
-    while std::time::Instant::now() < deadline {
-        if input.poll_events().into_iter().any(|(_, ev)| {
-            matches!(
-                ev,
-                InputEvent::ButtonPress(HardwareButton::Power) | InputEvent::CoverOpened
-            )
-        }) {
-            return true;
+fn wake_requested(input: &mut InputDevices, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
         }
-        thread::sleep(Duration::from_millis(50));
+        let remaining = deadline - now;
+        match wait_ready(&input.fds(), None, remaining) {
+            Ok(true) => {
+                if input.poll_events().into_iter().any(|(_, ev)| {
+                    matches!(
+                        ev,
+                        InputEvent::ButtonPress(HardwareButton::Power) | InputEvent::CoverOpened
+                    )
+                }) {
+                    return true;
+                }
+            }
+            Ok(false) => return false,
+            Err(_) => thread::sleep(remaining.min(Duration::from_millis(50))),
+        }
     }
-    false
 }
 
 /// Shows the sleep screen and suspends. Returns when the reader wakes the Kobo,
@@ -139,7 +369,7 @@ fn sleep_until_woken(
     shell: &mut Shell,
     display: &mut KoboDisplay,
     controls: &mut KoboControls,
-    input: &mut KoboInput,
+    input: &mut InputDevices,
     socket: &Path,
 ) {
     // Show the sleep screen and turn the light off first, so the button
@@ -197,7 +427,11 @@ fn sleep_until_woken(
     shell.render(display, RefreshMode::Full);
 }
 
-fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+fn send_daemon_ipc_with_timeout(
+    socket: &Path,
+    req: &DaemonRequest,
+    timeout: Duration,
+) -> Result<DaemonResponse, String> {
     // Long blocking daemon calls are not hangs.
     heartbeat(match req {
         DaemonRequest::SyncNow { .. } | DaemonRequest::DownloadBook { .. } => 3 * 3600,
@@ -212,22 +446,52 @@ fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonRespon
         | DaemonRequest::InstallUpdate { .. } => 30 * 60,
         _ => 5 * 60,
     });
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("ruelled unreachable: {e}"))?;
-    let encoded = serde_json::to_string(req).map_err(|e| format!("encode error: {e}"))?;
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|e| format!("ruelled unreachable: {}", ipc_error_text(&e)))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
+    let encoded = serde_json::to_string(req).map_err(|_| "cannot encode request".to_string())?;
     stream
         .write_all(encoded.as_bytes())
-        .map_err(|e| format!("write error: {e}"))?;
+        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
     stream
         .write_all(b"\n")
-        .map_err(|e| format!("write newline error: {e}"))?;
-    stream.flush().map_err(|e| format!("flush error: {e}"))?;
+        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
+    stream
+        .flush()
+        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("read error: {e}"))?;
-    serde_json::from_str(line.trim()).map_err(|e| format!("decode error: {e}"))
+    match reader.read_line(&mut line) {
+        Ok(0) => return Err("ruelled closed the connection".into()),
+        Ok(_) => {}
+        Err(e) => return Err(format!("ruelled IPC: {}", ipc_error_text(&e))),
+    }
+    if line.trim().is_empty() {
+        return Err("ruelled sent an invalid answer".into());
+    }
+    serde_json::from_str(line.trim()).map_err(|_| "ruelled sent an invalid answer".into())
+}
+
+fn spawn_ipc(
+    socket: &Path,
+    req: DaemonRequest,
+    timeout: Duration,
+    waker: &Waker,
+) -> std::sync::mpsc::Receiver<Result<DaemonResponse, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let socket = socket.to_path_buf();
+    let waker = waker.clone();
+    thread::spawn(move || {
+        let result = send_daemon_ipc_with_timeout(&socket, &req, timeout);
+        let _ = tx.send(result);
+        waker.wake();
+    });
+    rx
 }
 
 /// Exit code that asks `ruelle-boot.sh` to stop services, sync, and restart
@@ -243,10 +507,419 @@ const KOBO_UPDATE_PACKAGE: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
 enum KoboExit {
     /// Return to the boot shim (Return to Kobo Nickel).
     Normal,
-    /// Restart the device (e.g. to install a KoboRoot.tgz update).
+    /// Restart the device (e.g., to install a KoboRoot.tgz update).
     Restart,
     /// Start the newly installed Ruelle without restarting the Kobo.
     Relaunch,
+}
+
+enum PendingKind {
+    StartPair,
+    PollPair,
+    Unpair,
+    DownloadBook { book_id: String },
+    UsbConnect,
+    WifiListSaved,
+    WifiScan,
+    WifiConnect,
+    CheckUpdate,
+    InstallUpdate,
+    ReindexBooks { initial: bool },
+    ExportMarkdown,
+    RevertToNickel,
+    CancelSync,
+}
+
+struct PendingOp {
+    kind: PendingKind,
+    rx: std::sync::mpsc::Receiver<Result<DaemonResponse, String>>,
+}
+
+fn same_pending(a: &PendingKind, b: &PendingKind) -> bool {
+    match (a, b) {
+        (PendingKind::DownloadBook { book_id: x }, PendingKind::DownloadBook { book_id: y }) => {
+            x == y
+        }
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+struct InitialReindex {
+    done: bool,
+    attempts: u32,
+    retry_at: Option<Instant>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_daemon_result(
+    shell: &mut Shell,
+    display: &mut KoboDisplay,
+    kind: PendingKind,
+    result: Result<DaemonResponse, String>,
+    manual_sync: &mut Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>>,
+    status_rx: &mut Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>>,
+    initial_reindex: &mut InitialReindex,
+    usb_pending: &mut bool,
+) -> Option<KoboExit> {
+    match kind {
+        PendingKind::StartPair => {
+            match result {
+                Ok(DaemonResponse::Ok {
+                    pair: Some(pair), ..
+                }) => {
+                    shell.state.pair_code = Some(pair.code);
+                    shell.state.pair_id = Some(pair.pair_id);
+                    shell.state.pair_status = Some("Waiting for approval in Nostos…".into());
+                    shell.state.clear_status();
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell.state.pair_status = Some(message.clone());
+                    shell.state.set_status(format!("Pairing failed: {message}"));
+                }
+                Ok(_) => {
+                    shell.state.pair_status = Some("Unexpected daemon response".into());
+                }
+                Err(e) => {
+                    shell.state.pair_status = Some(e.clone());
+                    shell.state.set_status(e);
+                }
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::PollPair => {
+            match result {
+                Ok(DaemonResponse::Ok {
+                    pair_poll: Some(poll),
+                    ..
+                }) => {
+                    if poll.status == "approved" {
+                        let _ = shell.state.reload_from_store();
+                        shell.state.nostos_connected = true;
+                        shell.state.pair_code = None;
+                        shell.state.pair_id = None;
+                        shell.state.pair_status = None;
+                        shell.state.screen = Screen::Sync;
+                        shell.state.set_status("Paired with Nostos");
+                    } else {
+                        shell.state.pair_status = Some(if poll.status == "pending" {
+                            "Waiting for approval".into()
+                        } else {
+                            format!("Pairing: {}", poll.status)
+                        });
+                        shell.state.clear_status();
+                    }
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell.state.pair_status = Some(message.clone());
+                    shell
+                        .state
+                        .set_status(format!("Pair check failed: {message}"));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    shell.state.pair_status = Some(e.clone());
+                    shell.state.set_status(e);
+                }
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::Unpair => {
+            match result {
+                Ok(DaemonResponse::Ok { message, .. }) => {
+                    let _ = shell.state.reload_from_store();
+                    shell.state.set_status(message);
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell.state.set_status(format!("Unpair failed: {message}"));
+                }
+                Err(e) => shell.state.set_status(e),
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::DownloadBook { book_id } => {
+            match result {
+                Ok(DaemonResponse::Ok { .. }) => {
+                    shell.state.clear_status();
+                    let _ = shell.state.reload_from_store();
+                    let idx = shell.state.books.iter().position(|b| b.id == book_id);
+                    match idx {
+                        Some(i) if !shell.state.books[i].needs_download => {
+                            shell.apply_action(Action::OpenBook(i), display);
+                            return None;
+                        }
+                        _ => shell.state.set_status("Download finished; book missing"),
+                    }
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell
+                        .state
+                        .set_status(format!("Download failed: {message}"));
+                }
+                Err(e) => {
+                    shell.state.set_status(format!("Download error: {e}"));
+                }
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::UsbConnect => {
+            let mut reattached = false;
+            for _ in 0..15 {
+                if shell.state.store.reattach_after_usb().is_ok() {
+                    reattached = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if !reattached {
+                eprintln!("ruelle-shell: failed to reattach store after USB");
+            }
+            *usb_pending = false;
+            match result {
+                Ok(DaemonResponse::Ok { message, .. }) => {
+                    let _ = shell.state.reload_from_store();
+                    shell.state.set_status(message);
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    let _ = shell.state.reload_from_store();
+                    shell.state.set_status(format!("USB error: {message}"));
+                }
+                Err(e) => {
+                    let _ = shell.state.reload_from_store();
+                    shell.state.set_status(e);
+                }
+            }
+            if Path::new(KOBO_UPDATE_PACKAGE).is_file() {
+                shell
+                    .state
+                    .set_status("Kobo update found — restarting to install…");
+                shell.render(display, RefreshMode::Full);
+                return Some(KoboExit::Restart);
+            }
+            shell.render(display, RefreshMode::Full);
+        }
+        PendingKind::WifiListSaved => {
+            match result {
+                Ok(DaemonResponse::Ok {
+                    wifi_networks,
+                    message,
+                    ..
+                }) => {
+                    shell.state.wifi_networks = wifi_networks;
+                    if shell.state.wifi_ssid_draft.is_empty() {
+                        if let Some(first) = shell.state.wifi_networks.first() {
+                            shell.state.wifi_ssid_draft = first.ssid.clone();
+                        }
+                    }
+                    shell.state.wifi_status = Some(message);
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell.state.wifi_status = Some(message);
+                }
+                Err(e) => {
+                    shell.state.wifi_status = Some(e);
+                }
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::WifiScan => {
+            match result {
+                Ok(DaemonResponse::Ok {
+                    wifi_networks,
+                    message,
+                    ..
+                }) => {
+                    shell.state.wifi_networks = wifi_networks;
+                    shell.state.wifi_status = Some(message);
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell.state.wifi_status = Some(format!("Scan failed: {message}"));
+                }
+                Err(e) => {
+                    shell.state.wifi_status = Some(format!("Scan error: {e}"));
+                }
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::WifiConnect => {
+            match result {
+                Ok(DaemonResponse::Ok {
+                    wifi_networks,
+                    message,
+                    ..
+                }) => {
+                    if !wifi_networks.is_empty() {
+                        shell.state.wifi_networks = wifi_networks;
+                    }
+                    shell.state.wifi_password_draft.clear();
+                    shell.state.wifi_status = Some(message.clone());
+                    shell.state.set_status(message);
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell.state.wifi_status = Some(format!("Wi-Fi failed: {message}"));
+                    shell.state.set_status(format!("Wi-Fi failed: {message}"));
+                }
+                Err(e) => {
+                    shell.state.wifi_status = Some(format!("Wi-Fi error: {e}"));
+                    shell.state.set_status(e);
+                }
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::CheckUpdate => {
+            use ruelle_core::UpdateState;
+            match result {
+                Ok(DaemonResponse::Ok {
+                    update: Some(info), ..
+                }) => {
+                    shell.state.update_state = if info.available {
+                        UpdateState::Available {
+                            version: info.latest,
+                            size_bytes: info.size_bytes,
+                        }
+                    } else {
+                        UpdateState::UpToDate
+                    };
+                }
+                Ok(DaemonResponse::Ok { message, .. }) | Ok(DaemonResponse::Error { message }) => {
+                    shell.state.update_state = UpdateState::Failed;
+                    shell.state.set_status(message);
+                }
+                Err(e) => {
+                    shell.state.update_state = UpdateState::Failed;
+                    shell.state.set_status(e);
+                }
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::InstallUpdate => {
+            use ruelle_core::UpdateState;
+            match result {
+                Ok(DaemonResponse::Ok { .. }) => {
+                    let _ = shell.state.store.checkpoint_and_integrity_check();
+                    return Some(KoboExit::Relaunch);
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell.state.update_state = UpdateState::Failed;
+                    shell.state.set_status(message);
+                }
+                Err(e) => {
+                    shell.state.update_state = UpdateState::Failed;
+                    shell.state.set_status(e);
+                }
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::ReindexBooks { initial } => {
+            if initial {
+                match result {
+                    Ok(DaemonResponse::Ok { .. }) => {
+                        initial_reindex.done = true;
+                        if shell.state.books.is_empty()
+                            && shell.state.reload_from_store().is_ok()
+                            && !shell.state.books.is_empty()
+                        {
+                            if shell.state.screen == Screen::FirstRun {
+                                shell.state.screen = Screen::Library;
+                            }
+                            shell.render(display, RefreshMode::Full);
+                        }
+                    }
+                    Ok(DaemonResponse::Error { .. }) => {
+                        initial_reindex.done = true;
+                        if shell.state.books.is_empty() && shell.state.reload_from_store().is_ok() {
+                            shell.render(display, RefreshMode::Full);
+                        }
+                    }
+                    Err(_) => {
+                        if initial_reindex.attempts < 8 {
+                            initial_reindex.retry_at =
+                                Some(Instant::now() + Duration::from_millis(250));
+                        } else {
+                            initial_reindex.done = true;
+                        }
+                    }
+                }
+            } else {
+                match result {
+                    Ok(DaemonResponse::Ok { message, .. }) => {
+                        let _ = shell.state.reload_from_store();
+                        shell.state.set_status(message);
+                    }
+                    Ok(DaemonResponse::Error { message }) => {
+                        shell
+                            .state
+                            .set_status(format!("Re-index failed: {message}"));
+                    }
+                    Err(e) => shell.state.set_status(e),
+                }
+                shell.render(display, RefreshMode::Partial);
+            }
+        }
+        PendingKind::ExportMarkdown => {
+            match result {
+                Ok(DaemonResponse::Ok { message, .. }) => {
+                    shell.state.set_status(message);
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    shell.state.set_status(format!("Export failed: {message}"));
+                }
+                Err(e) => shell.state.set_status(e),
+            }
+            shell.render(display, RefreshMode::Partial);
+        }
+        PendingKind::RevertToNickel => match result {
+            Ok(DaemonResponse::Ok { .. }) => return Some(KoboExit::Normal),
+            Ok(DaemonResponse::Error { message }) => {
+                shell
+                    .state
+                    .set_status(format!("Could not return to Nickel: {message}"));
+                shell.render(display, RefreshMode::Partial);
+            }
+            Err(e) => {
+                shell
+                    .state
+                    .set_status(format!("Could not return to Nickel: {e}"));
+                shell.render(display, RefreshMode::Partial);
+            }
+        },
+        PendingKind::CancelSync => {
+            if let Err(e) = result {
+                if manual_sync.is_some() {
+                    *manual_sync = None;
+                    *status_rx = None;
+                    shell.state.fail_sync(e);
+                    shell.render(display, RefreshMode::Partial);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pdf_work_pending(shell: &Shell) -> bool {
+    let Some(book) = shell.state.active_book() else {
+        return false;
+    };
+    if !book.is_pdf() {
+        return false;
+    }
+    if !book.pdf_text_loaded && book.pdf.as_ref().is_some_and(|pdf| pdf.text_requested()) {
+        return true;
+    }
+    if !book.is_pdf_page_view() {
+        return false;
+    }
+    let Some(pdf) = book.pdf.as_ref() else {
+        return false;
+    };
+    let (w, h) = (shell.state.viewport_w, shell.state.viewport_h);
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let parts = pdf.parts_for_page(book.current_page, w, h, book.pdf_zoom);
+    let part = book.pdf_part.min(parts.saturating_sub(1));
+    let key = pdf.key_for(book.current_page, part, w, h, book.pdf_zoom);
+    !pdf.displayed_page().is_some_and(|(k, _)| k == key) && !pdf.failed_for(&key)
 }
 
 /// Open the library store, or keep the screen alive with an empty in-memory
@@ -284,13 +957,15 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
 
     let mut display = KoboDisplay::open(&info, "/dev/fb0")
         .map_err(|e| format!("failed opening /dev/fb0: {e}"))?;
-    let mut input = KoboInput::open_all(
+    let mut input = InputDevices::open_all(
         info.touch_transform,
         display.spec().width,
         display.spec().height,
     )
     .map_err(|e| format!("failed opening /dev/input/event*: {e}"))?;
     let mut controls = KoboControls::from_info(&info);
+    let mut wake = WakePipe::new().map_err(|e| format!("failed creating wake pipe: {e}"))?;
+    let waker = wake.waker();
 
     heartbeat(180); // startup deadline
     let fonts = FontPack::load_default()?;
@@ -304,42 +979,36 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
     shell.render(&mut display, RefreshMode::Full);
     eprintln!("ruelle-shell: first frame shown");
     heartbeat(120);
-    let mut last_beat = std::time::Instant::now();
+    let mut last_beat = Instant::now();
     // A book-close sync runs in the background so the library stays usable
     // while Wi-Fi comes up; ruelled serves one request at a time, so a later
     // foreground request simply waits for it.
     let mut background_sync: Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>> =
         None;
     let mut manual_sync: Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>> = None;
-    let mut last_progress_poll = std::time::Instant::now();
+    let mut status_rx: Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>> = None;
+    let mut pending: Vec<PendingOp> = Vec::new();
+    let mut usb_pending = false;
+    let mut last_progress_poll = Instant::now();
     let mut reload_pending = false;
-    let mut last_input = std::time::Instant::now();
-
-    // On first launch with an empty library, ask ruelled to index any existing
-    // sideloaded EPUB/PDF books in /mnt/onboard/Books/ after the initial frame
-    // is already visible on screen.
-    if shell.state.books.is_empty() {
-        for _ in 0..8 {
-            if send_daemon_ipc(&socket_path, &DaemonRequest::ReindexBooks).is_ok() {
-                if shell.state.reload_from_store().is_ok() && !shell.state.books.is_empty() {
-                    if shell.state.screen == Screen::FirstRun {
-                        shell.state.screen = Screen::Library;
-                    }
-                    shell.render(&mut display, RefreshMode::Full);
-                }
-                break;
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-    }
+    let mut last_input = Instant::now();
+    let mut initial_reindex = InitialReindex {
+        done: !shell.state.books.is_empty(),
+        attempts: 0,
+        retry_at: Some(Instant::now()),
+    };
 
     loop {
-        let events = input.poll_events();
+        let events = if usb_pending {
+            Vec::new()
+        } else {
+            input.poll_events()
+        };
         let had_events = !events.is_empty();
         if had_events || manual_sync.is_some() {
-            last_input = std::time::Instant::now();
+            last_input = Instant::now();
         }
-        if last_input.elapsed() >= AUTO_SLEEP {
+        if !usb_pending && last_input.elapsed() >= AUTO_SLEEP {
             sleep_until_woken(
                 &mut shell,
                 &mut display,
@@ -347,7 +1016,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                 &mut input,
                 &socket_path,
             );
-            last_input = std::time::Instant::now();
+            last_input = Instant::now();
         }
         for (at_ms, ev) in events {
             match ev {
@@ -359,6 +1028,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                         &mut input,
                         &socket_path,
                     );
+                    last_input = Instant::now();
                 }
                 other => {
                     if shell.handle_input_at(other, at_ms, &mut display) {
@@ -371,396 +1041,232 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                     reason: SyncReason::BookClosed,
                                 } => {
                                     if background_sync.is_none() {
-                                        let (tx, rx) = std::sync::mpsc::channel();
-                                        let socket = socket_path.clone();
-                                        thread::spawn(move || {
-                                            let _ = tx.send(send_daemon_ipc(
-                                                &socket,
-                                                &DaemonRequest::SyncNow {
-                                                    reason: SyncReason::BookClosed,
-                                                },
-                                            ));
-                                        });
-                                        background_sync = Some(rx);
+                                        let req = DaemonRequest::SyncNow {
+                                            reason: SyncReason::BookClosed,
+                                        };
+                                        background_sync = Some(spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        ));
                                     }
                                 }
                                 ShellSignal::RequestSync { reason } => {
                                     if manual_sync.is_none() {
-                                        let (tx, rx) = std::sync::mpsc::channel();
-                                        let socket = socket_path.clone();
-                                        thread::spawn(move || {
-                                            let _ = tx.send(send_daemon_ipc(
-                                                &socket,
-                                                &DaemonRequest::SyncNow { reason },
-                                            ));
-                                        });
-                                        manual_sync = Some(rx);
-                                        last_progress_poll = std::time::Instant::now();
+                                        manual_sync = Some(spawn_ipc(
+                                            &socket_path,
+                                            DaemonRequest::SyncNow { reason },
+                                            ipc_timeout_for(&DaemonRequest::SyncNow { reason }),
+                                            &waker,
+                                        ));
+                                        last_progress_poll = Instant::now();
                                     }
                                 }
                                 ShellSignal::RequestCancelSync => {
-                                    let _ =
-                                        send_daemon_ipc(&socket_path, &DaemonRequest::CancelSync);
+                                    let kind = PendingKind::CancelSync;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::CancelSync;
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
+                                    }
                                 }
                                 ShellSignal::RequestStartPair {
                                     server_url,
                                     device_name,
                                 } => {
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::StartPair {
+                                    let kind = PendingKind::StartPair;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::StartPair {
                                             server_url,
                                             device_name,
-                                        },
-                                    ) {
-                                        Ok(DaemonResponse::Ok {
-                                            pair: Some(pair), ..
-                                        }) => {
-                                            shell.state.pair_code = Some(pair.code);
-                                            shell.state.pair_id = Some(pair.pair_id);
-                                            shell.state.pair_status =
-                                                Some("Waiting for approval in Nostos…".into());
-                                            shell.state.clear_status();
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell.state.pair_status = Some(message.clone());
-                                            shell
-                                                .state
-                                                .set_status(format!("Pairing failed: {message}"));
-                                        }
-                                        Ok(_) => {
-                                            shell.state.pair_status =
-                                                Some("Unexpected daemon response".into());
-                                        }
-                                        Err(e) => {
-                                            shell.state.pair_status = Some(e.clone());
-                                            shell.state.set_status(e);
-                                        }
+                                        };
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestPollPair {
                                     server_url,
                                     pair_id,
                                 } => {
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::PollPair {
+                                    let kind = PendingKind::PollPair;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::PollPair {
                                             server_url,
                                             pair_id,
-                                        },
-                                    ) {
-                                        Ok(DaemonResponse::Ok {
-                                            pair_poll: Some(poll),
-                                            ..
-                                        }) => {
-                                            if poll.status == "approved" {
-                                                let _ = shell.state.reload_from_store();
-                                                shell.state.nostos_connected = true;
-                                                shell.state.pair_code = None;
-                                                shell.state.pair_id = None;
-                                                shell.state.pair_status = None;
-                                                shell.state.screen = Screen::Sync;
-                                                shell.state.set_status("Paired with Nostos");
-                                            } else {
-                                                shell.state.pair_status =
-                                                    Some(if poll.status == "pending" {
-                                                        "Waiting for approval".into()
-                                                    } else {
-                                                        format!("Pairing: {}", poll.status)
-                                                    });
-                                                shell.state.clear_status();
-                                            }
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell.state.pair_status = Some(message.clone());
-                                            shell.state.set_status(format!(
-                                                "Pair check failed: {message}"
-                                            ));
-                                        }
-                                        Ok(_) => {}
-                                        Err(e) => {
-                                            shell.state.pair_status = Some(e.clone());
-                                            shell.state.set_status(e);
-                                        }
+                                        };
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestUnpair => {
-                                    match send_daemon_ipc(&socket_path, &DaemonRequest::Unpair) {
-                                        Ok(DaemonResponse::Ok { message, .. }) => {
-                                            let _ = shell.state.reload_from_store();
-                                            shell.state.set_status(message);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell
-                                                .state
-                                                .set_status(format!("Unpair failed: {message}"));
-                                        }
-                                        Err(e) => shell.state.set_status(e),
+                                    let kind = PendingKind::Unpair;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::Unpair;
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestDownloadBook { book_id } => {
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::DownloadBook {
-                                            book_id: book_id.clone(),
-                                        },
-                                    ) {
-                                        Ok(DaemonResponse::Ok { .. }) => {
-                                            shell.state.clear_status();
-                                            let _ = shell.state.reload_from_store();
-                                            let idx = shell
-                                                .state
-                                                .books
-                                                .iter()
-                                                .position(|b| b.id == book_id);
-                                            match idx {
-                                                Some(i) if !shell.state.books[i].needs_download => {
-                                                    shell.apply_action(
-                                                        Action::OpenBook(i),
-                                                        &mut display,
-                                                    );
-                                                    continue;
-                                                }
-                                                _ => shell
-                                                    .state
-                                                    .set_status("Download finished; book missing"),
-                                            }
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell
-                                                .state
-                                                .set_status(format!("Download failed: {message}"));
-                                        }
-                                        Err(e) => {
-                                            shell.state.set_status(format!("Download error: {e}"));
-                                        }
+                                    let kind = PendingKind::DownloadBook {
+                                        book_id: book_id.clone(),
+                                    };
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::DownloadBook { book_id };
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestUsbConnect => {
-                                    shell.render_usb_screen(&mut display);
-                                    if let Err(e) = shell.state.store.detach_for_usb() {
-                                        eprintln!(
-                                            "ruelle-shell: warning detaching store for USB: {e}"
+                                    if !usb_pending {
+                                        shell.render_usb_screen(&mut display);
+                                        if let Err(e) = shell.state.store.detach_for_usb() {
+                                            eprintln!(
+                                                "ruelle-shell: warning detaching store for USB: {e}"
+                                            );
+                                        }
+                                        usb_pending = true;
+                                        let kind = PendingKind::UsbConnect;
+                                        let req = DaemonRequest::UsbConnect;
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
                                         );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    let usb_res =
-                                        send_daemon_ipc(&socket_path, &DaemonRequest::UsbConnect);
-                                    let mut reattached = false;
-                                    for _ in 0..15 {
-                                        if shell.state.store.reattach_after_usb().is_ok() {
-                                            reattached = true;
-                                            break;
-                                        }
-                                        thread::sleep(Duration::from_millis(200));
-                                    }
-                                    if !reattached {
-                                        eprintln!(
-                                            "ruelle-shell: failed to reattach store after USB"
-                                        );
-                                    }
-                                    match usb_res {
-                                        Ok(DaemonResponse::Ok { message, .. }) => {
-                                            let _ = shell.state.reload_from_store();
-                                            shell.state.set_status(message);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            let _ = shell.state.reload_from_store();
-                                            shell.state.set_status(format!("USB error: {message}"));
-                                        }
-                                        Err(e) => {
-                                            let _ = shell.state.reload_from_store();
-                                            shell.state.set_status(e);
-                                        }
-                                    }
-                                    if Path::new(KOBO_UPDATE_PACKAGE).is_file() {
-                                        shell.state.set_status(
-                                            "Kobo update found — restarting to install…",
-                                        );
-                                        shell.render(&mut display, RefreshMode::Full);
-                                        return Ok(KoboExit::Restart);
-                                    }
-                                    shell.render(&mut display, RefreshMode::Full);
                                 }
                                 ShellSignal::RequestWifiListSaved => {
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::WifiListSaved,
-                                    ) {
-                                        Ok(DaemonResponse::Ok {
-                                            wifi_networks,
-                                            message,
-                                            ..
-                                        }) => {
-                                            shell.state.wifi_networks = wifi_networks;
-                                            if shell.state.wifi_ssid_draft.is_empty() {
-                                                if let Some(first) =
-                                                    shell.state.wifi_networks.first()
-                                                {
-                                                    shell.state.wifi_ssid_draft =
-                                                        first.ssid.clone();
-                                                }
-                                            }
-                                            shell.state.wifi_status = Some(message);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell.state.wifi_status = Some(message);
-                                        }
-                                        Err(e) => {
-                                            shell.state.wifi_status = Some(e);
-                                        }
+                                    let kind = PendingKind::WifiListSaved;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::WifiListSaved;
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestWifiScan => {
-                                    match send_daemon_ipc(&socket_path, &DaemonRequest::WifiScan) {
-                                        Ok(DaemonResponse::Ok {
-                                            wifi_networks,
-                                            message,
-                                            ..
-                                        }) => {
-                                            shell.state.wifi_networks = wifi_networks;
-                                            shell.state.wifi_status = Some(message);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell.state.wifi_status =
-                                                Some(format!("Scan failed: {message}"));
-                                        }
-                                        Err(e) => {
-                                            shell.state.wifi_status =
-                                                Some(format!("Scan error: {e}"));
-                                        }
+                                    let kind = PendingKind::WifiScan;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::WifiScan;
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestWifiConnect { ssid, password } => {
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::WifiConnect { ssid, password },
-                                    ) {
-                                        Ok(DaemonResponse::Ok {
-                                            wifi_networks,
-                                            message,
-                                            ..
-                                        }) => {
-                                            if !wifi_networks.is_empty() {
-                                                shell.state.wifi_networks = wifi_networks;
-                                            }
-                                            shell.state.wifi_password_draft.clear();
-                                            shell.state.wifi_status = Some(message.clone());
-                                            shell.state.set_status(message);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell.state.wifi_status =
-                                                Some(format!("Wi-Fi failed: {message}"));
-                                            shell
-                                                .state
-                                                .set_status(format!("Wi-Fi failed: {message}"));
-                                        }
-                                        Err(e) => {
-                                            shell.state.wifi_status =
-                                                Some(format!("Wi-Fi error: {e}"));
-                                            shell.state.set_status(e);
-                                        }
+                                    let kind = PendingKind::WifiConnect;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::WifiConnect { ssid, password };
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestCheckUpdate => {
-                                    use ruelle_core::UpdateState;
-                                    match send_daemon_ipc(&socket_path, &DaemonRequest::CheckUpdate)
-                                    {
-                                        Ok(DaemonResponse::Ok {
-                                            update: Some(info), ..
-                                        }) => {
-                                            shell.state.update_state = if info.available {
-                                                UpdateState::Available {
-                                                    version: info.latest,
-                                                    size_bytes: info.size_bytes,
-                                                }
-                                            } else {
-                                                UpdateState::UpToDate
-                                            };
-                                        }
-                                        Ok(DaemonResponse::Ok { message, .. })
-                                        | Ok(DaemonResponse::Error { message }) => {
-                                            shell.state.update_state = UpdateState::Failed;
-                                            shell.state.set_status(message);
-                                        }
-                                        Err(e) => {
-                                            shell.state.update_state = UpdateState::Failed;
-                                            shell.state.set_status(e);
-                                        }
+                                    let kind = PendingKind::CheckUpdate;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::CheckUpdate;
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestInstallUpdate { version } => {
-                                    use ruelle_core::UpdateState;
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::InstallUpdate { version },
-                                    ) {
-                                        Ok(DaemonResponse::Ok { .. }) => {
-                                            let _ =
-                                                shell.state.store.checkpoint_and_integrity_check();
-                                            return Ok(KoboExit::Relaunch);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell.state.update_state = UpdateState::Failed;
-                                            shell.state.set_status(message);
-                                        }
-                                        Err(e) => {
-                                            shell.state.update_state = UpdateState::Failed;
-                                            shell.state.set_status(e);
-                                        }
+                                    let kind = PendingKind::InstallUpdate;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::InstallUpdate { version };
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestReindexBooks => {
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::ReindexBooks,
-                                    ) {
-                                        Ok(DaemonResponse::Ok { message, .. }) => {
-                                            let _ = shell.state.reload_from_store();
-                                            shell.state.set_status(message);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell
-                                                .state
-                                                .set_status(format!("Re-index failed: {message}"));
-                                        }
-                                        Err(e) => shell.state.set_status(e),
+                                    let kind = PendingKind::ReindexBooks { initial: false };
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::ReindexBooks;
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestExportMarkdown => {
-                                    match send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::ExportMarkdown {
+                                    let kind = PendingKind::ExportMarkdown;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::ExportMarkdown {
                                             output_path: "/mnt/onboard/Ruelle-Highlights.md".into(),
-                                        },
-                                    ) {
-                                        Ok(DaemonResponse::Ok { message, .. }) => {
-                                            shell.state.set_status(message);
-                                        }
-                                        Ok(DaemonResponse::Error { message }) => {
-                                            shell
-                                                .state
-                                                .set_status(format!("Export failed: {message}"));
-                                        }
-                                        Err(e) => shell.state.set_status(e),
+                                        };
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
                                     }
-                                    shell.render(&mut display, RefreshMode::Partial);
                                 }
                                 ShellSignal::RequestRevertToNickel => {
-                                    let _ = send_daemon_ipc(
-                                        &socket_path,
-                                        &DaemonRequest::RevertToNickel,
-                                    );
-                                    return Ok(KoboExit::Normal);
+                                    let kind = PendingKind::RevertToNickel;
+                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+                                        let req = DaemonRequest::RevertToNickel;
+                                        let rx = spawn_ipc(
+                                            &socket_path,
+                                            req.clone(),
+                                            ipc_timeout_for(&req),
+                                            &waker,
+                                        );
+                                        pending.push(PendingOp { kind, rx });
+                                    }
                                 }
                             }
                         }
@@ -770,13 +1276,75 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
         }
         if had_events {
             // Handling an event can take long (a USB session, for example).
-            last_input = std::time::Instant::now();
+            last_input = Instant::now();
         }
-        shell.poll_background(&mut display);
+
+        // First re-index on a fresh library: ask the daemon off the UI thread.
+        if !initial_reindex.done
+            && !pending
+                .iter()
+                .any(|p| matches!(&p.kind, PendingKind::ReindexBooks { initial: true }))
+        {
+            if let Some(at) = initial_reindex.retry_at {
+                if Instant::now() >= at {
+                    initial_reindex.retry_at = None;
+                    initial_reindex.attempts += 1;
+                    let req = DaemonRequest::ReindexBooks;
+                    let rx = spawn_ipc(&socket_path, req.clone(), ipc_timeout_for(&req), &waker);
+                    pending.push(PendingOp {
+                        kind: PendingKind::ReindexBooks { initial: true },
+                        rx,
+                    });
+                }
+            }
+        }
+
+        // Drain finished shell IPC operations.
+        let mut i = 0;
+        while i < pending.len() {
+            match pending[i].rx.try_recv() {
+                Ok(result) => {
+                    let op = pending.remove(i);
+                    if let Some(exit) = apply_daemon_result(
+                        &mut shell,
+                        &mut display,
+                        op.kind,
+                        result,
+                        &mut manual_sync,
+                        &mut status_rx,
+                        &mut initial_reindex,
+                        &mut usb_pending,
+                    ) {
+                        return Ok(exit);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let op = pending.remove(i);
+                    if let Some(exit) = apply_daemon_result(
+                        &mut shell,
+                        &mut display,
+                        op.kind,
+                        Err("ruelled closed the connection".into()),
+                        &mut manual_sync,
+                        &mut status_rx,
+                        &mut initial_reindex,
+                        &mut usb_pending,
+                    ) {
+                        return Ok(exit);
+                    }
+                }
+            }
+        }
+
+        if !usb_pending {
+            shell.poll_background(&mut display);
+        }
         if let Some(rx) = &manual_sync {
             match rx.try_recv() {
                 Ok(result) => {
                     manual_sync = None;
+                    status_rx = None;
                     match result {
                         Ok(DaemonResponse::Ok {
                             sync: Some(summary),
@@ -803,24 +1371,40 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                     shell.render(&mut display, RefreshMode::Partial);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    if last_progress_poll.elapsed() >= Duration::from_millis(500) {
-                        last_progress_poll = std::time::Instant::now();
-                        if let Ok(DaemonResponse::Ok {
-                            sync_progress: Some(label),
-                            ..
-                        }) = send_daemon_ipc(&socket_path, &DaemonRequest::Status)
-                        {
-                            if shell.state.set_sync_progress(Some(label.as_str()))
-                                && shell.state.screen == Screen::Sync
-                            {
-                                shell.render(&mut display, RefreshMode::Partial);
+                    if let Some(status) = &status_rx {
+                        match status.try_recv() {
+                            Ok(Ok(DaemonResponse::Ok {
+                                sync_progress: Some(label),
+                                ..
+                            })) => {
+                                if shell.state.set_sync_progress(Some(label.as_str()))
+                                    && shell.state.screen == Screen::Sync
+                                {
+                                    shell.render(&mut display, RefreshMode::Partial);
+                                }
+                                status_rx = None;
                             }
+                            Ok(_) => status_rx = None,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => status_rx = None,
                         }
+                    }
+                    if status_rx.is_none() && last_progress_poll.elapsed() >= PROGRESS_POLL {
+                        last_progress_poll = Instant::now();
+                        let req = DaemonRequest::Status;
+                        status_rx = Some(spawn_ipc(
+                            &socket_path,
+                            req.clone(),
+                            ipc_timeout_for(&req),
+                            &waker,
+                        ));
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     manual_sync = None;
+                    status_rx = None;
                     shell.state.fail_sync("No answer from ruelled");
+                    shell.render(&mut display, RefreshMode::Partial);
                 }
             }
         }
@@ -850,12 +1434,43 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                 shell.render(&mut display, RefreshMode::Partial);
             }
         }
-        if last_beat.elapsed() >= Duration::from_secs(5) {
+        if last_beat.elapsed() >= HEARTBEAT_EVERY {
             heartbeat(120);
             controls.update_indicator_led();
-            last_beat = std::time::Instant::now();
+            last_beat = Instant::now();
         }
-        thread::sleep(Duration::from_millis(16));
+
+        let now = Instant::now();
+        let mut deadline = last_beat + HEARTBEAT_EVERY;
+        if !usb_pending {
+            let auto = last_input + AUTO_SLEEP;
+            if auto < deadline {
+                deadline = auto;
+            }
+        }
+        if manual_sync.is_some() {
+            let next_poll = last_progress_poll + PROGRESS_POLL;
+            if next_poll < deadline {
+                deadline = next_poll;
+            }
+        }
+        if let Some(at) = initial_reindex.retry_at {
+            if at < deadline {
+                deadline = at;
+            }
+        }
+        if !usb_pending && pdf_work_pending(&shell) {
+            let next_pdf = now + Duration::from_millis(30);
+            if next_pdf < deadline {
+                deadline = next_pdf;
+            }
+        }
+        let timeout = deadline.saturating_duration_since(now);
+        let wait_fds = if usb_pending { Vec::new() } else { input.fds() };
+        if wait_ready(&wait_fds, Some(wake.read_fd()), timeout).is_err() {
+            thread::sleep(timeout.min(Duration::from_millis(50)));
+        }
+        wake.drain();
     }
 }
 
@@ -914,6 +1529,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn unreadable_database_keeps_a_usable_error_screen() {
@@ -927,5 +1543,137 @@ mod tests {
             .status_banner
             .as_deref()
             .is_some_and(|msg| msg.contains("Could not open library database")));
+    }
+
+    #[test]
+    fn idle_wait_blocks_until_the_timeout_instead_of_spinning() {
+        let started = Instant::now();
+        let ready = wait_ready(&[], None, Duration::from_millis(200)).unwrap();
+        assert!(!ready);
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "poll must sleep, not spin"
+        );
+    }
+
+    #[test]
+    fn idle_loop_wakes_only_at_the_deadline() {
+        let wake = WakePipe::new().unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(250);
+        let mut wakeups = 0;
+        while Instant::now() < deadline {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            wait_ready(&[], Some(wake.read_fd()), timeout).unwrap();
+            wakeups += 1;
+        }
+        assert!(wakeups <= 1, "idle loop woke {wakeups} times in 250 ms");
+    }
+
+    #[test]
+    fn wait_wakes_at_once_for_input_or_wake_pipe() {
+        let wake = WakePipe::new().unwrap();
+        let waker = wake.waker();
+        let started = Instant::now();
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            waker.wake();
+        });
+        assert!(wait_ready(&[], Some(wake.read_fd()), Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn ipc_recovers_from_missing_dead_slow_garbage_and_restarted_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ruelled.sock");
+
+        // Socket missing.
+        let err =
+            send_daemon_ipc_with_timeout(&sock, &DaemonRequest::Status, Duration::from_millis(500))
+                .unwrap_err();
+        assert!(
+            err.contains("not running") || err.contains("unreachable"),
+            "{err}"
+        );
+
+        // Daemon accepts and closes without an answer.
+        {
+            let listener = UnixListener::bind(&sock).unwrap();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                drop(stream);
+            });
+            let err = send_daemon_ipc_with_timeout(
+                &sock,
+                &DaemonRequest::Status,
+                Duration::from_millis(500),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("closed") || err.contains("did not answer"),
+                "{err}"
+            );
+            server.join().unwrap();
+        }
+
+        // Daemon answers garbage.
+        let _ = std::fs::remove_file(&sock);
+        {
+            let listener = UnixListener::bind(&sock).unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = writeln!(stream, "not json at all");
+            });
+            let err = send_daemon_ipc_with_timeout(
+                &sock,
+                &DaemonRequest::Status,
+                Duration::from_millis(500),
+            )
+            .unwrap_err();
+            assert!(err.contains("invalid answer"), "{err}");
+            server.join().unwrap();
+        }
+
+        // Slow daemon times out without blocking the caller forever.
+        let _ = std::fs::remove_file(&sock);
+        {
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
+                let _ = writeln!(stream, "{{\"status\":\"ok\",\"message\":\"late\"}}");
+            });
+            let started = Instant::now();
+            let err = send_daemon_ipc_with_timeout(
+                &sock,
+                &DaemonRequest::Status,
+                Duration::from_millis(150),
+            )
+            .unwrap_err();
+            assert!(err.contains("in time"), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(1));
+            let _ = done_tx.send(());
+            server.join().unwrap();
+        }
+
+        // A restarted daemon answers the next request on the same socket path.
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+            let _ = writeln!(stream, "{{\"status\":\"ok\",\"message\":\"ruelled v0\"}}");
+        });
+        let resp =
+            send_daemon_ipc_with_timeout(&sock, &DaemonRequest::Status, Duration::from_millis(500))
+                .unwrap();
+        assert!(matches!(resp, DaemonResponse::Ok { .. }));
+        server.join().unwrap();
     }
 }
