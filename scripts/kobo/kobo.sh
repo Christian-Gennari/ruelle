@@ -16,6 +16,11 @@ boot_id() { kobo_ssh 'cat /proc/sys/kernel/random/boot_id'; }
 # Restarts, then waits until the Kobo answers with a new boot ID.
 restart() {
     local old new end=$((SECONDS + 90))
+    # At 4, the next start shows the factory-reset screen (see boot-count.sh).
+    if ! kobo_ssh 'sh -s reset' < "$REPO_ROOT/kobo/os-pkg/scripts/boot-count.sh"; then
+        echo "error: cannot reset the start counter of the Kobo; not restarting" >&2
+        return 1
+    fi
     old="$(boot_id)"
     kobo_ssh 'cp -f /mnt/onboard/.ruelle-dev/bin/safe-reboot.sh /tmp/safe-reboot.sh &&
         { setsid /bin/sh /tmp/safe-reboot.sh </dev/null >/tmp/safe-reboot.log 2>&1 & }'

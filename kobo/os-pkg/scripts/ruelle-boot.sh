@@ -229,6 +229,14 @@ watch_shell() {
   done
 }
 
+# A start counts as good once the shell has run for a while. Nickel does the
+# same; without it the Kobo offers to erase itself after 5 starts.
+confirm_good_start() {
+  sleep "${RUELLE_GOOD_START_SECS:-20}"
+  kill -0 "$1" 2>/dev/null || return 0
+  "$RUN_SCRIPTS_DIR/boot-count.sh" reset >> "$RUN_LOG_DIR/shell.log" 2>&1
+}
+
 # 4. Supervise ruelle-shell in kiosk loop
 while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   if [ ! -x "$RUN_BIN_DIR/ruelle-shell" ]; then
@@ -243,6 +251,7 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   SHELL_PID="$!"
   watch_shell "$SHELL_PID" &
   WATCH_PID="$!"
+  confirm_good_start "$SHELL_PID" &
   wait "$SHELL_PID"
   status="$?"
   kill "$WATCH_PID" 2>/dev/null || true

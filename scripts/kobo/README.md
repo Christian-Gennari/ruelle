@@ -69,3 +69,11 @@ A restart with the storage mounted and busy can damage the file system, and
 Nickel then offers to format it. Use `kobo.sh reboot`, never a plain `reboot`.
 Run tests that can hang the kernel (Wi-Fi driver, suspend) only with
 `/mnt/onboard` unmounted.
+
+## The warning triangle
+
+A white triangle above a round-arrow button is the stock factory-reset screen.
+**Do not tap the button: it erases the Kobo.** Hold the power button until the
+Kobo is off, then press it briefly. The screen appears after 5 starts that
+neither Nickel nor Ruelle confirmed (see `boot-count.sh`); `kobo.sh` sets the
+counter back before each restart.
