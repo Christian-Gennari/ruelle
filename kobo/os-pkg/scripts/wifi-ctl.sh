@@ -479,7 +479,7 @@ wifi_scan() {
   else
     if ! wifi_bringup_radio; then
       wifi_power_off
-      exit 1
+      return 1
     fi
   fi
 
@@ -489,19 +489,19 @@ wifi_scan() {
       was_up=0
       if ! wifi_bringup_radio; then
         wifi_power_off
-        exit 1
+        return 1
       fi
       found="$(scan_results)"
-    elif [ -z "$found" ]; then
-      exit 0
     fi
-    printf '%s\n' "$found"
+    if [ -n "$found" ]; then
+      printf '%s\n' "$found"
+    fi
   fi
 
   if [ "$was_up" -eq 0 ]; then
     wifi_power_off
   fi
-  exit 0
+  return 0
 }
 
 save_network_to_ruelle_conf() {
@@ -577,6 +577,7 @@ wifi_connect() {
     exit 1
   fi
   ip="$(iface_ipv4)"
+  wifi_power_off
   echo "connected:${ssid}:${ip:-ok}"
   exit 0
 }
