@@ -9,6 +9,99 @@ use ruelle_shell::{Action, FontPack, Shell};
 use ruelle_sim::SimDisplay;
 use std::path::PathBuf;
 
+fn library_fixture_state() -> AppState {
+    let mut state = AppState::sample();
+    // Long author that needs a second line on a shelf cover.
+    state.books[1].author = "Michel Eyquem de Montaigne".into();
+
+    let template = state.books[0].clone();
+    let seed = [
+        (
+            "b-uncontrollability",
+            "Uncontrollability",
+            "Hannah Arendt",
+            17u8,
+            "2026-12-06T12:09:00Z",
+        ),
+        (
+            "b-postmodern-ethics",
+            "Postmodern Ethics",
+            "Zygmunt Bauman",
+            0u8,
+            "2026-12-06T12:08:00Z",
+        ),
+        (
+            "b-data-intensive",
+            "Data-Intensive Systems",
+            "Martin Kleppmann",
+            22u8,
+            "2026-12-06T12:07:00Z",
+        ),
+    ];
+    for (id, title, author, percent, opened_at) in seed {
+        let mut book = template.clone();
+        book.id = id.into();
+        book.title = title.into();
+        book.author = author.into();
+        book.percent = percent;
+        book.last_opened_at = opened_at.into();
+        book.file_path = Some(format!("/mnt/onboard/books/{id}.epub"));
+        state
+            .store
+            .upsert_book(&ruelle_core::store::StoredBook {
+                id: id.into(),
+                title: title.into(),
+                author: author.into(),
+                format: "epub".into(),
+                file_path: book.file_path.clone(),
+                file_sha256: format!("sha-{id}"),
+                file_size: book.file_size,
+                cover_sha256: None,
+                shelf_tags: vec![],
+                reading_status: "unread".into(),
+                updated_at: opened_at.into(),
+                deleted: false,
+            })
+            .expect("seed fixture book");
+        state.books.push(book);
+    }
+
+    // A Nostos-only book that is not on the Kobo yet, so the shelf shows
+    // the cloud status label instead of a progress rule.
+    let mut remote_only = template;
+    remote_only.id = "nostos-hyperion".into();
+    remote_only.title = "Hyperion".into();
+    remote_only.author = "Friedrich Hölderlin".into();
+    remote_only.file_path = None;
+    remote_only.needs_download = true;
+    remote_only.loaded = false;
+    remote_only.percent = 43;
+    remote_only.remote_percent = Some(43);
+    remote_only.reading_status = "reading".into();
+    remote_only.last_opened_at = "2026-12-06T12:06:00Z".into();
+    remote_only.chapter_title = "In Nostos".into();
+    state
+        .store
+        .upsert_book(&ruelle_core::store::StoredBook {
+            id: "nostos-hyperion".into(),
+            title: "Hyperion".into(),
+            author: "Friedrich Hölderlin".into(),
+            format: "epub".into(),
+            file_path: None,
+            file_sha256: "sha-nostos-hyperion".into(),
+            file_size: remote_only.file_size,
+            cover_sha256: None,
+            shelf_tags: vec![],
+            reading_status: "reading".into(),
+            updated_at: "2026-12-06T12:06:00Z".into(),
+            deleted: false,
+        })
+        .expect("seed Nostos-only book");
+    state.books.push(remote_only);
+
+    state
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("ruelle-sim error: {e}");
@@ -45,7 +138,7 @@ fn run() -> Result<(), String> {
 
     let fonts = FontPack::load_default()?;
     let mut display = SimDisplay::new(profile);
-    let mut shell = Shell::new(AppState::sample(), fonts);
+    let mut shell = Shell::new(library_fixture_state(), fonts);
 
     // 1. First Run
     shell.render(&mut display, RefreshMode::Full);
