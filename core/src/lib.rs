@@ -2691,6 +2691,18 @@ fn resolve_highlight_position(
     if key.chars().count() < 4 {
         return fallback;
     }
+    // The locator already names a paragraph: if the passage is there it has
+    // distance 0 and no other match can beat it, so skip scanning the book.
+    if book
+        .document
+        .chapters
+        .iter()
+        .find(|c| c.index == fallback.0)
+        .and_then(|c| c.paragraphs.get(fallback.1))
+        .is_some_and(|p| normalize_for_match(p).contains(&key))
+    {
+        return fallback;
+    }
     // Several matches (a repeated phrase): prefer the one nearest the locator.
     let mut best: Option<(usize, usize)> = None;
     for ch in book.document.chapters.iter() {
