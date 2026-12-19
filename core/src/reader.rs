@@ -274,6 +274,14 @@ pub struct TocEntry {
     pub chapter_index: usize,
 }
 
+/// One source PDF page range inside a paragraph (character offsets, 1-based page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfPageSpan {
+    pub start_char: usize,
+    pub end_char: usize,
+    pub page: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct BookDocument {
     pub title: String,
@@ -283,6 +291,10 @@ pub struct BookDocument {
     pub file_size: u64,
     pub chapters: Vec<Chapter>,
     pub toc: Vec<TocEntry>,
+    /// For PDFs: source page spans per chapter/paragraph/character range.
+    /// Empty for EPUBs and for old page-per-chapter documents (fallback:
+    /// `chapter.spine_index + 1`).
+    pub pdf_page_map: Vec<Vec<Vec<PdfPageSpan>>>,
 }
 
 impl BookDocument {
@@ -325,6 +337,7 @@ impl BookDocument {
                 paragraphs,
             }],
             toc,
+            pdf_page_map: Vec::new(),
         }
     }
 
@@ -419,6 +432,7 @@ impl BookDocument {
             file_size,
             chapters,
             toc,
+            pdf_page_map: Vec::new(),
         })
     }
 
@@ -456,49 +470,157 @@ impl BookDocument {
             outline
         };
 
+        // Chapters start only at an outline entry or a detected heading.
+        // Consecutive PDF pages flow inside their chapter.
+        let mut starts: Vec<(usize, String)> = Vec::new();
+        for (start, sec_title) in &sections {
+            let start = (*start).min(page_nums.len().saturating_sub(1));
+            if starts.last().is_some_and(|(s, _)| *s == start) {
+                continue;
+            }
+            starts.push((start, sec_title.clone()));
+        }
+        if starts.is_empty() {
+            starts.push((
+                0,
+                if texts.is_empty() {
+                    "Page 1".into()
+                } else {
+                    title.clone()
+                },
+            ));
+        } else if starts[0].0 > 0 {
+            starts.insert(0, (0, title.clone()));
+        }
+        starts.sort_by_key(|(s, _)| *s);
+
         let mut chapters = Vec::new();
-        for (idx, (page_num, lines)) in page_nums.iter().zip(&layout.pages).enumerate() {
-            let paragraphs = pdf_page_paragraphs(&lines.join("\n"));
-            let paragraphs = if paragraphs.is_empty() {
-                vec![format!("[PDF Page {page_num}]")]
-            } else {
-                paragraphs
-            };
-            let label = sections
-                .iter()
-                .rev()
-                .find(|(start, _)| *start <= idx)
-                .map(|(_, t)| t.clone())
-                .unwrap_or_else(|| format!("Page {page_num}"));
+        let mut pdf_page_map: Vec<Vec<Vec<PdfPageSpan>>> = Vec::new();
+        for (ci, (start_page, sec_title)) in starts.iter().enumerate() {
+            let end_page = starts
+                .get(ci + 1)
+                .map(|(s, _)| *s)
+                .unwrap_or(page_nums.len());
+            let mut paragraphs: Vec<String> = Vec::new();
+            let mut spans: Vec<Vec<PdfPageSpan>> = Vec::new();
+            for idx in *start_page..end_page {
+                let page_num = page_nums[idx] as usize;
+                let page_paragraphs = pdf_page_paragraphs(&layout.pages[idx].join("\n"));
+                if page_paragraphs.is_empty() {
+                    paragraphs.push(format!("[PDF Page {page_num}]"));
+                    spans.push(vec![PdfPageSpan {
+                        start_char: 0,
+                        end_char: format!("[PDF Page {page_num}]").chars().count(),
+                        page: page_num,
+                    }]);
+                    continue;
+                }
+                for (para_idx, para) in page_paragraphs.into_iter().enumerate() {
+                    let para_chars = para.chars().count();
+                    let join_prev = para_idx == 0
+                        && paragraphs.last().is_some_and(|prev| {
+                            !prev.starts_with("[PDF Page ") && paragraph_continues(prev, &para)
+                        });
+                    if join_prev {
+                        let prev = paragraphs.last_mut().expect("checked last");
+                        let prev_trim = prev.trim_end().to_string();
+                        let prev_len = prev.chars().count();
+                        let last_char = prev_trim.chars().last();
+                        let next_first = para.chars().next();
+                        let hyphen_join = last_char == Some('-')
+                            && prev_trim
+                                .chars()
+                                .rev()
+                                .nth(1)
+                                .is_some_and(|c| c.is_lowercase())
+                            && next_first.is_some_and(|c| c.is_lowercase());
+                        let (combined, next_start) = if hyphen_join {
+                            let base: String = prev_trim
+                                .chars()
+                                .take(prev_trim.chars().count() - 1)
+                                .collect();
+                            let next_start = base.chars().count();
+                            (format!("{base}{para}"), next_start)
+                        } else if last_char == Some('-') {
+                            let next_start = prev_trim.chars().count();
+                            (format!("{prev_trim}{para}"), next_start)
+                        } else {
+                            let next_start = prev_len + 1;
+                            (format!("{prev_trim} {para}"), next_start)
+                        };
+                        let _ = prev_len;
+                        *prev = combined;
+                        let combined_len = prev.chars().count();
+                        if let Some(last_spans) = spans.last_mut() {
+                            // Keep the old last span ending at the old text
+                            // length (or at the removed hyphen) so page
+                            // lookups stay monotonic.
+                            if let Some(last) = last_spans.last_mut() {
+                                last.end_char = last.end_char.min(next_start);
+                            }
+                            last_spans.push(PdfPageSpan {
+                                start_char: next_start,
+                                end_char: combined_len,
+                                page: page_num,
+                            });
+                        }
+                    } else {
+                        paragraphs.push(para);
+                        spans.push(vec![PdfPageSpan {
+                            start_char: 0,
+                            end_char: para_chars,
+                            page: page_num,
+                        }]);
+                    }
+                }
+            }
+            if paragraphs.is_empty() && page_nums.is_empty() {
+                paragraphs.push("(Empty PDF document.)".into());
+            }
+            let chapter_idx = chapters.len();
             chapters.push(Chapter {
-                index: idx,
-                spine_index: idx,
-                title: label,
-                href: format!("page-{page_num}"),
+                index: chapter_idx,
+                spine_index: *start_page,
+                title: sec_title.clone(),
+                href: format!("page-{}", start_page + 1),
                 paragraphs,
             });
+            pdf_page_map.push(spans);
         }
 
         let toc: Vec<TocEntry> = if sections.is_empty() {
-            // No outline and no running heads: list every tenth page, not
-            // hundreds of "Page N" rows.
-            let step = if chapters.len() > 30 { 10 } else { 1 };
-            chapters
-                .iter()
-                .step_by(step)
-                .map(|c| TocEntry {
-                    title: format!("Page {}", c.index + 1),
-                    chapter_index: c.index,
-                })
-                .collect()
+            vec![TocEntry {
+                title: chapters
+                    .first()
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| "Page 1".into()),
+                chapter_index: 0,
+            }]
         } else {
-            sections
-                .iter()
-                .map(|(start, t)| TocEntry {
-                    title: t.clone(),
-                    chapter_index: *start,
-                })
-                .collect()
+            let mut out: Vec<TocEntry> = Vec::new();
+            for (start, sec_title) in &sections {
+                let ch_idx = chapters
+                    .iter()
+                    .rposition(|c| c.spine_index <= *start)
+                    .unwrap_or(0);
+                if out.last().is_some_and(|e| e.chapter_index == ch_idx) {
+                    continue;
+                }
+                out.push(TocEntry {
+                    title: sec_title.clone(),
+                    chapter_index: ch_idx,
+                });
+            }
+            if out.is_empty() {
+                out.push(TocEntry {
+                    title: chapters
+                        .first()
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| "Page 1".into()),
+                    chapter_index: 0,
+                });
+            }
+            out
         };
 
         if chapters.is_empty() {
@@ -509,6 +631,7 @@ impl BookDocument {
                 href: "page-1".into(),
                 paragraphs: vec!["(Empty PDF document.)".into()],
             });
+            pdf_page_map.push(Vec::new());
         }
 
         Ok(Self {
@@ -519,7 +642,54 @@ impl BookDocument {
             file_size,
             chapters,
             toc,
+            pdf_page_map,
         })
+    }
+
+    /// Source PDF page (1-based) for a character offset inside a paragraph.
+    pub fn pdf_page_for_char(
+        &self,
+        chapter_index: usize,
+        paragraph_index: usize,
+        char_offset: usize,
+    ) -> Option<usize> {
+        let spans = self.pdf_page_map.get(chapter_index)?.get(paragraph_index)?;
+        spans
+            .iter()
+            .rev()
+            .find(|s| s.start_char <= char_offset)
+            .or_else(|| spans.first())
+            .map(|s| s.page)
+    }
+
+    /// All source PDF pages touched by a character range in one paragraph.
+    pub fn pdf_pages_for_range(
+        &self,
+        chapter_index: usize,
+        paragraph_index: usize,
+        start_char: usize,
+        end_char: usize,
+    ) -> Vec<usize> {
+        let Some(spans) = self
+            .pdf_page_map
+            .get(chapter_index)
+            .and_then(|c| c.get(paragraph_index))
+        else {
+            return Vec::new();
+        };
+        spans
+            .iter()
+            .filter(|s| s.end_char > start_char && s.start_char < end_char.max(start_char + 1))
+            .map(|s| s.page)
+            .collect()
+    }
+
+    /// First PDF page where a chapter starts (1-based).
+    pub fn chapter_pdf_start(&self, chapter_index: usize) -> usize {
+        self.chapters
+            .get(chapter_index)
+            .map(|c| c.spine_index + 1)
+            .unwrap_or(1)
     }
 
     /// Compute an EPUB CFI or PDF page anchor for a paragraph span, plus
@@ -568,7 +738,11 @@ impl BookDocument {
                 }
             }
             BookFormat::Pdf => {
-                let page_num = (chapter_index + 1).to_string();
+                let page = self
+                    .pdf_page_for_char(chapter_index, paragraph_index, start_char)
+                    .or_else(|| self.chapters.get(chapter_index).map(|c| c.spine_index + 1))
+                    .unwrap_or(chapter_index + 1);
+                let page_num = page.to_string();
                 AnchorSpec {
                     selected_text: selected,
                     cfi_range: None,
@@ -683,27 +857,33 @@ impl Paginator {
             // above `last_baseline`; paragraphs are followed by `paragraph_gap`.
             let mut y = frame.first_baseline;
             let mut cur: Vec<PageParagraph> = Vec::new();
-            let flush =
-                |cur: &mut Vec<PageParagraph>, pages: &mut Vec<RenderedPage>, y: &mut f32| {
-                    if cur.is_empty() {
-                        return;
-                    }
-                    let page_idx = pages.len();
-                    pages.push(RenderedPage {
-                        global_page_index: page_idx,
-                        chapter_index: chapter.index,
-                        chapter_title: chapter.title.clone(),
-                        // A PDF page can fill several screens; each keeps the
-                        // PDF page as its locator.
-                        locator: if doc.format == BookFormat::Pdf {
-                            format!("pdf:page:{}", chapter.index + 1)
-                        } else {
-                            epub_page_locator(chapter.spine_index, cur[0].paragraph_index)
-                        },
-                        paragraphs: std::mem::take(cur),
-                    });
-                    *y = frame.first_baseline;
+            let flush = |cur: &mut Vec<PageParagraph>,
+                         pages: &mut Vec<RenderedPage>,
+                         y: &mut f32| {
+                if cur.is_empty() {
+                    return;
+                }
+                let page_idx = pages.len();
+                let locator = if doc.format == BookFormat::Pdf {
+                    let first = &cur[0];
+                    let page = doc
+                        .pdf_page_for_char(chapter.index, first.paragraph_index, first.start_char)
+                        .unwrap_or(chapter.spine_index + 1);
+                    format!("pdf:page:{page}")
+                } else {
+                    epub_page_locator(chapter.spine_index, cur[0].paragraph_index)
                 };
+                pages.push(RenderedPage {
+                    global_page_index: page_idx,
+                    chapter_index: chapter.index,
+                    chapter_title: chapter.title.clone(),
+                    // A PDF page can flow over several screens; each keeps
+                    // the source PDF page of its first content as locator.
+                    locator,
+                    paragraphs: std::mem::take(cur),
+                });
+                *y = frame.first_baseline;
+            };
             for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
                 let mut lines = wrap(para);
                 if lines.is_empty() {
@@ -1778,6 +1958,30 @@ fn extract_xhtml_paragraphs(xhtml: &str) -> (Option<String>, Vec<String>) {
     (heading, paragraphs)
 }
 
+/// Whether the first paragraph on the next PDF page continues the last
+/// paragraph of the previous page. A sentence end starts a new paragraph; a
+/// trailing hyphen is a broken word or compound and joins.
+fn paragraph_continues(prev: &str, next: &str) -> bool {
+    let prev = prev.trim_end();
+    let next = next.trim_start();
+    if prev.is_empty() || next.is_empty() {
+        return false;
+    }
+    let mut chars = prev.chars().rev().peekable();
+    while matches!(
+        chars.peek(),
+        Some('"') | Some('\'') | Some('”') | Some('’') | Some(')') | Some(']')
+    ) {
+        chars.next();
+    }
+    match chars.next() {
+        Some('-') => true,
+        Some('.' | '!' | '?' | '…' | '。' | '！' | '？') => false,
+        Some(_) => true,
+        None => false,
+    }
+}
+
 /// Turns one page of extracted PDF text (one line per text line) into
 /// paragraphs: words broken across lines are joined again, and a paragraph
 /// ends at a blank line, at a short line that ends a sentence, or at a very
@@ -2528,6 +2732,7 @@ mod pagination_fit_tests {
             file_size: total_bytes as u64,
             toc: Vec::new(),
             chapters,
+            pdf_page_map: Vec::new(),
         };
         let start = std::time::Instant::now();
         let res = search_book(&doc, &[], "Holderlin", 200);

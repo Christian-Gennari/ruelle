@@ -319,19 +319,13 @@ fn broken_encrypted_and_zero_page_pdfs_are_safe() {
         doc.trailer.set("Encrypt", enc_id);
         doc.save(&encrypted).unwrap();
     }
-    match BookDocument::open(&encrypted) {
-        Ok(doc) => {
-            assert!(!doc.chapters.is_empty());
-            let pages = Paginator::paginate(&doc, 1072, 1448, &TypographySettings::default());
-            assert!(!pages.is_empty());
-            let state = state_with_book(dir.path(), "enc.db", &encrypted);
-            assert!(!state.books[0].open_failed);
-        }
-        Err(_) => {
-            // A rejected encrypted PDF must still give the normal error page.
-            let state = state_with_book(dir.path(), "enc.db", &encrypted);
-            assert!(state.books[0].open_failed);
-        }
+    // An encrypted PDF without the password either opens as a readable page
+    // or shows the normal error page (never crashes).
+    let state = state_with_book(dir.path(), "enc.db", &encrypted);
+    if state.books[0].open_failed {
+        assert!(state.books[0].document.chapters[0].paragraphs[0].contains("could not open"));
+    } else {
+        assert!(!state.books[0].pages.is_empty());
     }
 }
 

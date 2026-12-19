@@ -4,7 +4,7 @@
 
 use ruelle_core::reader::BookFormat;
 use ruelle_core::AppState;
-use ruelle_platform::{DeviceProfile, InputEvent, RefreshMode};
+use ruelle_platform::{DeviceProfile, Display, InputEvent, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncSummaryDto};
 use ruelle_shell::{Action, FontPack, Shell};
 use ruelle_sim::SimDisplay;
@@ -544,6 +544,248 @@ fn extra_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
     }
 }
 
+fn write_pdf_fixture(path: &std::path::Path) -> Result<(), String> {
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create fixture dir: {e}"))?;
+    }
+    let mut doc = Document::with_version("1.5");
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    let pages_text: [[&str; 6]; 2] = [
+        [
+            "The Quiet Page",
+            "A PDF opens as a page: the whole page fills the screen, with pictures, borders and layout in place.",
+            "Ruelle renders the page on a background thread, prepares the next page, and keeps reading calm on e-ink.",
+            "The Display sheet changes between Page and Text, fits the page to the screen or to its width, and keeps that choice for this book.",
+            "Scans are cleaned so grey or yellow paper turns white and ink turns black; dark mode inverts them after that.",
+            "Use the centre tap for the menu and the side taps, swipes or buttons to turn the page.",
+        ],
+        [
+            "Chapter Two",
+            "Text pages flow on without a forced break for every PDF page, joining a paragraph that continues on the next page.",
+            "Reading progress is stored as pdf:page locators and synced in the same format as before, so places survive updates.",
+            "Highlights and search results open in Text view at the same place without changing the kept Page or Text choice.",
+            "Large colour scans are decoded at a reduced size when the image is much larger than the screen, so turns stay quick.",
+            "The page you see is always the last one ready; a new page appears only when the render is complete.",
+        ],
+    ];
+    for (page_index, texts) in pages_text.iter().enumerate() {
+        let mut ops = vec![Operation::new("BT", vec![])];
+        let title = texts[0];
+        ops.push(Operation::new("Tf", vec!["F1".into(), 20.into()]));
+        ops.push(Operation::new(
+            "Tm",
+            vec![
+                1.into(),
+                0.into(),
+                0.00.into(),
+                1.into(),
+                54.into(),
+                776.into(),
+            ],
+        ));
+        ops.push(Operation::new("Tj", vec![Object::string_literal(title)]));
+        let mut y = 742.0f32;
+        for body in &texts[1..] {
+            ops.push(Operation::new("Tf", vec!["F1".into(), 11.into()]));
+            let mut line = String::new();
+            for word in body.split_whitespace() {
+                if line.chars().count() + word.chars().count() + 1 > 76 {
+                    ops.push(Operation::new(
+                        "Tm",
+                        vec![
+                            1.into(),
+                            0.into(),
+                            0.00.into(),
+                            1.into(),
+                            54.into(),
+                            y.into(),
+                        ],
+                    ));
+                    ops.push(Operation::new(
+                        "Tj",
+                        vec![Object::string_literal(line.as_str())],
+                    ));
+                    line.clear();
+                    y -= 17.0;
+                }
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+            if !line.is_empty() {
+                ops.push(Operation::new(
+                    "Tm",
+                    vec![
+                        1.into(),
+                        0.into(),
+                        0.00.into(),
+                        1.into(),
+                        54.into(),
+                        y.into(),
+                    ],
+                ));
+                ops.push(Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(line.as_str())],
+                ));
+                y -= 17.0;
+            }
+            y -= 12.0;
+            if y < 90.0 {
+                break;
+            }
+        }
+        ops.push(Operation::new("ET", vec![]));
+        ops.push(Operation::new("q", vec![]));
+        ops.push(Operation::new(
+            "RG",
+            vec![0.25.into(), 0.25.into(), 0.25.into()],
+        ));
+        ops.push(Operation::new("w", vec![1.into()]));
+        ops.push(Operation::new(
+            "re",
+            vec![44.into(), 40.into(), 507.into(), 760.into()],
+        ));
+        ops.push(Operation::new("S", vec![]));
+        ops.push(Operation::new("Q", vec![]));
+        let content = Content { operations: ops };
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            content.encode().map_err(|e| e.to_string())?,
+        ));
+        let resources = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        let _ = page_index;
+        kids.push(page_id.into());
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => 2,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn wait_pdf_screen(shell: &mut Shell, display: &mut SimDisplay) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    loop {
+        shell.poll_background(display);
+        let ready = shell
+            .state
+            .active_book()
+            .and_then(|b| {
+                if b.is_pdf_page_view() {
+                    let pdf = b.pdf.as_ref()?;
+                    let (w, h) = (display.spec().width, display.spec().height);
+                    let parts = pdf.parts_for_page(b.current_page, w, h, b.pdf_zoom);
+                    let part = b.pdf_part.min(parts.saturating_sub(1));
+                    let key = pdf.key_for(b.current_page, part, w, h, b.pdf_zoom);
+                    Some(
+                        pdf.displayed_page().is_some_and(|(k, _)| k == key)
+                            && !pdf.failed_for(&key),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false);
+        if ready {
+            shell.render(display, RefreshMode::Partial);
+            return Ok(());
+        }
+        if start.elapsed() > std::time::Duration::from_secs(30) {
+            return Err("PDF page render timed out".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn pdf_fixture_state(pdf_path: &std::path::Path, dark: bool) -> Result<(AppState, usize), String> {
+    let mut state = library_fixture_state();
+    if dark {
+        state.typography.night_mode = true;
+    }
+    let idx = state
+        .books
+        .iter()
+        .position(|b| b.id == "b-postmodern-ethics")
+        .ok_or("missing PDF fixture book")?;
+    let book = &mut state.books[idx];
+    book.file_path = Some(pdf_path.to_string_lossy().into_owned());
+    book.format = BookFormat::Pdf;
+    book.loaded = false;
+    book.pdf = None;
+    book.saved_progress = None;
+    book.percent = 0;
+    Ok((state, idx))
+}
+
+fn pdf_tour(out_dir: &std::path::Path, profile: DeviceProfile) -> Result<(), String> {
+    let fixture = out_dir.join("fixtures/sample.pdf");
+    write_pdf_fixture(&fixture)?;
+    let fonts = || FontPack::load_default().expect("fonts");
+    let mut light = SimDisplay::new(profile);
+    let (state, idx) = pdf_fixture_state(&fixture, false)?;
+    let mut shell = Shell::new(state, fonts());
+    shell.apply_action(Action::OpenBook(idx), &mut light);
+    wait_pdf_screen(&mut shell, &mut light)?;
+    light.save_png(&out_dir.join("pdf-page-full.png"))?;
+    shell.apply_action(Action::ToggleReaderOverlay, &mut light);
+    wait_pdf_screen(&mut shell, &mut light)?;
+    light.save_png(&out_dir.join("pdf-page-menu.png"))?;
+    shell.apply_action(Action::ToggleTypography, &mut light);
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Text),
+        &mut light,
+    );
+    light.save_png(&out_dir.join("pdf-display.png"))?;
+    shell.apply_action(Action::CloseReaderOverlay, &mut light);
+    shell.apply_action(
+        Action::SetPdfZoom(ruelle_core::PdfZoom::FitWidth),
+        &mut light,
+    );
+    wait_pdf_screen(&mut shell, &mut light)?;
+    light.save_png(&out_dir.join("pdf-fit-width.png"))?;
+    shell.apply_action(Action::NextPage, &mut light);
+    wait_pdf_screen(&mut shell, &mut light)?;
+    light.save_png(&out_dir.join("pdf-fit-width-part2.png"))?;
+
+    let mut dark = SimDisplay::new(profile);
+    let (state, idx) = pdf_fixture_state(&fixture, true)?;
+    let mut shell = Shell::new(state, fonts());
+    shell.apply_action(Action::OpenBook(idx), &mut dark);
+    wait_pdf_screen(&mut shell, &mut dark)?;
+    dark.save_png(&out_dir.join("pdf-dark.png"))?;
+    Ok(())
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("ruelle-sim error: {e}");
@@ -793,6 +1035,8 @@ fn run() -> Result<(), String> {
     shell.apply_action(Action::HighlightParagraph(0), &mut display);
     shell.apply_action(Action::OpenNoteComposer, &mut display);
     display.save_png(&out_dir.join("33-dark-keyboard.png"))?;
+
+    pdf_tour(&out_dir, profile)?;
 
     extra_tour(&out_dir, profile);
 

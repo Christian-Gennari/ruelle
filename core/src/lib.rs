@@ -2,9 +2,13 @@
 //! core. Decoupled from framebuffer / hardware drivers so every flow runs
 //! identically in the Simulated E-Ink Backend and on real Kobo devices.
 
+pub mod pdf_page;
 mod pdf_text;
 pub mod reader;
 pub mod store;
+
+use pdf_page::PdfBook;
+pub use pdf_page::{PdfViewMode, PdfZoom};
 
 use chrono::Utc;
 use reader::{
@@ -409,6 +413,20 @@ pub struct Book {
     /// The book is in the Nostos library but its file is not on this Kobo:
     /// opening it asks `ruelled` to download it first.
     pub needs_download: bool,
+    /// Open PDF page renderer and lazy text extractor (PDF books only).
+    pub pdf: Option<Arc<PdfBook>>,
+    /// Current PDF view (Page or Text); for PDFs the kept value is stored.
+    pub pdf_view_mode: PdfViewMode,
+    /// Current PDF zoom (Fit page / Fit width), kept per book.
+    pub pdf_zoom: PdfZoom,
+    /// Current part inside a Fit width PDF page.
+    pub pdf_part: usize,
+    /// True once the background PDF text extraction has been applied.
+    pub pdf_text_loaded: bool,
+    /// `(text_page, pdf_page)` remembered across a Page -> Text switch so a
+    /// round trip returns to the exact PDF page even when a text screen spans
+    /// two PDF pages.
+    pub pdf_anchor: Option<(usize, usize)>,
 }
 
 /// Lightweight document shown for a book that is not loaded (yet).
@@ -478,6 +496,16 @@ fn lazy_book(
         jump_back_page: None,
         open_failed: false,
         needs_download: !downloaded,
+        pdf: None,
+        pdf_view_mode: if sb.format == "pdf" {
+            PdfViewMode::Page
+        } else {
+            PdfViewMode::Text
+        },
+        pdf_zoom: PdfZoom::FitPage,
+        pdf_part: 0,
+        pdf_text_loaded: false,
+        pdf_anchor: None,
     };
     // A downloaded book is paginated on open; its placeholder has no reader
     // page to show yet.
@@ -487,7 +515,166 @@ fn lazy_book(
     book
 }
 
+fn placeholder_pdf_document(title: &str, author: &str, page_count: usize) -> BookDocument {
+    let mut doc = BookDocument::from_paragraphs(
+        title.to_string(),
+        author.to_string(),
+        title.to_string(),
+        Vec::new(),
+    );
+    doc.format = BookFormat::Pdf;
+    let _ = page_count;
+    doc
+}
+
+fn synthetic_pdf_pages(page_count: usize) -> Vec<RenderedPage> {
+    (0..page_count.max(1))
+        .map(|i| RenderedPage {
+            global_page_index: i,
+            chapter_index: i,
+            chapter_title: format!("Page {}", i + 1),
+            locator: format!("pdf:page:{}", i + 1),
+            paragraphs: Vec::new(),
+        })
+        .collect()
+}
+
+fn apply_pdf_preferences(
+    books: &mut [Book],
+    view_modes: &HashMap<String, String>,
+    zooms: &HashMap<String, String>,
+) {
+    for book in books {
+        if book.format == BookFormat::Pdf {
+            if let Some(mode) = view_modes.get(&book.id) {
+                book.pdf_view_mode = PdfViewMode::from_name(mode);
+            }
+            if let Some(zoom) = zooms.get(&book.id) {
+                book.pdf_zoom = PdfZoom::from_name(zoom);
+            }
+        } else {
+            book.pdf_view_mode = PdfViewMode::Text;
+        }
+    }
+}
+
+fn pdf_text_has_content(doc: &BookDocument) -> bool {
+    doc.chapters.iter().any(|c| {
+        c.paragraphs.iter().any(|p| {
+            let t = p.trim();
+            !t.is_empty()
+                && t != "(Empty PDF document.)"
+                && !(t.starts_with("[PDF Page ") && t.ends_with(']'))
+        })
+    })
+}
+
 impl Book {
+    pub fn is_pdf(&self) -> bool {
+        self.format == BookFormat::Pdf
+    }
+
+    pub fn is_pdf_page_view(&self) -> bool {
+        self.is_pdf()
+            && self.pdf.is_some()
+            && self.pdf_view_mode == PdfViewMode::Page
+            && !self.open_failed
+    }
+
+    pub fn pdf_page_count(&self) -> usize {
+        self.pdf
+            .as_ref()
+            .map(|p| p.page_count.max(1))
+            .unwrap_or_else(|| self.total_pages.max(1))
+    }
+
+    pub fn pdf_has_text(&self) -> bool {
+        self.pdf.as_ref().is_some_and(|p| p.has_text())
+    }
+
+    pub fn pdf_text_ready(&self) -> bool {
+        !self.is_pdf() || self.pdf_text_loaded
+    }
+
+    /// Title or chapter name shown for page `index` in the active view.
+    pub fn page_title_at(&self, index: usize) -> String {
+        if self.is_pdf_page_view() || (self.is_pdf() && !self.pdf_text_loaded) {
+            return format!("Page {}", index + 1);
+        }
+        self.pages
+            .get(index)
+            .map(|p| p.chapter_title.clone())
+            .unwrap_or_else(|| self.chapter_title.clone())
+    }
+
+    /// Source PDF page (0-based) shown by the current text page.
+    pub fn current_pdf_page(&self) -> usize {
+        let count = self.pdf_page_count();
+        if self.is_pdf_page_view() || !self.pdf_text_loaded {
+            return self.current_page.min(count.saturating_sub(1));
+        }
+        if let Some(page) = self.pages.get(self.current_page) {
+            if let Some(page1) = locator_pdf_page(&page.locator) {
+                return (page1 - 1).min(count.saturating_sub(1));
+            }
+            if let Some(first) = page.paragraphs.first() {
+                if let Some(page1) = self.document.pdf_page_for_char(
+                    page.chapter_index,
+                    first.paragraph_index,
+                    first.start_char,
+                ) {
+                    return (page1 - 1).min(count.saturating_sub(1));
+                }
+            }
+        }
+        self.current_page.min(count.saturating_sub(1))
+    }
+
+    fn rendered_page_covers_pdf_page(&self, page: &RenderedPage, target_page: usize) -> bool {
+        if locator_pdf_page(&page.locator) == Some(target_page) {
+            return true;
+        }
+        for pp in &page.paragraphs {
+            let end = pp.start_char + pp.text.chars().count();
+            let pages = self.document.pdf_pages_for_range(
+                page.chapter_index,
+                pp.paragraph_index,
+                pp.start_char,
+                end,
+            );
+            if pages.contains(&target_page) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Text screen that holds source PDF page `pdf_idx` (0-based).
+    pub fn text_page_for_pdf_page(&self, pdf_idx: usize) -> usize {
+        if self.pages.is_empty() {
+            return 0;
+        }
+        if !self.is_pdf() || !self.pdf_text_loaded {
+            return pdf_idx.min(self.pages.len() - 1);
+        }
+        let target = pdf_idx + 1;
+        if let Some(i) = self
+            .pages
+            .iter()
+            .position(|p| self.rendered_page_covers_pdf_page(p, target))
+        {
+            return i;
+        }
+        if let Some(i) = self
+            .pages
+            .iter()
+            .position(|p| locator_pdf_page(&p.locator).is_some_and(|n| n >= target))
+        {
+            return i;
+        }
+        self.pages.len() - 1
+    }
+
     pub fn repaginate(&mut self, width: u32, height: u32, typo: &TypographySettings) {
         self.repaginate_with(width, height, typo, None);
     }
@@ -501,6 +688,35 @@ impl Book {
         typo: &TypographySettings,
         layout: Option<Layout<'_>>,
     ) {
+        if self.is_pdf() {
+            if !self.pdf_text_loaded {
+                if self.pdf_view_mode == PdfViewMode::Page {
+                    self.total_pages = self.pdf_page_count();
+                    self.current_page = self.current_page.min(self.total_pages - 1);
+                }
+                return;
+            }
+            if self.pdf_view_mode == PdfViewMode::Page {
+                // Keep the PDF page position while text pagination updates in
+                // the background for a later switch to Text view.
+                self.pages = Arc::new(Paginator::paginate_with(
+                    &self.document,
+                    width,
+                    height,
+                    typo,
+                    layout,
+                ));
+                self.chapter_page_ranges = Arc::new(compute_chapter_page_ranges(
+                    &self.pages,
+                    &self.document.toc,
+                    self.document.chapters.len(),
+                ));
+                self.total_pages = self.pdf_page_count();
+                self.current_page = self.current_page.min(self.total_pages - 1);
+                self.reflow_anchor = None;
+                return;
+            }
+        }
         // Anchor on the first word shown, not the start of its paragraph: a
         // page that begins mid-paragraph would otherwise drift backwards on
         // every font change.
@@ -576,6 +792,31 @@ impl Book {
         let Some(prog) = prog else {
             return;
         };
+        if self.is_pdf() && self.pdf.is_some() {
+            let pdf_pages = self.pdf_page_count();
+            let by_pdf = locator_pdf_page(&prog.locator)
+                .map(|p| (p - 1).min(pdf_pages - 1))
+                .or_else(|| {
+                    if prog.percent > 0 {
+                        Some((prog.percent as usize * (pdf_pages - 1)) / 100)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| prog.page_index.min(pdf_pages - 1));
+            if self.pdf_view_mode == PdfViewMode::Page || !self.pdf_text_loaded {
+                self.current_page = by_pdf;
+                self.total_pages = pdf_pages;
+                self.chapter_title = format!("Page {}", self.current_page + 1);
+            } else {
+                self.current_page = self.text_page_for_pdf_page(by_pdf);
+                self.total_pages = self.pages.len().max(1);
+                if let Some(p) = self.pages.get(self.current_page) {
+                    self.chapter_title = p.chapter_title.clone();
+                }
+            }
+            return;
+        }
         let last = self.total_pages.saturating_sub(1);
         let by_percent = (prog.percent as usize * last) / 100;
         let same_layout = prog.total_pages == self.total_pages
@@ -872,6 +1113,12 @@ pub struct AppState {
     pub display_tab: DisplayTab,
     /// Last Settings tab used (Display, Sync, Books or Device).
     pub settings_tab: SettingsTab,
+    /// Kept Page/Text choice per PDF book id ("page" or "text").
+    pub pdf_view_modes: HashMap<String, String>,
+    /// Kept Fit page/Fit width choice per PDF book id.
+    pub pdf_zooms: HashMap<String, String>,
+    /// Highlight waiting for PDF text extraction before jumping.
+    pub pending_highlight: Option<usize>,
     /// Saved settings came from the release with running head/footer
     /// (`page_chrome`), so old reading positions are re-anchored by text.
     pub legacy_page_chrome: bool,
@@ -1083,6 +1330,16 @@ impl AppState {
             .map(|v| v.min(100))
             .unwrap_or(40);
 
+        let pdf_view_modes = store
+            .get_kv("pdf_view_modes")?
+            .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+            .unwrap_or_default();
+        let pdf_zooms = store
+            .get_kv("pdf_zooms")?
+            .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+            .unwrap_or_default();
+        apply_pdf_preferences(&mut books, &pdf_view_modes, &pdf_zooms);
+
         let screen = if books.is_empty() && !nostos_connected {
             Screen::FirstRun
         } else {
@@ -1125,6 +1382,9 @@ impl AppState {
             typography,
             display_tab,
             settings_tab,
+            pdf_view_modes,
+            pdf_zooms,
+            pending_highlight: None,
             legacy_page_chrome,
             book_search_query: String::new(),
             book_search_results: BookSearchResults::default(),
@@ -1386,6 +1646,12 @@ impl AppState {
                 jump_back_page: None,
                 open_failed: false,
                 needs_download: false,
+                pdf: None,
+                pdf_view_mode: PdfViewMode::Text,
+                pdf_zoom: PdfZoom::FitPage,
+                pdf_part: 0,
+                pdf_text_loaded: true,
+                pdf_anchor: None,
             };
             b.repaginate(1072, 1448, &typo);
             books.push(b);
@@ -1525,6 +1791,9 @@ impl AppState {
             typography: typo,
             display_tab: DisplayTab::Text,
             settings_tab: SettingsTab::Display,
+            pdf_view_modes: HashMap::new(),
+            pdf_zooms: HashMap::new(),
+            pending_highlight: None,
             legacy_page_chrome: false,
             book_search_query: String::new(),
             book_search_results: BookSearchResults::default(),
@@ -1609,13 +1878,14 @@ impl AppState {
         };
         self.store.upsert_book(&stored).map_err(|e| e.to_string())?;
 
+        let format = doc.format;
         let book = Book {
             id,
             work_id: None,
             has_file: true,
             title: doc.title.clone(),
             author: doc.author.clone(),
-            format: doc.format,
+            format,
             file_path: Some(file_path),
             file_size: doc.file_size,
             reading_status: "unread".into(),
@@ -1640,6 +1910,16 @@ impl AppState {
             jump_back_page: None,
             open_failed: false,
             needs_download: false,
+            pdf: None,
+            pdf_view_mode: if format == BookFormat::Pdf {
+                PdfViewMode::Page
+            } else {
+                PdfViewMode::Text
+            },
+            pdf_zoom: PdfZoom::FitPage,
+            pdf_part: 0,
+            pdf_text_loaded: false,
+            pdf_anchor: None,
         };
         self.books.insert(0, book);
         self.repaginate_book(0);
@@ -1663,6 +1943,7 @@ impl AppState {
         self.viewport_h = height;
         self.viewport_dpi = dpi;
         self.repaginate_all();
+        self.request_active_pdf_page();
     }
 
     /// Install the renderer's real-font line wrapping.
@@ -1916,6 +2197,17 @@ impl AppState {
             .get_kv(EDITION_CHOICES_KEY)?
             .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
             .unwrap_or_default();
+        self.pdf_view_modes = self
+            .store
+            .get_kv("pdf_view_modes")?
+            .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+            .unwrap_or_default();
+        self.pdf_zooms = self
+            .store
+            .get_kv("pdf_zooms")?
+            .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+            .unwrap_or_default();
+        apply_pdf_preferences(&mut self.books, &self.pdf_view_modes, &self.pdf_zooms);
         self.storage_selected_book_ids
             .retain(|id| self.books.iter().any(|b| &b.id == id && b.is_downloaded()));
         self.pending_removal = None;
@@ -1949,10 +2241,57 @@ impl AppState {
         let Some(book_idx) = self.books.iter().position(|b| b.id == hl.book_id) else {
             return false;
         };
+        self.ensure_book_loaded(book_idx);
+        if self.books[book_idx].is_pdf() && self.books[book_idx].pdf.is_some() {
+            if !self.books[book_idx].pdf_has_text() {
+                return false;
+            }
+            let text_ready = self.books[book_idx].pdf_text_loaded;
+            if let Some(pdf) = self.books[book_idx].pdf.clone() {
+                pdf.request_text();
+            }
+            self.active_book_index = book_idx;
+            {
+                let book = &mut self.books[book_idx];
+                // Opening a highlight shows Text for this visit only; the kept
+                // Page/Text choice in `pdf_view_modes` stays untouched.
+                book.pdf_view_mode = PdfViewMode::Text;
+                book.pdf_part = 0;
+                book.total_pages = book.pages.len().max(1);
+            }
+            if !text_ready {
+                self.pending_highlight = Some(highlight_idx);
+                self.screen = Screen::Reader;
+                self.reader_overlay_open = false;
+                self.toc_open = false;
+                self.typography_sheet_open = false;
+                self.highlights_panel_open = false;
+                self.annotation_sheet_open = false;
+                self.scrubber_preview_page = None;
+                self.goto_page_open = false;
+                self.goto_page_draft.clear();
+                return true;
+            }
+        }
+        self.jump_to_highlight_now(highlight_idx)
+    }
+
+    fn jump_to_highlight_now(&mut self, highlight_idx: usize) -> bool {
+        let Some(hl) = self.highlights.get(highlight_idx).cloned() else {
+            return false;
+        };
+        let Some(book_idx) = self.books.iter().position(|b| b.id == hl.book_id) else {
+            return false;
+        };
         let same_book = self.screen == Screen::Reader && self.active_book_index == book_idx;
         self.ensure_book_loaded(book_idx);
         self.active_book_index = book_idx;
         if let Some(book) = self.books.get_mut(book_idx) {
+            if book.is_pdf() && book.pdf.is_some() {
+                book.pdf_view_mode = PdfViewMode::Text;
+                book.pdf_part = 0;
+                book.total_pages = book.pages.len().max(1);
+            }
             let (start, end) = (
                 hl.start_char.unwrap_or(0),
                 hl.end_char.unwrap_or(usize::MAX),
@@ -2023,14 +2362,22 @@ impl AppState {
                 b.pages = Arc::new(Vec::new());
                 b.current_page = 0;
                 b.loaded = false;
+                b.pdf = None;
+                b.pdf_text_loaded = false;
+                b.pdf_part = 0;
+                b.pdf_anchor = None;
                 b.saved_progress = self.store.get_progress(&b.id).ok().flatten();
                 self.repaginate_book(i);
             }
         }
-        let book = &mut self.books[idx];
-        if book.loaded {
+        if self.books[idx].loaded {
             return;
         }
+        if self.books[idx].format == BookFormat::Pdf {
+            self.load_pdf_book(idx);
+            return;
+        }
+        let book = &mut self.books[idx];
         let path = book.file_path.clone().unwrap_or_default();
         book.open_failed = false;
         book.document = Arc::new(match BookDocument::open(&path) {
@@ -2118,6 +2465,90 @@ impl AppState {
         }
     }
 
+    fn load_pdf_book(&mut self, idx: usize) {
+        let path = self.books[idx].file_path.clone().unwrap_or_default();
+        let title = self.books[idx].title.clone();
+        let author = self.books[idx].author.clone();
+        let book_id = self.books[idx].id.clone();
+        let saved_mode = self
+            .pdf_view_modes
+            .get(&book_id)
+            .map(|s| PdfViewMode::from_name(s))
+            .unwrap_or(PdfViewMode::Page);
+        let saved_zoom = self
+            .pdf_zooms
+            .get(&book_id)
+            .map(|s| PdfZoom::from_name(s))
+            .unwrap_or(PdfZoom::FitPage);
+        match PdfBook::open(&path) {
+            Err(e) => {
+                let b = &mut self.books[idx];
+                b.loaded = true;
+                b.open_failed = true;
+                b.pdf = None;
+                b.pdf_text_loaded = true;
+                b.pdf_view_mode = PdfViewMode::Text;
+                b.document = Arc::new(BookDocument::from_paragraphs(
+                    b.title.clone(),
+                    b.author.clone(),
+                    b.title.clone(),
+                    vec![
+                        "Ruelle could not open this book. The file may be damaged or incomplete."
+                            .into(),
+                        "Copy it to the Kobo again, or for a Nostos book, remove the file over USB and sync to download it again."
+                            .into(),
+                        format!("Details: {e}"),
+                    ],
+                ));
+                b.current_page = 0;
+                b.pages = Arc::new(Vec::new());
+                self.repaginate_book(idx);
+                let prog = self.books[idx]
+                    .saved_progress
+                    .clone()
+                    .or_else(|| self.store.get_progress(&book_id).ok().flatten());
+                self.books[idx].saved_progress = prog.clone();
+                let b = &mut self.books[idx];
+                b.place_at_saved_progress(prog.as_ref());
+            }
+            Ok(pdf) => {
+                let page_count = pdf.page_count;
+                let has_text = pdf.has_text();
+                let mode = if has_text && saved_mode == PdfViewMode::Text {
+                    PdfViewMode::Text
+                } else {
+                    PdfViewMode::Page
+                };
+                let pdf = Arc::new(pdf);
+                let b = &mut self.books[idx];
+                b.loaded = true;
+                b.open_failed = false;
+                b.pdf = Some(pdf.clone());
+                b.pdf_text_loaded = false;
+                b.pdf_view_mode = mode;
+                b.pdf_zoom = saved_zoom;
+                b.pdf_part = 0;
+                b.pdf_anchor = None;
+                b.document = Arc::new(placeholder_pdf_document(&title, &author, page_count));
+                let pages = synthetic_pdf_pages(page_count);
+                b.chapter_page_ranges =
+                    Arc::new(compute_chapter_page_ranges(&pages, &[], page_count));
+                b.pages = Arc::new(pages);
+                b.total_pages = page_count;
+                b.current_page = 0;
+                let prog = b
+                    .saved_progress
+                    .clone()
+                    .or_else(|| self.store.get_progress(&book_id).ok().flatten());
+                b.saved_progress = prog.clone();
+                b.place_at_saved_progress(prog.as_ref());
+                if mode == PdfViewMode::Text {
+                    pdf.request_text();
+                }
+            }
+        }
+    }
+
     pub fn open_book(&mut self, idx: usize) {
         if idx < self.books.len() {
             let switched = idx != self.active_book_index;
@@ -2143,7 +2574,301 @@ impl AppState {
                 self.book_search_results = BookSearchResults::default();
                 self.book_search_page = 0;
             }
+            if self.books[idx].is_pdf() && self.books[idx].pdf.is_some() {
+                if !self.books[idx].pdf_has_text() {
+                    self.books[idx].pdf_view_mode = PdfViewMode::Page;
+                }
+                self.books[idx].pdf_part = 0;
+                if self.books[idx].pdf_view_mode == PdfViewMode::Text {
+                    if let Some(pdf) = self.books[idx].pdf.clone() {
+                        pdf.request_text();
+                    }
+                }
+                if self.books[idx].is_pdf_page_view() {
+                    self.books[idx].total_pages = self.books[idx].pdf_page_count();
+                    self.books[idx].current_page = self.books[idx]
+                        .current_page
+                        .min(self.books[idx].total_pages.saturating_sub(1));
+                } else if self.books[idx].pdf_text_loaded {
+                    self.books[idx].total_pages = self.books[idx].pages.len().max(1);
+                    self.books[idx].current_page = self.books[idx]
+                        .current_page
+                        .min(self.books[idx].total_pages.saturating_sub(1));
+                }
+            }
+            self.request_active_pdf_page();
         }
+    }
+
+    fn persist_pdf_view_modes(&self) {
+        if let Ok(json) = serde_json::to_string(&self.pdf_view_modes) {
+            let _ = self.store.set_kv("pdf_view_modes", &json);
+        }
+    }
+
+    fn persist_pdf_zooms(&self) {
+        if let Ok(json) = serde_json::to_string(&self.pdf_zooms) {
+            let _ = self.store.set_kv("pdf_zooms", &json);
+        }
+    }
+
+    fn pdf_screen_key(&self, idx: usize) -> Option<pdf_page::PdfPageKey> {
+        let book = self.books.get(idx)?;
+        if !book.is_pdf_page_view() {
+            return None;
+        }
+        let (w, h) = (self.viewport_w, self.viewport_h);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let pdf = book.pdf.as_ref()?;
+        let parts = pdf.parts_for_page(book.current_page, w, h, book.pdf_zoom);
+        let part = book.pdf_part.min(parts.saturating_sub(1));
+        Some(pdf.key_for(book.current_page, part, w, h, book.pdf_zoom))
+    }
+
+    /// Ask the background renderer for the current PDF page and its neighbours.
+    pub fn request_active_pdf_page(&mut self) {
+        let idx = self.active_book_index;
+        let (w, h) = (self.viewport_w, self.viewport_h);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let Some(book) = self.books.get(idx) else {
+            return;
+        };
+        if !book.is_pdf_page_view() {
+            return;
+        }
+        let Some(pdf) = book.pdf.clone() else {
+            return;
+        };
+        let (page, zoom) = (book.current_page, book.pdf_zoom);
+        let parts = pdf.parts_for_page(page, w, h, zoom);
+        let part = book.pdf_part.min(parts.saturating_sub(1));
+        if let Some(book) = self.books.get_mut(idx) {
+            book.pdf_part = part;
+        }
+        pdf.request_page(page, part, w, h, zoom);
+    }
+
+    /// Choose Page or Text for the active PDF and keep it per book.
+    pub fn set_pdf_view_mode(&mut self, mode: PdfViewMode) -> bool {
+        let idx = self.active_book_index;
+        let Some(book) = self.books.get(idx) else {
+            return false;
+        };
+        if !book.is_pdf() || book.pdf.is_none() || book.open_failed {
+            return false;
+        }
+        if mode == PdfViewMode::Text && !book.pdf_has_text() {
+            return false;
+        }
+        if book.pdf_view_mode == mode {
+            return true;
+        }
+        let Some(pdf) = book.pdf.clone() else {
+            return false;
+        };
+        let book_id = book.id.clone();
+        let pdf_page = book.current_pdf_page();
+        if mode == PdfViewMode::Text {
+            let text_ready = book.pdf_text_loaded;
+            let text_page = if text_ready {
+                Some(book.text_page_for_pdf_page(pdf_page))
+            } else {
+                None
+            };
+            let book = &mut self.books[idx];
+            book.pdf_view_mode = PdfViewMode::Text;
+            book.pdf_part = 0;
+            if let Some(text_page) = text_page {
+                book.current_page = text_page;
+                book.total_pages = book.pages.len().max(1);
+                book.pdf_anchor = Some((text_page, pdf_page));
+                if let Some(p) = book.pages.get(text_page) {
+                    book.chapter_title = p.chapter_title.clone();
+                }
+            } else {
+                book.current_page = pdf_page.min(book.total_pages.saturating_sub(1));
+                book.pdf_anchor = Some((usize::MAX, pdf_page));
+                pdf.request_text();
+            }
+        } else {
+            let book = &mut self.books[idx];
+            let anchored = book
+                .pdf_anchor
+                .filter(|(tp, _)| *tp == book.current_page)
+                .map(|(_, p)| p);
+            let target = anchored.unwrap_or(pdf_page);
+            book.pdf_view_mode = PdfViewMode::Page;
+            book.pdf_part = 0;
+            book.total_pages = pdf.page_count.max(1);
+            book.current_page = target.min(book.total_pages.saturating_sub(1));
+            book.pdf_anchor = None;
+            book.chapter_title = book.page_title_at(book.current_page);
+        }
+        self.pdf_view_modes
+            .insert(book_id, mode.as_str().to_string());
+        self.persist_pdf_view_modes();
+        self.persist_active_progress();
+        self.request_active_pdf_page();
+        true
+    }
+
+    pub fn set_pdf_zoom(&mut self, zoom: PdfZoom) -> bool {
+        let idx = self.active_book_index;
+        let Some(book) = self.books.get(idx) else {
+            return false;
+        };
+        if !book.is_pdf() || book.pdf.is_none() || book.open_failed {
+            return false;
+        }
+        if book.pdf_zoom == zoom {
+            return true;
+        }
+        let book_id = book.id.clone();
+        self.books[idx].pdf_zoom = zoom;
+        self.books[idx].pdf_part = 0;
+        self.pdf_zooms.insert(book_id, zoom.as_str().to_string());
+        self.persist_pdf_zooms();
+        self.request_active_pdf_page();
+        true
+    }
+
+    /// Apply a finished background text extraction to book `idx`.
+    fn apply_pdf_text_result(&mut self, idx: usize, result: Result<BookDocument, String>) -> bool {
+        let Some(book) = self.books.get(idx) else {
+            return false;
+        };
+        if !book.is_pdf() || book.pdf.is_none() {
+            return false;
+        }
+        let mode = book.pdf_view_mode;
+        let pdf_page = book
+            .current_page
+            .min(book.pdf_page_count().saturating_sub(1));
+        let book_id = book.id.clone();
+        let (doc, ok) = match result {
+            Ok(doc) => {
+                let ok = pdf_text_has_content(&doc);
+                (doc, ok)
+            }
+            Err(e) => (
+                BookDocument::from_paragraphs(
+                    book.title.clone(),
+                    book.author.clone(),
+                    book.title.clone(),
+                    vec![
+                        "Ruelle could not read the text in this PDF. The page images still open in Page view."
+                            .into(),
+                        format!("Details: {e}"),
+                    ],
+                ),
+                false,
+            ),
+        };
+        if let Some(pdf) = book.pdf.as_ref() {
+            pdf.set_has_text(ok);
+        }
+        {
+            let book = &mut self.books[idx];
+            book.document = Arc::new(doc);
+            book.pdf_text_loaded = true;
+            book.current_page = if mode == PdfViewMode::Page {
+                pdf_page
+            } else {
+                0
+            };
+        }
+        self.repaginate_book(idx);
+        {
+            let book = &mut self.books[idx];
+            if mode == PdfViewMode::Page {
+                book.total_pages = book.pdf_page_count();
+                book.current_page = pdf_page.min(book.total_pages.saturating_sub(1));
+                book.chapter_title = book.page_title_at(book.current_page);
+            } else if ok {
+                let text_page = book.text_page_for_pdf_page(pdf_page);
+                book.current_page = text_page;
+                book.total_pages = book.pages.len().max(1);
+                if book.pdf_anchor.is_some_and(|(tp, _)| tp == usize::MAX) {
+                    book.pdf_anchor = Some((text_page, pdf_page));
+                }
+                if let Some(p) = book.pages.get(text_page) {
+                    book.chapter_title = p.chapter_title.clone();
+                }
+            } else {
+                // No extractable text: fall back to Page view.
+                book.pdf_view_mode = PdfViewMode::Page;
+                book.pdf_part = 0;
+                book.total_pages = book.pdf_page_count();
+                book.current_page = pdf_page.min(book.total_pages.saturating_sub(1));
+                book.chapter_title = format!("Page {}", book.current_page + 1);
+            }
+        }
+        let loaded_book = self.books.get(idx);
+        for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
+            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_for(
+                loaded_book,
+                hl.cfi_range.as_deref(),
+                &hl.selected_text,
+            );
+            (hl.start_char, hl.end_char) = resolve_highlight_span_for(
+                loaded_book,
+                hl.chapter_index,
+                hl.paragraph_index,
+                hl.cfi_range.as_deref(),
+                &hl.selected_text,
+            );
+        }
+        if let Some(hi) = self.pending_highlight {
+            if self
+                .highlights
+                .get(hi)
+                .is_some_and(|h| h.book_id == book_id)
+            {
+                self.pending_highlight = None;
+                self.jump_to_highlight_now(hi);
+            }
+        }
+        if idx == self.active_book_index
+            && self.screen == Screen::BookSearch
+            && !self.book_search_query.trim().is_empty()
+        {
+            self.run_book_search();
+        }
+        self.request_active_pdf_page();
+        true
+    }
+
+    /// Poll background PDF rendering and text extraction without blocking.
+    /// Returns true when the visible state changed.
+    pub fn poll_background(&mut self) -> bool {
+        let mut changed = false;
+        let mut results = Vec::new();
+        for (i, book) in self.books.iter().enumerate() {
+            if let Some(pdf) = book.pdf.as_ref() {
+                if let Some(res) = pdf.take_text_result() {
+                    results.push((i, res));
+                }
+            }
+        }
+        for (i, res) in results {
+            if self.apply_pdf_text_result(i, res) {
+                changed = true;
+            }
+        }
+        let idx = self.active_book_index;
+        if let Some(key) = self.pdf_screen_key(idx) {
+            if let Some(pdf) = self.books.get(idx).and_then(|b| b.pdf.clone()) {
+                if pdf.poll_page(&key) {
+                    changed = true;
+                }
+            }
+        }
+        self.request_active_pdf_page();
+        changed
     }
 
     pub fn open_book_search(&mut self) {
@@ -2156,6 +2881,13 @@ impl AppState {
         self.goto_page_draft.clear();
         self.screen = Screen::BookSearch;
         self.book_search_keyboard_open = true;
+        if let Some(book) = self.active_book() {
+            if book.is_pdf() && !book.pdf_text_loaded {
+                if let Some(pdf) = book.pdf.as_ref() {
+                    pdf.request_text();
+                }
+            }
+        }
         if !self.book_search_query.trim().is_empty() {
             self.run_book_search();
         }
@@ -2163,6 +2895,17 @@ impl AppState {
 
     pub fn run_book_search(&mut self) {
         let query = self.book_search_query.clone();
+        let waiting_text = self
+            .active_book()
+            .is_some_and(|b| b.is_pdf() && !b.pdf_text_loaded);
+        if waiting_text {
+            if let Some(pdf) = self.active_book().and_then(|b| b.pdf.as_ref()) {
+                pdf.request_text();
+            }
+            self.book_search_results = BookSearchResults::default();
+            self.book_search_page = 0;
+            return;
+        }
         self.book_search_results = self
             .active_book()
             .map(|b| b.search(&query, 250))
@@ -2186,32 +2929,69 @@ impl AppState {
         else {
             return false;
         };
+        if let Some(book) = self.books.get_mut(self.active_book_index) {
+            if book.is_pdf() && book.pdf.is_some() {
+                book.pdf_view_mode = PdfViewMode::Text;
+                book.pdf_part = 0;
+                book.total_pages = book.pages.len().max(1);
+            }
+        }
         self.screen = Screen::Reader;
         self.jump_to_page(page_index);
         true
     }
 
     pub fn next_page(&mut self) -> bool {
+        let (vw, vh) = (self.viewport_w, self.viewport_h);
         let Some(book) = self.books.get_mut(self.active_book_index) else {
             return false;
         };
+        if book.is_pdf_page_view() {
+            if let Some(pdf) = &book.pdf {
+                let parts = pdf.parts_for_page(book.current_page, vw, vh, book.pdf_zoom);
+                if book.pdf_part + 1 < parts {
+                    book.pdf_part += 1;
+                    self.request_active_pdf_page();
+                    return true;
+                }
+            }
+        }
         if book.current_page + 1 >= book.total_pages {
             return false;
         }
         book.current_page += 1;
+        if book.is_pdf_page_view() {
+            book.pdf_part = 0;
+        }
         self.persist_active_progress();
+        self.request_active_pdf_page();
         true
     }
 
     pub fn prev_page(&mut self) -> bool {
+        let (vw, vh) = (self.viewport_w, self.viewport_h);
         let Some(book) = self.books.get_mut(self.active_book_index) else {
             return false;
         };
+        if book.is_pdf_page_view() && book.pdf_part > 0 {
+            book.pdf_part -= 1;
+            self.request_active_pdf_page();
+            return true;
+        }
         if book.current_page == 0 {
             return false;
         }
         book.current_page -= 1;
+        if book.is_pdf_page_view() {
+            book.pdf_part = if let Some(pdf) = &book.pdf {
+                pdf.parts_for_page(book.current_page, vw, vh, book.pdf_zoom)
+                    .saturating_sub(1)
+            } else {
+                0
+            };
+        }
         self.persist_active_progress();
+        self.request_active_pdf_page();
         true
     }
 
@@ -2233,6 +3013,9 @@ impl AppState {
             book.jump_back_page = Some(from);
         }
         book.current_page = target;
+        if book.is_pdf_page_view() {
+            book.pdf_part = 0;
+        }
         self.reader_overlay_open = false;
         self.toc_open = false;
         self.typography_sheet_open = false;
@@ -2241,6 +3024,7 @@ impl AppState {
         self.goto_page_open = false;
         self.goto_page_draft.clear();
         self.persist_active_progress();
+        self.request_active_pdf_page();
         true
     }
 
@@ -2253,7 +3037,9 @@ impl AppState {
             return false;
         };
         book.current_page = target.min(book.total_pages.saturating_sub(1));
+        book.pdf_part = 0;
         self.persist_active_progress();
+        self.request_active_pdf_page();
         true
     }
 
@@ -2264,6 +3050,29 @@ impl AppState {
     }
 
     pub fn jump_to_chapter(&mut self, chapter_index: usize) {
+        let pdf_target = self.books.get(self.active_book_index).and_then(|book| {
+            if book.is_pdf_page_view() {
+                book.document
+                    .chapters
+                    .get(chapter_index)
+                    .map(|c| c.spine_index.min(book.pdf_page_count().saturating_sub(1)))
+            } else {
+                None
+            }
+        });
+        if let Some(target) = pdf_target {
+            if let Some(book) = self.books.get_mut(self.active_book_index) {
+                book.pdf_part = 0;
+            }
+            if !self.jump_to_page(target) {
+                self.toc_open = false;
+                self.reader_overlay_open = false;
+                self.scrubber_preview_page = None;
+                self.goto_page_open = false;
+                self.goto_page_draft.clear();
+            }
+            return;
+        }
         let pos = self.books.get(self.active_book_index).and_then(|book| {
             book.pages
                 .iter()
@@ -2300,6 +3109,7 @@ impl AppState {
             book.chapter_title = page.chapter_title.clone();
         }
         let _ = self.store.accept_remote_progress(&book.id);
+        self.request_active_pdf_page();
         true
     }
 
@@ -2307,6 +3117,49 @@ impl AppState {
         let Some(book) = self.books.get_mut(self.active_book_index) else {
             return;
         };
+        if book.is_pdf_page_view() {
+            let total = book.pdf_page_count();
+            book.total_pages = total;
+            book.current_page = book.current_page.min(total.saturating_sub(1));
+            let denom = total.saturating_sub(1).max(1);
+            book.percent = ((book.current_page * 100) / denom).min(100) as u8;
+            if book.file_path.is_none() || !book.loaded || book.open_failed {
+                return;
+            }
+            let page_num = book.current_page + 1;
+            let chapter_index = book
+                .document
+                .chapters
+                .iter()
+                .rposition(|c| c.spine_index <= book.current_page)
+                .unwrap_or(0);
+            let chapter_title = if book.pdf_text_loaded {
+                book.document
+                    .chapters
+                    .get(chapter_index)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| format!("Page {page_num}"))
+            } else {
+                format!("Page {page_num}")
+            };
+            book.chapter_title = chapter_title;
+            let now = Utc::now().to_rfc3339();
+            book.last_opened_at = now.clone();
+            let _ = self.store.save_progress(&StoredProgress {
+                book_id: book.id.clone(),
+                locator: format!("pdf:page:{page_num}"),
+                chapter_index,
+                page_index: book.current_page,
+                total_pages: total,
+                percent: book.percent,
+                updated_at: now,
+                remote_locator: book.remote_locator.clone(),
+                remote_percent: book.remote_percent,
+                remote_updated_at: None,
+                dirty: true,
+            });
+            return;
+        }
         // The running head follows the page even when nothing is saved.
         if let Some(p) = book.pages.get(book.current_page) {
             book.chapter_title = p.chapter_title.clone();
@@ -2321,10 +3174,17 @@ impl AppState {
             return;
         }
         let page = book.pages.get(book.current_page).cloned();
-        let (locator, chapter_index, chapter_title) = match page {
+        let (mut locator, chapter_index, chapter_title) = match page {
             Some(p) => (p.locator, p.chapter_index, p.chapter_title),
             None => ("epubcfi(/6/2!/4/2)".into(), 0, book.chapter_title.clone()),
         };
+        if book.is_pdf() {
+            if let Some((tp, pdf_page)) = book.pdf_anchor {
+                if tp == book.current_page {
+                    locator = format!("pdf:page:{}", pdf_page + 1);
+                }
+            }
+        }
         book.chapter_title = chapter_title;
         let denom = book.total_pages.saturating_sub(1).max(1);
         let pct = ((book.current_page * 100) / denom).min(100) as u8;
@@ -3341,6 +4201,8 @@ impl AppState {
             book.needs_download = true;
             book.loaded = true;
             book.open_failed = false;
+            book.pdf = None;
+            book.pdf_text_loaded = false;
             book.document = Arc::new(placeholder_document(&book.title, &book.author, false));
             book.repaginate(vw, vh, &scaled);
             removed += 1;
@@ -3757,15 +4619,33 @@ fn locator_position(book: Option<&Book>, locator: Option<&str>) -> (usize, usize
     (chapter, para)
 }
 
-/// Nostos stores PDF positions as JSON: `{"pageNumber":274,"rects":[...]}`.
+/// PDF page number (1-based) from a Ruelle `pdf:page:N` locator or Nostos
+/// JSON `{"pageNumber":274,"rects":[...]}`.
 fn pdf_locator_page(loc: &str) -> Option<usize> {
+    if let Some(rest) = loc.strip_prefix("pdf:page:") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse().ok().filter(|&n| n > 0);
+    }
+    if let Some(rest) = loc.strip_prefix("pdf:") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<usize>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
     let after = loc.split("\"pageNumber\"").nth(1)?;
     let digits: String = after
         .trim_start_matches([':', ' '])
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
-    digits.parse().ok()
+    digits.parse().ok().filter(|&n| n > 0)
+}
+
+/// Alias used by new PDF view mapping code.
+fn locator_pdf_page(loc: &str) -> Option<usize> {
+    pdf_locator_page(loc)
 }
 
 #[cfg(test)]
@@ -4339,6 +5219,12 @@ mod tests {
             reflow_anchor: None,
             open_failed: false,
             needs_download: false,
+            pdf: None,
+            pdf_view_mode: PdfViewMode::Text,
+            pdf_zoom: PdfZoom::FitPage,
+            pdf_part: 0,
+            pdf_text_loaded: true,
+            pdf_anchor: None,
         };
         book.repaginate(1072, 1448, &typo);
         book.pages = Arc::new(new_pages);

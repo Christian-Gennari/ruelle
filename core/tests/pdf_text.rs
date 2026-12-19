@@ -440,13 +440,18 @@ fn empty_pages_keep_their_original_page_numbers() {
     save_doc(&mut doc, &path);
 
     let doc = BookDocument::open(&path).unwrap();
-    assert_eq!(doc.chapters.len(), 2);
-    assert_eq!(doc.chapters[0].paragraphs, vec!["[PDF Page 1]"]);
-    assert!(doc.chapters[1]
+    assert_eq!(doc.chapters.len(), 1);
+    assert_eq!(doc.chapters[0].paragraphs[0], "[PDF Page 1]");
+    assert!(doc.chapters[0]
         .paragraphs
         .join(" ")
         .contains("Text on the second page."));
-    assert_eq!(doc.chapters[1].index, 1);
+    let idx = doc.chapters[0]
+        .paragraphs
+        .iter()
+        .position(|p| p.contains("Text on the second page."))
+        .unwrap();
+    assert_eq!(doc.pdf_page_for_char(0, idx, 0), Some(2));
 }
 
 #[test]

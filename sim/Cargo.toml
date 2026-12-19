@@ -13,3 +13,4 @@ ruelle-shell = { path = "../shell" }
 png.workspace = true
 zip.workspace = true
 libc.workspace = true
+lopdf.workspace = true
