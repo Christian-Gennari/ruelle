@@ -349,7 +349,7 @@ endcmap\nend\nend\n"
 }
 
 #[test]
-fn narrow_word_gaps_get_a_space() {
+fn narrow_word_gaps_get_a_space_and_loose_letters_do_not() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gap.pdf");
     let font = Object::Dictionary(dictionary! {
@@ -358,29 +358,29 @@ fn narrow_word_gaps_get_a_space() {
         "BaseFont" => "Helvetica",
         "Encoding" => "WinAnsiEncoding",
     });
-    // Helvetica at 12pt: "The" advances (611+556+556)/1000*12 = 20.676pt.
-    // The next word starts 0.18 em (2.16pt) later, a narrow word space.
-    let ops = vec![
-        Operation::new("BT", vec![]),
-        Operation::new("Tf", vec!["F1".into(), 12.into()]),
-        Operation::new("Td", vec![50.into(), 700.into()]),
-        Operation::new("Tj", vec![Object::string_literal("The")]),
-        Operation::new(
-            "Tm",
-            vec![
-                1.into(),
-                0.into(),
-                0.into(),
-                1.into(),
-                (50.0 + 20.676 + 2.16).into(),
-                700.into(),
-            ],
-        ),
-        Operation::new("Tj", vec![Object::string_literal("quick")]),
-        Operation::new("ET", vec![]),
-    ];
-    write_single_page_ops(&path, font, ops);
-    assert_eq!(all_text(&path).trim(), "The quick");
+    // TJ moves each next piece 0.18 em to the right.
+    let line = |pieces: &[&str]| {
+        let mut array = Vec::new();
+        for piece in pieces {
+            array.push(Object::string_literal(*piece));
+            array.push((-180).into());
+        }
+        vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![50.into(), 700.into()]),
+            Operation::new("TJ", vec![Object::Array(array)]),
+            Operation::new("ET", vec![]),
+        ]
+    };
+    let words = line(&["The", "quick", "brown", "fox", "jumps"]);
+    write_single_page_ops(&path, font.clone(), words);
+    assert_eq!(all_text(&path).trim(), "The quick brown fox jumps");
+
+    // The same gap after one or two letters is loose spacing inside a word.
+    let loose = line(&["o", "f fe", "ar a", "nd ho", "pe th", "e end"]);
+    write_single_page_ops(&path, font, loose);
+    assert_eq!(all_text(&path).trim(), "of fear and hope the end");
 }
 
 #[test]

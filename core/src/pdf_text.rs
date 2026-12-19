@@ -8,9 +8,13 @@ use std::rc::Rc;
 const MAX_FORM_DEPTH: usize = 32;
 const MAX_FORM_CALLS: usize = 4096;
 /// A gap wider than this fraction of an em between runs on one line is a word
-/// space. Kerning inside a word is much smaller; OCR and narrow font spaces
-/// sit between the two.
-const SPACE_GAP_EM: f64 = 0.14;
+/// space. Kerning inside a word is much smaller.
+const SPACE_GAP_EM: f64 = 0.22;
+/// Between this and `SPACE_GAP_EM` a gap can be a narrow word space or loose
+/// spacing inside a word. `resolve_narrow_gaps` decides for the whole page.
+const NARROW_GAP_EM: f64 = 0.14;
+/// Marks such a gap until then. A Unicode noncharacter: never in real text.
+const NARROW_GAP: char = '\u{FDD0}';
 /// A horizontal jump wider than this is a column gutter, not a word space.
 const COLUMN_GAP_EM: f64 = 1.5;
 /// A baseline change larger than this fraction of an em starts a new line.
@@ -1228,7 +1232,14 @@ impl<'a> PdfTextExtractor<'a> {
         let mut out = String::new();
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
-                out.push('\n');
+                // Pieces of one row that are not columns (a running head and
+                // its page number) are one line again.
+                let prev = &lines[i - 1];
+                let same_row = prev.horizontal
+                    && line.horizontal
+                    && (line.y - prev.y).abs() <= line.em.max(prev.em) * LINE_GAP_EM
+                    && line.x0 >= prev.x1;
+                out.push(if same_row { ' ' } else { '\n' });
             }
             out.push_str(&line.text);
         }
@@ -1325,6 +1336,7 @@ impl TextOutput {
 
     fn finish(mut self) -> Vec<ExtractedLine> {
         self.finish_line();
+        resolve_narrow_gaps(&mut self.lines);
         self.lines
     }
 
@@ -1345,13 +1357,14 @@ impl TextOutput {
                     // gutter: keep the two sides as separate lines so the
                     // page can be put back in reading order.
                     self.finish_line();
-                } else if advance > space_em * SPACE_GAP_EM {
-                    let ends_space = self.current.as_ref().is_some_and(|line| {
-                        line.text.chars().last().is_some_and(char::is_whitespace)
-                    });
-                    if !ends_space {
-                        if let Some(line) = &mut self.current {
-                            line.text.push(' ');
+                } else if advance > space_em * NARROW_GAP_EM {
+                    if let Some(line) = &mut self.current {
+                        if !line.text.ends_with(char::is_whitespace) {
+                            line.text.push(if advance > space_em * SPACE_GAP_EM {
+                                ' '
+                            } else {
+                                NARROW_GAP
+                            });
                         }
                     }
                 }
@@ -1401,6 +1414,9 @@ impl TextOutput {
         {
             return;
         }
+        if glyph.starts_with(char::is_whitespace) && line.text.ends_with(NARROW_GAP) {
+            line.text.pop();
+        }
         line.text.push_str(glyph);
         self.has_text = true;
     }
@@ -1416,6 +1432,45 @@ impl TextOutput {
 
     fn ensure_newline(&mut self) {
         self.finish_line();
+    }
+}
+
+/// Turns each narrow gap into a space or into nothing. A page set with narrow
+/// word spaces cuts at whole words; a page with loose letters cuts off
+/// one- and two-letter pieces ("o f", "fe ar").
+fn resolve_narrow_gaps(lines: &mut [ExtractedLine]) {
+    const MIN_GAPS: usize = 4;
+    let is_cut = |c: char| c == NARROW_GAP || c.is_whitespace();
+    let (mut gaps, mut stubs) = (0usize, 0usize);
+    for line in lines.iter() {
+        for (at, _) in line.text.match_indices(NARROW_GAP) {
+            let left = line.text[..at].chars().rev().take_while(|&c| !is_cut(c));
+            gaps += 1;
+            stubs += usize::from(left.filter(|c| c.is_alphabetic()).count() <= 2);
+        }
+    }
+    let word_spaces = gaps >= MIN_GAPS && stubs * 5 < gaps * 2;
+    for line in lines.iter_mut().filter(|l| l.text.contains(NARROW_GAP)) {
+        let mut out = String::with_capacity(line.text.len());
+        let mut chars = line.text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != NARROW_GAP {
+                out.push(c);
+                continue;
+            }
+            let (prev, next) = (out.chars().last(), chars.peek().copied());
+            let inside = |c: Option<char>| {
+                c.is_none_or(|c| matches!(c, '—' | '–' | '-' | '(' | '[' | '“' | '‘' | '~'))
+            };
+            let after_stop = prev.is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+                && next.is_some_and(char::is_alphabetic);
+            if after_stop
+                || (word_spaces && !inside(prev) && next.is_some_and(char::is_alphanumeric))
+            {
+                out.push(' ');
+            }
+        }
+        line.text = out;
     }
 }
 

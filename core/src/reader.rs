@@ -2569,33 +2569,6 @@ fn line_ends_sentence(line: &str) -> bool {
     )
 }
 
-fn heading_like_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let has_lower = trimmed.chars().any(|c| c.is_lowercase());
-    if !has_lower && trimmed.chars().any(|c| c.is_alphanumeric()) {
-        return true;
-    }
-    let words: Vec<&str> = trimmed
-        .split_whitespace()
-        .filter(|w| w.chars().any(|c| c.is_alphabetic()))
-        .collect();
-    if words.is_empty() || words.len() > 12 {
-        return false;
-    }
-    let capitalized = words
-        .iter()
-        .filter(|w| {
-            w.chars()
-                .find(|c| c.is_alphabetic())
-                .is_some_and(|c| c.is_uppercase())
-        })
-        .count();
-    capitalized * 2 >= words.len()
-}
-
 /// Turns one page of extracted PDF text (one line per text line) into
 /// paragraphs: broken lines in the middle of a sentence are joined again,
 /// hyphenated line breaks are repaired, ligatures are expanded to ASCII, and
@@ -2643,6 +2616,8 @@ fn pdf_page_paragraphs(text: &str) -> Vec<String> {
                     && line.chars().next().is_some_and(|c| c.is_lowercase());
                 if broken {
                     current.pop();
+                } else if current.ends_with(" -") {
+                    current.push(' ');
                 }
             } else {
                 current.push(' ');
@@ -2667,7 +2642,7 @@ fn pdf_page_paragraphs(text: &str) -> Vec<String> {
         } else if continuation_punct {
             false
         } else if len < typical * 0.6 {
-            !next_starts_lower && heading_like_line(line)
+            !next_starts_lower
         } else {
             false
         };
