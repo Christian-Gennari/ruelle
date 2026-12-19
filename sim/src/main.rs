@@ -18,6 +18,9 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("measure") {
+        return ruelle_sim::measure::run(&args[2..]);
+    }
     let mut profile = DeviceProfile::ClaraBw;
     let mut out_dir = PathBuf::from("out/screens/clara-bw");
 

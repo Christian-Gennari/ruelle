@@ -989,6 +989,7 @@ dependencies = [
  "ruelle-platform",
  "ruelle-protocol",
  "ruelle-shell",
+ "zip",
 ]
 
 [[package]]
