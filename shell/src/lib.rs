@@ -16,7 +16,7 @@ use ruelle_core::{
 };
 use ruelle_platform::{Display, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tiny_skia::Pixmap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,7 +380,10 @@ pub struct Shell {
     pub(crate) scrubber_track: Option<Rect>,
     pending_signals: Vec<ShellSignal>,
     partial_count: u32,
-    touch_start: Option<(i32, i32, Instant)>,
+    /// Where and when (event time in milliseconds) the finger went down.
+    touch_start: Option<(i32, i32, i64)>,
+    /// Time base for events without a kernel time (simulator, tests).
+    started: Instant,
     /// Base letter whose accent row is open on the keyboard.
     accent_key: Option<char>,
     /// Reusable RGBA frame buffers: the last frame sent to the display (for
@@ -416,7 +419,7 @@ fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height
 impl Shell {
     const SWIPE_THRESHOLD_REF_PX: f32 = 72.0; // ~6.1 mm at 300 PPI
     const LONG_PRESS_JITTER_REF_PX: f32 = 36.0; // ~3.0 mm at 300 PPI
-    const LONG_PRESS_MS: u64 = 450;
+    const LONG_PRESS_MS: i64 = 450;
 
     pub fn new(mut state: AppState, fonts: FontPack) -> Self {
         state.set_line_measure(std::sync::Arc::new(FontLineMeasure {
@@ -436,6 +439,7 @@ impl Shell {
             pending_signals: Vec::new(),
             partial_count: 0,
             touch_start: None,
+            started: Instant::now(),
             accent_key: None,
             last_pixmap: None,
             work_pixmap: None,
@@ -665,6 +669,18 @@ impl Shell {
     }
 
     pub fn handle_input<D: Display>(&mut self, event: InputEvent, display: &mut D) -> bool {
+        let now = self.started.elapsed().as_millis() as i64;
+        self.handle_input_at(event, now, display)
+    }
+
+    /// `at_ms` is when the event happened, not when it is handled: a tap that
+    /// waited for a slow screen update must not become a long press.
+    pub fn handle_input_at<D: Display>(
+        &mut self,
+        event: InputEvent,
+        at_ms: i64,
+        display: &mut D,
+    ) -> bool {
         let m = Metrics::for_dpi(display.spec().dpi);
         let swipe_threshold = m.px(Self::SWIPE_THRESHOLD_REF_PX) as i32;
         let long_press_jitter = m.px(Self::LONG_PRESS_JITTER_REF_PX) as i32;
@@ -683,7 +699,7 @@ impl Shell {
                     self.render_fast_region(display, zone.row);
                     return true;
                 }
-                self.touch_start = Some((x, y, Instant::now()));
+                self.touch_start = Some((x, y, at_ms));
                 false
             }
             InputEvent::TouchMove { x, y } => {
@@ -700,8 +716,7 @@ impl Shell {
                     && !self.word_select_mode
                 {
                     if let Some((sx, sy, started)) = self.touch_start {
-                        if self.active_selection.is_none()
-                            && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                        if self.active_selection.is_none() && at_ms - started >= Self::LONG_PRESS_MS
                         {
                             if let Some(start_word) = self.word_at(sx, sy) {
                                 self.active_selection = Some(WordSelection {
@@ -852,7 +867,7 @@ impl Shell {
                     // (even if the touchscreen sent only TouchDown + TouchUp) creates a span (#76).
                     if self.state.screen == Screen::Reader
                         && !self.reader_has_modal()
-                        && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                        && at_ms - started >= Self::LONG_PRESS_MS
                         && (dx.abs() >= long_press_jitter || dy.abs() >= long_press_jitter)
                     {
                         if let Some(start_word) = self.word_at(sx, sy) {
@@ -888,7 +903,7 @@ impl Shell {
                     // Long-press on a letter key opens its accented letters
                     if dx.abs() < long_press_jitter
                         && dy.abs() < long_press_jitter
-                        && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                        && at_ms - started >= Self::LONG_PRESS_MS
                     {
                         let key = self
                             .hit_zones
@@ -915,7 +930,7 @@ impl Shell {
                         && !self.reader_has_modal()
                         && dx.abs() < long_press_jitter
                         && dy.abs() < long_press_jitter
-                        && started.elapsed() >= Duration::from_millis(Self::LONG_PRESS_MS)
+                        && at_ms - started >= Self::LONG_PRESS_MS
                     {
                         if let Some(para_idx) = self.paragraph_at(x, y) {
                             self.apply_action(Action::HighlightParagraph(para_idx), display);
@@ -2331,6 +2346,7 @@ mod tests {
     use super::*;
     use crate::ui::TAP_H;
     use ruelle_platform::{DeviceProfile, DisplaySpec};
+    use std::time::Duration;
 
     struct TestDisplay {
         spec: DisplaySpec,
@@ -2421,6 +2437,25 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_tap_handled_late_is_not_a_long_press() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(shell.state.screen, Screen::Reader);
+        let before = shell.state.highlights.len();
+        let word = shell.word_boxes[0].rect;
+        let x = (word.x + word.width / 2) as i32;
+        let y = (word.y + word.height / 2) as i32;
+
+        shell.handle_input_at(InputEvent::TouchDown { x, y }, 1000, &mut display);
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS as u64 + 30));
+        shell.handle_input_at(InputEvent::TouchUp { x, y }, 1080, &mut display);
+        assert_eq!(shell.state.highlights.len(), before);
+        assert!(!shell.state.annotation_sheet_open);
+    }
+
+    #[test]
     fn long_press_on_a_library_book_sets_its_reading_status() {
         let fonts = FontPack::load_default().expect("fonts embedded");
         let mut shell = Shell::new(AppState::sample(), fonts);
@@ -2432,7 +2467,7 @@ mod tests {
             .expect("a book on the shelf");
         let (x, y) = shell.hit_center(&Action::OpenBook(idx)).unwrap();
         shell.handle_input(InputEvent::TouchDown { x, y }, &mut display);
-        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS as u64 + 30));
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.status_menu_book, Some(idx));
         assert_eq!(shell.state.screen, Screen::Library, "the book stays closed");
@@ -2589,7 +2624,7 @@ mod tests {
         // Hold "a", then pick "å" from the row above the key.
         let (x, y) = shell.hit_center(&Action::KeyChar('a')).expect("a key");
         shell.handle_input(InputEvent::TouchDown { x, y }, &mut display);
-        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS as u64 + 30));
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.accent_key, Some('a'));
         let (x, y) = shell
@@ -3303,7 +3338,7 @@ mod tests {
 
         // Long-press word 1, drag to word 4, lift -> highlights exact word span + opens sheet.
         shell.handle_input(InputEvent::TouchDown { x: x1, y: y1 }, &mut display);
-        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS as u64 + 30));
         assert!(shell.handle_input(InputEvent::TouchMove { x: x4, y: y4 }, &mut display));
         assert!(shell.active_selection.is_some());
         assert!(shell.handle_input(InputEvent::TouchUp { x: x4, y: y4 }, &mut display));
@@ -3367,7 +3402,7 @@ mod tests {
             (p1_word.rect.y + p1_word.rect.height / 2) as i32,
         );
         shell.handle_input(InputEvent::TouchDown { x: px, y: py }, &mut display);
-        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS + 30));
+        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS as u64 + 30));
         assert!(shell.handle_input(InputEvent::TouchUp { x: px, y: py }, &mut display));
         assert!(shell.state.annotation_sheet_open);
         let p1_hl = &shell.state.highlights[shell.state.active_highlight_index.unwrap()];
