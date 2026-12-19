@@ -124,7 +124,8 @@ curves, Hall-sensor sleep/wake, and Wi-Fi bring-up on a physical Kobo:
    - Cross-compile ARM binary in Docker → `scp` to `/mnt/onboard/.adds/ruelle/`
      → restart `ruelle-shell` over SSH → inject test gesture → pull back live
      framebuffer screenshot and daemon logs directly to `out/kobo/`.
-   - Connection target lives in gitignored `.ruelle-device.env` (never committed).
+   - Connections use SSH aliases from `~/.ssh/config`; see
+     `scripts/kobo/README.md`.
 
 ## 6. Local Durability & Storage
 

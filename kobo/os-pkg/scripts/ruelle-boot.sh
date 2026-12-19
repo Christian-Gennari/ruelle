@@ -44,6 +44,9 @@ CRASH_WINDOW="${RUELLE_CRASH_WINDOW:-600}"
 HEARTBEAT_FILE="${RUELLE_HEARTBEAT_FILE:-/tmp/ruelle-heartbeat}"
 WATCHDOG_INTERVAL="${RUELLE_WATCHDOG_INTERVAL:-10}"
 REBOOT_CMD="${RUELLE_REBOOT_CMD:-reboot -f}"
+NICKEL_FIFO="${RUELLE_NICKEL_FIFO:-/tmp/nickel-hardware-status}"
+# A deploy creates this file, then ends ruelle-shell: start the new files.
+RELAUNCH_FILE="${RUELLE_RELAUNCH_FILE:-/tmp/ruelle-relaunch}"
 
 ENABLED_FILE="$RUELLE_DIR/enabled"
 REVERT_FILE="$RUELLE_DIR/revert"
@@ -110,6 +113,22 @@ unseal_onboard() {
   [ -z "${RUELLE_SEAL_CMD:-}" ] || return 0
   [ "$RUELLE_DIR" = "/mnt/onboard/.adds/ruelle" ] || return 0
   mount -o remount,rw "$ONBOARD_MOUNT" 2>/dev/null || true
+}
+
+# Kobo's udev scripts write each USB plug event to NICKEL_FIFO. While Ruelle
+# runs nothing reads it, so every writer waits, and Nickel would get all the old
+# events at once, in any order: it then shows "connected" with no cable. Let the
+# waiting writers finish into the old pipe, and give Nickel a new, empty one.
+# Nickel reads the present cable state itself when it starts.
+reset_nickel_events() {
+  [ -p "$NICKEL_FIFO" ] || return 0
+  (
+    # Opening a pipe for read and write never blocks and wakes all writers.
+    exec 3<>"$NICKEL_FIFO" || exit 0
+    sleep 1
+    rm -f "$NICKEL_FIFO"
+    mkfifo "$NICKEL_FIFO"
+  )
 }
 
 flush_logs_to_onboard() {
@@ -230,6 +249,10 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   wait "$WATCH_PID" 2>/dev/null || true
   echo "$(date) ruelle-shell exited with status $status" >> "$RUN_LOG_DIR/shell.log"
   flush_logs_to_onboard
+  if [ -f "$RELAUNCH_FILE" ]; then
+    rm -f "$RELAUNCH_FILE"
+    status=4
+  fi
 
   # Clean exit (e.g. user tapped Return to Kobo Nickel)
   if [ "$status" -eq 0 ]; then
@@ -285,5 +308,6 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
 done
 
 cleanup_daemon
+reset_nickel_events
 # Returning 0 lets /etc/init.d/rcS continue seamlessly into stock Kobo Nickel
 exit 0

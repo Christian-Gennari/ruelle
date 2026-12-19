@@ -1,32 +1,43 @@
-# Ruelle Kobo Dev Agent & Live HIL Harness
+# Ruelle dev agent
 
-Safe, 100% reversible hardware-in-the-loop setup for any Kobo (Mark 6–11, including Secure Boot / soldered-eMMC models like Libra Colour, Clara BW/Colour, Elipsa 2E).
+SSH access to a Kobo for development. It works in stock Nickel and in Ruelle,
+survives restarts, and comes off by deleting one folder over USB. It is never
+part of a Ruelle release.
 
-## 1. Build the reversible Dev Agent bundle
+## What it installs
 
-```bash
-make dev-agent-pkg
-```
+| Path | Purpose |
+|---|---|
+| `/mnt/onboard/.ruelle-dev/` | Dropbear (static ARM, password login compiled out), your public key, `ruelle-hil-tool`, USB network and restart scripts |
+| `/usr/local/ruelle-dev/boot.sh` | Starts the agent; removes itself when the folder above is gone |
+| `/etc/udev/rules.d/98-ruelle-dev.rules` | Runs `boot.sh` in the background at start-up |
 
-This creates `out/dev-agent/KoboRoot.tgz` containing only:
-- `/mnt/onboard/.ruelle-dev/` (`ruelle-hil-tool`, key-only Dropbear launcher, your SSH public key, uninstaller)
-- `/etc/udev/rules.d/98-ruelle-dev.rules`
+Stock programs, partitions and the bootloader are not changed. The start runs
+detached from the Kobo's own boot, so a fault in the agent cannot hold it up.
 
-Stock Nickel and the Kobo bootloader are never modified.
-
-## 2. Install on your Kobo
-
-1. Plug Kobo over USB and copy `out/dev-agent/KoboRoot.tgz` into `.kobo/KoboRoot.tgz`.
-2. Eject cleanly — Kobo unpacks the tarball and reboots.
-3. Connect Kobo to Wi-Fi (or touch `.ruelle-dev/usbnet` for USBNet `192.168.7.2`), then copy `.ruelle-device.env.example` to `.ruelle-device.env` with your Kobo's IP.
-
-## 3. Iterate live from your machine
+## Install
 
 ```bash
-make kobo-deploy     # cross-compile ARMv7 & push to /mnt/onboard/.adds/ruelle/
-make kobo-shot       # capture /dev/fb0 -> out/kobo/shot.png
-make kobo-logs       # inspect live logs
-make kobo-hil-smoke  # deploy + tap + page-turn + capture verified PNGs
+make dev-agent-pkg             # out/dev-agent/KoboRoot.tgz, with your public key
+scripts/kobo/install-agent.sh  # over SSH, or through the USB drive
 ```
 
-To remove the dev agent completely at any time, delete `/mnt/onboard/.ruelle-dev/enabled` over USB or run `/mnt/onboard/.ruelle-dev/uninstall.sh`.
+By hand: copy `out/dev-agent/KoboRoot.tgz` to `.kobo/KoboRoot.tgz` on the Kobo
+drive and eject. SSH then listens on port 2222, user `root`, keys only.
+
+Nickel turns Wi-Fi off when it sleeps. `ForceWifiOn=true` under
+`[DeveloperSettings]` in `.kobo/Kobo/Kobo eReader.conf` keeps it on while the
+Kobo is awake.
+
+## USB network
+
+`usbnet.sh up|down|status` gives the Kobo the address `192.168.7.2` over the
+cable (RNDIS; the computer gets `192.168.7.1` by DHCP). With the file
+`.ruelle-dev/usbnet` present it starts by itself while Ruelle runs.
+
+## Uninstall
+
+Delete the `.ruelle-dev` folder over USB, eject, and restart the Kobo. The next
+start removes the two system files. No SSH is needed.
+
+For the daily commands see [scripts/kobo/README.md](../../scripts/kobo/README.md).

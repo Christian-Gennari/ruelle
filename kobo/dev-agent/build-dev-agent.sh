@@ -1,58 +1,49 @@
 #!/usr/bin/env bash
-# Builds a reversible KoboRoot.tgz dev-agent bundle in out/dev-agent/KoboRoot.tgz.
-# Strictly non-destructive: installs ONLY under /mnt/onboard/.ruelle-dev/ and
-# /etc/udev/rules.d/98-ruelle-dev.rules (never overwrites Nickel or bootloader).
+# Builds the reversible dev agent package: out/dev-agent/KoboRoot.tgz.
+# It adds .ruelle-dev/ on the USB drive, one udev rule and one small boot
+# script. It replaces no stock file.
+#
+# Login key: RUELLE_DEV_PUBKEY (text), else ~/.ssh/kobo_ed25519.pub.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${1:-$REPO_ROOT/out/dev-agent}"
+SRC="$REPO_ROOT/kobo/dev-agent"
 HIL_BIN="$REPO_ROOT/target/armv7-unknown-linux-musleabihf/release/ruelle-hil-tool"
+DROPBEAR_BIN="$REPO_ROOT/target/dropbear/dropbearmulti"
 
-if [[ ! -f "$HIL_BIN" ]]; then
-    echo "error: ARMv7 ruelle-hil-tool binary not built yet (run: make arm-build)" >&2
+for f in "$HIL_BIN" "$DROPBEAR_BIN"; do
+    [[ -f "$f" ]] || { echo "error: $f is missing (run: make dev-agent-pkg)" >&2; exit 1; }
+done
+
+PUBKEY="${RUELLE_DEV_PUBKEY:-}"
+if [[ -z "$PUBKEY" && -f "${HOME:-}/.ssh/kobo_ed25519.pub" ]]; then
+    PUBKEY="$(cat "$HOME/.ssh/kobo_ed25519.pub")"
+fi
+if [[ -z "$PUBKEY" ]]; then
+    echo "error: no login key. Run: ssh-keygen -t ed25519 -f ~/.ssh/kobo_ed25519" >&2
     exit 1
 fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
+DEV="$STAGE/mnt/onboard/.ruelle-dev"
 
-mkdir -p "$STAGE/mnt/onboard/.ruelle-dev/bin" \
-         "$STAGE/etc/udev/rules.d"
+install -Dm755 "$HIL_BIN" "$DEV/bin/ruelle-hil-tool"
+install -Dm755 "$DROPBEAR_BIN" "$DEV/bin/dropbearmulti"
+install -Dm755 "$SRC/usbnet.sh" "$DEV/bin/usbnet.sh"
+install -Dm755 "$SRC/safe-reboot.sh" "$DEV/bin/safe-reboot.sh"
+install -Dm755 "$SRC/start-dev-agent.sh" "$DEV/start-dev-agent.sh"
+printf '%s\n' "$PUBKEY" > "$DEV/authorized_keys"
+touch "$DEV/enabled" "$DEV/usbnet"
+install -Dm755 "$SRC/boot.sh" "$STAGE/usr/local/ruelle-dev/boot.sh"
+install -Dm644 "$SRC/98-ruelle-dev.rules" "$STAGE/etc/udev/rules.d/98-ruelle-dev.rules"
 
-cp "$HIL_BIN" "$STAGE/mnt/onboard/.ruelle-dev/bin/ruelle-hil-tool"
-chmod 755 "$STAGE/mnt/onboard/.ruelle-dev/bin/ruelle-hil-tool"
-
-cp "$REPO_ROOT/kobo/dev-agent/start-dev-agent.sh" "$STAGE/mnt/onboard/.ruelle-dev/start-dev-agent.sh"
-chmod 755 "$STAGE/mnt/onboard/.ruelle-dev/start-dev-agent.sh"
-
-cp "$REPO_ROOT/kobo/dev-agent/98-ruelle-dev.rules" "$STAGE/etc/udev/rules.d/98-ruelle-dev.rules"
-chmod 644 "$STAGE/etc/udev/rules.d/98-ruelle-dev.rules"
-
-touch "$STAGE/mnt/onboard/.ruelle-dev/enabled"
-
-cat <<'UNINSTALL' > "$STAGE/mnt/onboard/.ruelle-dev/uninstall.sh"
-#!/bin/sh
-rm -f /mnt/onboard/.ruelle-dev/enabled /etc/udev/rules.d/98-ruelle-dev.rules
-killall dropbear 2>/dev/null || true
-echo "Ruelle Dev Agent removed cleanly."
-UNINSTALL
-chmod 755 "$STAGE/mnt/onboard/.ruelle-dev/uninstall.sh"
-
-if [[ -n "${RUELLE_DEV_PUBKEY:-}" ]]; then
-    printf '%s\n' "$RUELLE_DEV_PUBKEY" > "$STAGE/mnt/onboard/.ruelle-dev/authorized_keys"
-    chmod 600 "$STAGE/mnt/onboard/.ruelle-dev/authorized_keys"
-elif [[ -f "${HOME:-}/.ssh/id_ed25519.pub" ]]; then
-    cp "${HOME}/.ssh/id_ed25519.pub" "$STAGE/mnt/onboard/.ruelle-dev/authorized_keys"
-    chmod 600 "$STAGE/mnt/onboard/.ruelle-dev/authorized_keys"
-else
-    printf '# Add your SSH ed25519 public key here before booting\n' > "$STAGE/mnt/onboard/.ruelle-dev/authorized_keys"
-    chmod 600 "$STAGE/mnt/onboard/.ruelle-dev/authorized_keys"
-fi
-
-chmod 0755 "$STAGE"
+# List files only: directory entries would reset the modes of stock folders.
 mkdir -p "$OUT_DIR"
 PKG="$OUT_DIR/KoboRoot.tgz"
-tar --owner=0 --group=0 -C "$STAGE" -czf "$PKG" etc mnt
+(cd "$STAGE" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) |
+    tar --owner=0 --group=0 -C "$STAGE" -czf "$PKG" -T -
 
-echo "Built reversible Kobo Dev Agent package: $PKG"
-tar -tzf "$PKG" | sort
+echo "Built $PKG"
+tar -tvzf "$PKG"

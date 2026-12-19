@@ -4,7 +4,7 @@
 use ruelle_core::store::RuelleStore;
 use ruelle_protocol::SyncReason;
 use ruelled::ipc::serve_loop;
-use ruelled::sync::{DaemonPaths, NoopRadioGate, RadioGate, SyncClient};
+use ruelled::sync::{DaemonPaths, ForceOff, NoopRadioGate, RadioGate, SyncClient};
 use ruelled::wifi::KoboWifiGate;
 use std::fs;
 use std::os::unix::net::UnixListener;
@@ -28,6 +28,13 @@ impl RadioGate for ActiveRadio {
         match self {
             Self::Kobo(g) => g.power_off(),
             Self::Noop(g) => g.power_off(),
+        }
+    }
+
+    fn force_off_handle(&self) -> ForceOff {
+        match self {
+            Self::Kobo(g) => g.force_off_handle(),
+            Self::Noop(g) => g.force_off_handle(),
         }
     }
 

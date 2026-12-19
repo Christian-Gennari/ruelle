@@ -323,6 +323,8 @@ fn run_shim(
         .env("RUELLE_BOOKS_DIR", dir.join("Books"))
         .env("RUELLE_SOCKET_PATH", dir.join("ruelled.sock"))
         .env("RUELLE_HEARTBEAT_FILE", heartbeat)
+        .env("RUELLE_NICKEL_FIFO", dir.join("nickel-hardware-status"))
+        .env("RUELLE_RELAUNCH_FILE", dir.join("relaunch"))
         .env("RUELLE_STARTUP_GRACE", "1")
         .env("RUELLE_WATCHDOG_INTERVAL", "1")
         .status()
@@ -426,4 +428,60 @@ fn boot_shim_never_force_restarts_while_storage_is_busy() {
     assert!(ruelle_dir.join("enabled").exists(), "Ruelle stays enabled");
     let shell_log = fs::read_to_string(ruelle_dir.join("logs/shell.log")).unwrap();
     assert!(shell_log.contains("restart skipped"), "{shell_log}");
+}
+
+/// udev writes USB plug events that nothing reads while Ruelle runs. Nickel
+/// must start with an empty pipe, not with those old events.
+#[test]
+fn boot_shim_drops_old_usb_events_before_nickel_starts() {
+    let (dir, ruelle_dir, bin_dir, heartbeat) =
+        shim_fixture("#!/bin/sh\nrm -f \"$RUELLE_DIR/enabled\"\nexit 0\n");
+    let fifo = dir.path().join("nickel-hardware-status");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let mut writers: Vec<_> = ["add", "remove", "add"]
+        .iter()
+        .map(|event| {
+            Command::new("sh")
+                .arg("-c")
+                .arg("echo usb plug \"$2\" >> \"$1\"")
+                .args(["sh", fifo.to_str().unwrap(), event])
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+
+    assert!(run_shim(dir.path(), &ruelle_dir, &bin_dir, &heartbeat).success());
+
+    for writer in &mut writers {
+        assert!(writer.try_wait().unwrap().is_some(), "writer still waits");
+    }
+    let left = Command::new("sh")
+        .arg("-c")
+        .arg("test -p \"$1\" && exec 3<>\"$1\" && timeout 1 cat <&3")
+        .args(["sh", fifo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(left.status.code(), Some(124), "the pipe must exist");
+    assert_eq!(String::from_utf8_lossy(&left.stdout), "");
+}
+
+/// A development deploy ends ruelle-shell on purpose: not a crash.
+#[test]
+fn boot_shim_relaunches_after_a_deploy() {
+    let script = "#!/bin/sh\nif [ -f \"$RUELLE_DIR/second\" ]; then rm -f \"$RUELLE_DIR/enabled\"; exit 0; fi\ntouch \"$RUELLE_DIR/second\" \"$RUELLE_RELAUNCH_FILE\"\nkill -TERM $$\n";
+    let (dir, ruelle_dir, bin_dir, heartbeat) = shim_fixture(script);
+    let shim = repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh");
+    fs::copy(shim, ruelle_dir.join("scripts/ruelle-boot.sh")).unwrap();
+
+    assert!(run_shim(dir.path(), &ruelle_dir, &bin_dir, &heartbeat).success());
+
+    assert!(ruelle_dir.join("second").exists());
+    assert!(!dir.path().join("relaunch").exists());
+    assert!(!ruelle_dir.join("crash-log").exists());
+    let log = fs::read_to_string(ruelle_dir.join("logs/shell.log")).unwrap();
+    assert!(log.contains("relaunching after an update"), "{log}");
 }

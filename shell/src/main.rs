@@ -70,21 +70,42 @@ const SUSPEND_ATTEMPTS: u32 = 3;
 /// Pause between refused suspend attempts.
 const SUSPEND_RETRY_DELAY: Duration = Duration::from_secs(3);
 
-/// Pushes reading progress before sleep, waiting at most `limit`. A sync that
-/// takes longer keeps running in ruelled; the shell does not wait for it.
-fn pre_sleep_sync(socket: &Path, limit: Duration) {
+/// Longest wait for ruelled to power Wi-Fi off before sleep.
+const RADIO_OFF_LIMIT: Duration = Duration::from_secs(20);
+
+/// Sends `req` and waits at most `limit` for the answer.
+fn send_with_limit(
+    socket: &Path,
+    req: DaemonRequest,
+    limit: Duration,
+) -> Option<Result<DaemonResponse, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let socket = socket.to_path_buf();
     thread::spawn(move || {
-        let _ = tx.send(send_daemon_ipc(
-            &socket,
-            &DaemonRequest::SyncNow {
-                reason: SyncReason::PreSleep,
-            },
-        ));
+        let _ = tx.send(send_daemon_ipc(&socket, &req));
     });
-    if rx.recv_timeout(limit).is_err() {
-        eprintln!("ruelle-shell: pre-sleep sync still running after {limit:?}; sleeping anyway");
+    rx.recv_timeout(limit).ok()
+}
+
+/// Pushes reading progress before sleep, waiting at most `limit`.
+fn pre_sleep_sync(socket: &Path, limit: Duration) {
+    let req = DaemonRequest::SyncNow {
+        reason: SyncReason::PreSleep,
+    };
+    if send_with_limit(socket, req, limit).is_none() {
+        eprintln!("ruelle-shell: pre-sleep sync still running after {limit:?}; stopping it");
+    }
+}
+
+/// Powers Wi-Fi off before sleep, whatever still uses it. With Wi-Fi on, the
+/// kernel wakes at once, and the chip can be left in a broken state.
+fn radio_off_before_sleep(socket: &Path) {
+    match send_with_limit(socket, DaemonRequest::RadioOff, RADIO_OFF_LIMIT) {
+        Some(Ok(DaemonResponse::Error { message })) | Some(Err(message)) => {
+            eprintln!("ruelle-shell: Wi-Fi off before sleep failed: {message}");
+        }
+        Some(Ok(_)) => {}
+        None => eprintln!("ruelle-shell: Wi-Fi still not off after {RADIO_OFF_LIMIT:?}"),
     }
 }
 
@@ -235,6 +256,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                     if shell.state.auto_sync_progress && shell.state.nostos_connected {
                         pre_sleep_sync(&socket_path, PRE_SLEEP_SYNC_LIMIT);
                     }
+                    radio_off_before_sleep(&socket_path);
                     let _ = shell.state.store.checkpoint_and_integrity_check();
                     // Presses made while the sleep screen was being prepared
                     // must not wake the Kobo again or put it back to sleep.
