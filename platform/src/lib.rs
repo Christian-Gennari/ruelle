@@ -149,6 +149,10 @@ pub trait HardwareControls {
     fn set_frontlight(&mut self, brightness_pct: u8, warmth_pct: u8);
     fn battery_percent(&self) -> u8;
     fn is_charging(&self) -> bool;
+    /// False while a suspend would hang the hardware.
+    fn can_suspend(&self) -> bool {
+        true
+    }
     /// Suspend to RAM. Returns once the device is awake again, or `Err` when
     /// the kernel refused to suspend (for example a pending wakeup event).
     fn suspend(&mut self) -> Result<(), String> {
