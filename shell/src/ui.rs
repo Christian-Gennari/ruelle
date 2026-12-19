@@ -330,7 +330,7 @@ impl Shell {
                 ink::ink(),
             );
         }
-        y += m.px(24.0);
+        y += m.px(32.0);
         if let Some(sub) = subtitle {
             let ss = m.sp(32.0);
             let lines = crate::draw::wrap_clamped(&self.fonts.serif_italic, sub, ss, max_w, 2);
@@ -517,9 +517,8 @@ impl Shell {
         if with_nav {
             b -= m.px(NAV_H);
         }
-        if self.state.status_banner.is_some() {
-            b -= m.px(BANNER_H);
-        }
+        // The status banner is drawn over the bottom of the content; it never
+        // changes how much room the screen below it has.
         b
     }
 
@@ -563,9 +562,28 @@ impl Shell {
         action: Option<Action>,
         divider: bool,
     ) -> f32 {
+        let row_h = m.px(BUTTON_H);
+        self.leader_row_with_height(
+            pixmap, m, top, row_h, indent, numeral, label, value, action, divider,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn leader_row_with_height(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        top: f32,
+        row_h: f32,
+        indent: f32,
+        numeral: Option<&str>,
+        label: &str,
+        value: &str,
+        action: Option<Action>,
+        divider: bool,
+    ) -> f32 {
         let w = pixmap.width() as f32;
         let margin = m.margin(w);
-        let row_h = m.px(BUTTON_H);
         let ls = m.sp(36.0);
         let base = top + row_h / 2.0 + ls * 0.34;
         let mut x = margin + indent;
@@ -813,12 +831,13 @@ impl Shell {
         x: f32,
         y: f32,
         w: f32,
+        h: f32,
         value: &str,
         caption: &str,
         minus: Action,
         plus: Action,
     ) {
-        let b = m.px(TAP_H);
+        let b = h;
         for (bx, sign, action) in [(x, "−", minus), (x + w - b, "+", plus)] {
             stroke_rect(pixmap, bx, y, b, b, ink::ink(), m.px(2.0));
             let s = m.sp(40.0);

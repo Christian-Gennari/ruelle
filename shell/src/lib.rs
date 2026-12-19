@@ -141,6 +141,8 @@ pub enum Action {
     ToggleStorageSelect(String),
     RemoveSelectedDownloads,
     RemoveFinishedDownloads,
+    ConfirmRemoveDownloads,
+    CancelRemoveDownloads,
     StoragePrevPage,
     StorageNextPage,
     OpenBookSearch,
@@ -398,6 +400,11 @@ pub struct Shell {
     active_slider: Option<SliderKind>,
     /// Live draft value while dragging a slider (font size value or percent).
     slider_draft: Option<(SliderKind, f32)>,
+    /// Page count of the Library rendered last (layout stability checks).
+    pub(crate) last_library_total_pages: usize,
+    /// Count label and number of books shown in the Library's current filter.
+    pub(crate) last_library_count_label: String,
+    pub(crate) last_library_filtered_count: usize,
 }
 
 fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height: u32, rect: Rect) {
@@ -447,6 +454,9 @@ impl Shell {
             slider_zones: Vec::new(),
             active_slider: None,
             slider_draft: None,
+            last_library_total_pages: 1,
+            last_library_count_label: String::new(),
+            last_library_filtered_count: 0,
         }
     }
 
@@ -601,7 +611,9 @@ impl Shell {
             let with_nav = matches!(
                 self.state.screen,
                 Screen::Library | Screen::Topics | Screen::TopicDetail | Screen::Notes
-            );
+            ) && !(self.state.screen == Screen::Library
+                && self.state.library_search_open
+                && self.state.library_search_keyboard_open);
             self.draw_status_banner(&mut pixmap, m, with_nav);
         }
 
@@ -1289,6 +1301,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenSync => {
+                self.state.clear_status();
                 self.state.screen = Screen::Sync;
                 self.render(display, RefreshMode::Partial);
             }
@@ -1303,7 +1316,7 @@ impl Shell {
                 self.state.wifi_editing = WifiEditField::None;
                 self.state.kbd_shift = false;
                 self.state.kbd_symbols = false;
-                self.state.wifi_status = Some("Loading saved Wi-Fi networks…".into());
+                self.state.wifi_status = Some("Loading Wi-Fi networks…".into());
                 self.pending_signals.push(ShellSignal::RequestWifiListSaved);
                 self.render(display, RefreshMode::Partial);
             }
@@ -1324,22 +1337,14 @@ impl Shell {
                         self.state.wifi_editing = WifiEditField::Password;
                         self.state.kbd_shift = false;
                         self.state.kbd_symbols = false;
-                        self.state.wifi_status = Some(format!(
-                            "Enter password for '{}', then tap Save & Test.",
-                            net.ssid
-                        ));
+                        self.state.wifi_status =
+                            Some(format!("Password required for {}", net.ssid));
                     } else {
                         self.state.wifi_editing = WifiEditField::None;
                         self.state.wifi_status = Some(if net.saved {
-                            format!(
-                                "Selected saved network '{}'. Tap Save & Test Wi-Fi to verify.",
-                                net.ssid
-                            )
+                            format!("Saved network {}", net.ssid)
                         } else {
-                            format!(
-                                "Selected open network '{}'. Tap Save & Test Wi-Fi to connect.",
-                                net.ssid
-                            )
+                            format!("Open network {}", net.ssid)
                         });
                     }
                     self.render(display, RefreshMode::Partial);
@@ -1354,14 +1359,12 @@ impl Shell {
             Action::ConnectWifi => {
                 let ssid = self.state.wifi_ssid_draft.trim().to_string();
                 if ssid.is_empty() {
-                    self.state.wifi_status =
-                        Some("Enter or select a Wi-Fi network name first.".into());
+                    self.state.wifi_status = Some("No network selected".into());
                     self.render(display, RefreshMode::Partial);
                 } else {
                     let password = self.state.wifi_password_draft.clone();
                     self.state.wifi_editing = WifiEditField::None;
-                    self.state.wifi_status =
-                        Some(format!("Connecting to '{ssid}' and testing link…"));
+                    self.state.wifi_status = Some(format!("Connecting to {ssid}…"));
                     self.pending_signals
                         .push(ShellSignal::RequestWifiConnect { ssid, password });
                     self.render(display, RefreshMode::Partial);
@@ -1372,12 +1375,14 @@ impl Shell {
             {
                 let book = &self.state.books[idx];
                 let (id, title) = (book.id.clone(), book.title.clone());
+                self.state.status_menu_book = None;
                 self.state.set_status(format!("Downloading {title}…"));
                 self.pending_signals
                     .push(ShellSignal::RequestDownloadBook { book_id: id });
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenBook(idx) => {
+                self.state.status_menu_book = None;
                 // Parsing a large book takes seconds on the Kobo CPU: show
                 // that something is happening instead of a frozen library.
                 let needs_load = self
@@ -2064,8 +2069,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::ConnectUsb => {
-                self.state
-                    .set_status("Handing storage over to USB — eject safely on your computer…");
+                self.state.set_status("USB storage active");
                 self.pending_signals.push(ShellSignal::RequestUsbConnect);
                 self.render(display, RefreshMode::Partial);
             }
@@ -2146,26 +2150,24 @@ impl Shell {
                 self.render(display, RefreshMode::Full);
             }
             Action::RunSyncNow => {
-                self.state.sync_in_progress = true;
-                self.state.sync_progress_label = Some("Connecting to Nostos…".into());
-                self.state.sync_low_space_message = None;
-                self.state.set_status("Syncing with Nostos…");
-                self.pending_signals.push(ShellSignal::RequestSync {
-                    reason: SyncReason::Manual,
-                });
+                if !self.state.sync_in_progress {
+                    self.state.begin_sync();
+                    self.pending_signals.push(ShellSignal::RequestSync {
+                        reason: SyncReason::Manual,
+                    });
+                }
                 self.render(display, RefreshMode::Partial);
             }
             Action::CancelSync => {
                 if self.state.sync_in_progress {
-                    self.state.sync_progress_label =
-                        Some("Cancelling — keeping finished files…".into());
                     self.pending_signals.push(ShellSignal::RequestCancelSync);
-                    self.render(display, RefreshMode::Partial);
                 }
+                self.render(display, RefreshMode::Partial);
             }
             Action::OpenStorage => {
                 self.state.storage_page = 0;
                 self.state.storage_selected_book_ids.clear();
+                self.state.pending_removal = None;
                 self.state.screen = Screen::Storage;
                 self.render(display, RefreshMode::Partial);
             }
@@ -2179,25 +2181,40 @@ impl Shell {
             }
             Action::RemoveSelectedDownloads => {
                 let ids = self.state.storage_selected_book_ids.clone();
-                let removed = self.state.remove_downloaded_books(&ids);
-                if removed > 0 {
-                    let noun = if removed == 1 { "book" } else { "books" };
-                    self.state.set_status(format!(
-                        "Removed {removed} downloaded {noun} · highlights and progress kept"
-                    ));
+                let bytes = self
+                    .state
+                    .removal_bytes(&self.state.removal_candidates(&ids));
+                if let Some(removed) = self.state.request_remove_downloads(&ids) {
+                    self.report_removed_downloads(removed, bytes);
                 }
                 self.render(display, RefreshMode::Partial);
             }
             Action::RemoveFinishedDownloads => {
-                let removed = self.state.remove_finished_downloads();
-                if removed > 0 {
-                    let noun = if removed == 1 { "book" } else { "books" };
-                    self.state.set_status(format!(
-                        "Removed {removed} finished {noun} · highlights and progress kept"
-                    ));
-                } else {
-                    self.state.set_status("No finished books to remove");
+                let ids = self.state.finished_download_ids();
+                let bytes = self.state.removal_bytes(&ids);
+                if let Some(removed) = self.state.request_remove_downloads(&ids) {
+                    if removed > 0 {
+                        self.report_removed_downloads(removed, bytes);
+                    } else {
+                        self.state.set_status("No finished books");
+                    }
                 }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::ConfirmRemoveDownloads => {
+                let bytes = self
+                    .state
+                    .pending_removal
+                    .as_ref()
+                    .map_or(0, |p| p.bytes_freed);
+                let removed = self.state.confirm_pending_removal();
+                if removed > 0 {
+                    self.report_removed_downloads(removed, bytes);
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CancelRemoveDownloads => {
+                self.state.cancel_pending_removal();
                 self.render(display, RefreshMode::Partial);
             }
             Action::StoragePrevPage => {
@@ -2345,6 +2362,17 @@ impl Shell {
             }
             Action::Noop => {}
         }
+    }
+
+    fn report_removed_downloads(&mut self, removed: usize, bytes_freed: u64) {
+        if removed == 0 {
+            return;
+        }
+        let noun = if removed == 1 { "book" } else { "books" };
+        self.state.set_status(format!(
+            "Removed {removed} {noun} · {} freed",
+            ruelle_core::format_bytes(bytes_freed)
+        ));
     }
 
     pub(crate) fn register_hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Action) {
@@ -4002,7 +4030,7 @@ mod tests {
         shell.state.nostos_connected = true;
         shell.state.nostos_server_url = "https://nostos.example".into();
         shell.state.sync_in_progress = true;
-        shell.state.sync_progress_label = Some("Downloading 2 of 10".into());
+        shell.state.sync_progress_label = Some("books 2 of 10".into());
         shell.apply_action(Action::OpenSync, &mut display);
         let (cx, cy) = shell
             .hit_center(&Action::CancelSync)
@@ -4014,7 +4042,7 @@ mod tests {
 
         shell.state.sync_in_progress = false;
         shell.state.sync_low_space_message =
-            Some("3 books not downloaded: not enough space. Manage storage".into());
+            Some("3 books not downloaded: not enough space".into());
         shell.render(&mut display, RefreshMode::Full);
         let (sx, sy) = shell
             .hit_center(&Action::OpenStorage)
@@ -4428,6 +4456,469 @@ mod tests {
         assert_eq!(shell.state.typography.full_refresh_interval, 0);
         shell.apply_action(Action::CycleFullRefreshInterval, &mut display);
         assert_eq!(shell.state.typography.full_refresh_interval, 1);
+    }
+
+    #[test]
+    fn removing_several_books_confirms_with_byte_count_and_double_tap_does_not_confirm() {
+        use ruelle_core::store::{NewAnnotation, RuelleStore, StoredBook, StoredProgress};
+        use ruelle_protocol::{HighlightColour, NoteKind, SourceAnchorKind};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let books_dir = dir.path().join("books");
+        std::fs::create_dir_all(&books_dir).unwrap();
+        let store = RuelleStore::open(&db).unwrap();
+        let mut paths = Vec::new();
+        let mut total_bytes = 0u64;
+        for i in 0..3u32 {
+            let id = format!("b-finished-{i}");
+            let path = books_dir.join(format!("{id}.epub"));
+            let size = 4096 * (i + 1) as u64;
+            std::fs::write(&path, vec![b'X'; size as usize]).unwrap();
+            total_bytes += size;
+            let stored_path = path.to_string_lossy().into_owned();
+            paths.push((id.clone(), path));
+            store
+                .upsert_book(&StoredBook {
+                    id: id.clone(),
+                    title: format!("Finished {i}"),
+                    author: "Author".into(),
+                    format: "epub".into(),
+                    file_path: Some(stored_path),
+                    file_sha256: format!("sha-{id}"),
+                    file_size: size,
+                    cover_sha256: None,
+                    shelf_tags: vec![],
+                    reading_status: "finished".into(),
+                    updated_at: "2026-12-06T12:00:00Z".into(),
+                    deleted: false,
+                    work_id: None,
+                    has_file: true,
+                })
+                .unwrap();
+        }
+        let first_id = "b-finished-0";
+        store
+            .save_progress(&StoredProgress {
+                book_id: first_id.into(),
+                locator: "epubcfi(/6/8!/4/2)".into(),
+                chapter_index: 3,
+                page_index: 12,
+                total_pages: 12,
+                percent: 100,
+                updated_at: "2026-12-06T12:00:00Z".into(),
+                remote_locator: None,
+                remote_percent: None,
+                remote_updated_at: None,
+                dirty: true,
+            })
+            .unwrap();
+        store
+            .create_annotation(NewAnnotation {
+                book_id: first_id.into(),
+                kind: NoteKind::Note,
+                selected_text: Some("unsynced line".into()),
+                content: "unsynced note".into(),
+                highlight_colour: HighlightColour::Sage,
+                cfi_range: None,
+                source_anchor_kind: SourceAnchorKind::EpubCfi,
+                source_anchor_value: None,
+                context_before: None,
+                context_after: None,
+                passage_title: None,
+                passage_end: None,
+                topic_ids: vec![],
+            })
+            .unwrap();
+
+        let fonts = FontPack::load_default().unwrap();
+        let state = AppState::open(&db, 1072, 1448).unwrap();
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenStorage, &mut display);
+        assert_eq!(shell.state.removable_finished_count(), 3);
+        let opener_center = shell
+            .hit_center(&Action::RemoveFinishedDownloads)
+            .expect("remove finished button");
+        let opener_rect = shell
+            .hit_zones
+            .iter()
+            .find(|z| z.action == Action::RemoveFinishedDownloads)
+            .unwrap()
+            .rect;
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: opener_center.0,
+                y: opener_center.1,
+            },
+            &mut display
+        ));
+        // Nothing is removed until the reader confirms.
+        assert!(paths.iter().all(|(_, p)| p.exists()));
+        let pending = shell.state.pending_removal.clone().expect("confirmation");
+        assert_eq!(pending.count(), 3);
+        assert_eq!(pending.bytes_freed, total_bytes);
+
+        let confirm_rect = shell
+            .hit_zones
+            .iter()
+            .find(|z| z.action == Action::ConfirmRemoveDownloads)
+            .expect("confirm button")
+            .rect;
+        let cancel_rect = shell
+            .hit_zones
+            .iter()
+            .find(|z| z.action == Action::CancelRemoveDownloads)
+            .expect("cancel button")
+            .rect;
+        assert_ne!(confirm_rect, cancel_rect, "buttons are clearly separate");
+        let inside = |r: Rect, (x, y): (i32, i32)| {
+            x >= r.x as i32
+                && x < (r.x + r.width) as i32
+                && y >= r.y as i32
+                && y < (r.y + r.height) as i32
+        };
+        assert!(!inside(confirm_rect, opener_center));
+        assert!(!inside(cancel_rect, opener_center));
+        assert_ne!(confirm_rect.y, opener_rect.y);
+
+        // A second tap at the opener's position does nothing.
+        let second = shell.handle_input(
+            InputEvent::TouchUp {
+                x: opener_center.0,
+                y: opener_center.1,
+            },
+            &mut display,
+        );
+        assert!(!second, "opener point has no control on the confirmation");
+        assert!(shell.state.pending_removal.is_some());
+        assert!(paths.iter().all(|(_, p)| p.exists()));
+
+        // Cancel keeps everything.
+        let cc = shell.hit_center(&Action::CancelRemoveDownloads).unwrap();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: cc.0, y: cc.1 }, &mut display));
+        assert!(shell.state.pending_removal.is_none());
+        assert!(paths.iter().all(|(_, p)| p.exists()));
+
+        // Confirm removes all three and keeps unsynced progress and notes.
+        let (ox, oy) = shell.hit_center(&Action::RemoveFinishedDownloads).unwrap();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: ox, y: oy }, &mut display));
+        let cc = shell.hit_center(&Action::ConfirmRemoveDownloads).unwrap();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: cc.0, y: cc.1 }, &mut display));
+        assert!(shell.state.pending_removal.is_none());
+        assert!(paths.iter().all(|(_, p)| !p.exists()));
+        let reopened = RuelleStore::open(&db).unwrap();
+        for (id, _) in &paths {
+            assert!(reopened.is_book_removed_from_device(id).unwrap());
+        }
+        let progress = reopened.get_progress(first_id).unwrap().unwrap();
+        assert_eq!(progress.percent, 100);
+        assert!(progress.dirty, "unsynced progress is kept");
+        let annotations = reopened.list_annotations_for_book(first_id).unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert!(annotations[0].dirty && annotations[0].content == "unsynced note");
+    }
+
+    #[test]
+    fn sync_screen_keeps_button_positions_in_every_state_and_fills_each_step() {
+        use ruelle_core::SyncState;
+        use ruelle_protocol::SyncSummaryDto;
+
+        let mut shell = Shell::new(AppState::sample(), fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSync, &mut display);
+        let rect_of = |shell: &Shell, action: &Action| {
+            shell
+                .hit_zones
+                .iter()
+                .find(|z| &z.action == action)
+                .unwrap_or_else(|| panic!("missing {action:?}"))
+                .rect
+        };
+        let link_rects = |shell: &Shell| {
+            [
+                rect_of(shell, &Action::OpenWifi),
+                rect_of(shell, &Action::OpenStorage),
+                rect_of(shell, &Action::OpenLibrary),
+            ]
+        };
+        let idle_main = rect_of(&shell, &Action::RunSyncNow);
+        let idle_links = link_rects(&shell);
+        assert_eq!(shell.state.sync_state(), SyncState::Idle);
+        assert!(shell.state.status_banner.is_none());
+
+        shell.apply_action(Action::RunSyncNow, &mut display);
+        assert_eq!(shell.state.sync_state(), SyncState::Running);
+        assert!(
+            shell.state.status_banner.is_none(),
+            "no duplicate black bar"
+        );
+        assert_eq!(shell.state.sync_progress_step(), Some(0));
+        assert!(shell.take_signals().contains(&ShellSignal::RequestSync {
+            reason: SyncReason::Manual
+        }));
+        assert_eq!(rect_of(&shell, &Action::CancelSync), idle_main);
+        assert_eq!(link_rects(&shell), idle_links);
+
+        // Every fixed step key advances the filled step, in order.
+        for (i, key) in ruelle_protocol::SYNC_STEP_KEYS.iter().enumerate() {
+            shell.state.set_sync_progress(Some(*key));
+            assert_eq!(shell.state.sync_progress_step(), Some(i));
+            shell.render(&mut display, RefreshMode::Partial);
+            assert_eq!(rect_of(&shell, &Action::CancelSync), idle_main);
+            assert_eq!(link_rects(&shell), idle_links);
+        }
+        shell.state.set_sync_progress(Some("books 2 of 10"));
+        assert_eq!(shell.state.sync_progress_step(), Some(5));
+        assert_eq!(shell.state.sync_progress_count(), Some("2 of 10"));
+
+        let summary = SyncSummaryDto {
+            topics_pushed: 0,
+            topics_pulled: 0,
+            topics_remapped: 0,
+            annotations_pushed: 3,
+            annotations_pulled: 12,
+            progress_pushed: 1,
+            progress_pulled: 0,
+            books_updated: 0,
+            books_downloaded: 0,
+            books_skipped_space: 0,
+            books_failed: 0,
+            cancelled: false,
+            low_space_notice: None,
+            steps: Vec::new(),
+        };
+        shell.state.finish_sync(&summary);
+        shell.render(&mut display, RefreshMode::Partial);
+        assert_eq!(shell.state.sync_state(), SyncState::Done);
+        assert!(shell.state.status_banner.is_none());
+        assert_eq!(shell.state.sync_steps.len(), 7);
+        assert_eq!(shell.state.sync_steps[3], "3 notes sent, 12 received");
+        assert_eq!(rect_of(&shell, &Action::RunSyncNow), idle_main);
+        assert_eq!(link_rects(&shell), idle_links);
+
+        shell.state.fail_sync("Nostos answered with error 503");
+        shell.render(&mut display, RefreshMode::Partial);
+        assert_eq!(
+            shell.state.sync_state(),
+            SyncState::Failed("Nostos answered with error 503".into())
+        );
+        assert!(shell.state.status_banner.is_none());
+        assert_eq!(rect_of(&shell, &Action::RunSyncNow), idle_main);
+        assert_eq!(link_rects(&shell), idle_links);
+    }
+
+    #[test]
+    fn message_bar_overlays_content_without_moving_books_or_page_count() {
+        let mut state = AppState::sample();
+        let template = state.books[0].clone();
+        state.books = (0..30)
+            .map(|i| {
+                let mut b = template.clone();
+                b.id = format!("book-{i}");
+                b.title = format!("Book {i}");
+                b.work_id = None;
+                b.percent = if i == 0 { 44 } else { 0 };
+                b.needs_download = false;
+                b
+            })
+            .collect();
+        state.active_book_index = 0;
+        state.screen = Screen::Library;
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+        let page_count = shell.last_library_total_pages;
+        assert!(page_count > 1, "fixture spans several pages");
+        let zones_clean: Vec<(Rect, Action)> = shell
+            .hit_zones
+            .iter()
+            .map(|z| (z.rect, z.action.clone()))
+            .collect();
+        let next_center = shell
+            .hit_center(&Action::LibraryNextPage)
+            .expect("next page control");
+        let open_count = zones_clean
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::OpenBook(_)))
+            .count();
+
+        shell.state.set_status("Opening Book 0…");
+        shell.render(&mut display, RefreshMode::Partial);
+        assert_eq!(shell.last_library_total_pages, page_count);
+        let zones_with_banner: Vec<(Rect, Action)> = shell
+            .hit_zones
+            .iter()
+            .filter(|z| !matches!(z.action, Action::DismissStatusBanner))
+            .map(|z| (z.rect, z.action.clone()))
+            .collect();
+        assert_eq!(zones_with_banner, zones_clean);
+        assert_eq!(
+            zones_with_banner
+                .iter()
+                .filter(|(_, a)| matches!(a, Action::OpenBook(_)))
+                .count(),
+            open_count
+        );
+        let banner = shell
+            .hit_zones
+            .iter()
+            .find(|z| matches!(z.action, Action::DismissStatusBanner))
+            .expect("banner hit area")
+            .rect;
+        assert!(
+            next_center.0 >= banner.x as i32
+                && next_center.0 < (banner.x + banner.width) as i32
+                && next_center.1 >= banner.y as i32
+                && next_center.1 < (banner.y + banner.height) as i32,
+            "pager sits under the message bar"
+        );
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: next_center.0,
+                y: next_center.1,
+            },
+            &mut display
+        ));
+        assert!(shell.state.status_banner.is_none());
+        assert_eq!(shell.state.screen, Screen::Library);
+        assert_eq!(shell.state.library_page, 0, "covered pager must not react");
+    }
+
+    #[test]
+    fn display_sheet_rows_share_one_control_column_and_row_height() {
+        let mut shell = Shell::new(AppState::sample(), fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Text), &mut display);
+        let rect_of = |shell: &Shell, action: &Action| {
+            shell
+                .hit_zones
+                .iter()
+                .find(|z| &z.action == action)
+                .unwrap_or_else(|| panic!("missing {action:?}"))
+                .rect
+        };
+        let left = rect_of(&shell, &Action::FontSmaller).x;
+        let right = {
+            let r = rect_of(&shell, &Action::FontLarger);
+            r.x + r.width
+        };
+        let row_h = rect_of(&shell, &Action::FontSmaller).height;
+        for action in [
+            Action::SetTypeface(Typeface::Serif),
+            Action::SetLineHeightStop(0),
+            Action::SetMarginStop(0),
+        ] {
+            let r = rect_of(&shell, &action);
+            assert_eq!(r.x, left, "{action:?} left edge");
+            assert_eq!(r.height, row_h, "{action:?} height");
+        }
+        for action in [
+            Action::SetTypeface(Typeface::Sans),
+            Action::SetLineHeightStop(3),
+            Action::SetMarginStop(3),
+        ] {
+            let r = rect_of(&shell, &action);
+            assert_eq!(r.x + r.width, right, "{action:?} right edge");
+            assert_eq!(r.height, row_h, "{action:?} height");
+        }
+
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Light), &mut display);
+        let left = rect_of(&shell, &Action::FrontlightDelta(-10)).x;
+        let right = {
+            let r = rect_of(&shell, &Action::FrontlightDelta(10));
+            r.x + r.width
+        };
+        let row_h = rect_of(&shell, &Action::FrontlightDelta(-10)).height;
+        for action in [Action::WarmthDelta(-10), Action::SetNightMode(false)] {
+            let r = rect_of(&shell, &action);
+            assert_eq!(r.x, left, "{action:?} left edge");
+            assert_eq!(r.height, row_h, "{action:?} height");
+        }
+        for action in [Action::WarmthDelta(10), Action::SetNightMode(true)] {
+            let r = rect_of(&shell, &action);
+            assert_eq!(r.x + r.width, right, "{action:?} right edge");
+            assert_eq!(r.height, row_h, "{action:?} height");
+        }
+    }
+
+    #[test]
+    fn library_count_follows_the_active_filter() {
+        let mut shell = Shell::new(AppState::sample(), fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+        let total = shell.state.library_entries().len();
+        assert_eq!(shell.last_library_filtered_count, total);
+        assert_eq!(shell.last_library_count_label, format!("{total} books"));
+
+        shell.apply_action(
+            Action::SetLibraryFilter(LibraryFilter::Reading),
+            &mut display,
+        );
+        let reading = shell.state.filtered_books().len();
+        assert!(reading < total, "filter actually narrows the shelf");
+        assert_eq!(shell.last_library_filtered_count, reading);
+        assert_eq!(
+            shell.last_library_count_label,
+            format!("{reading} book{}", if reading == 1 { "" } else { "s" })
+        );
+
+        shell.apply_action(
+            Action::SetLibraryFilter(LibraryFilter::Unread),
+            &mut display,
+        );
+        let unread = shell.state.filtered_books().len();
+        assert_eq!(shell.last_library_filtered_count, unread);
+        assert_eq!(
+            shell.last_library_count_label,
+            format!("{unread} book{}", if unread == 1 { "" } else { "s" })
+        );
+
+        shell.apply_action(
+            Action::SetLibraryFilter(LibraryFilter::Highlights),
+            &mut display,
+        );
+        let highlights = shell.state.filtered_books().len();
+        assert_eq!(shell.last_library_filtered_count, highlights);
+        assert_eq!(
+            shell.last_library_count_label,
+            format!(
+                "{highlights} book{}",
+                if highlights == 1 { "" } else { "s" }
+            )
+        );
+
+        // Search matches use the same filtered count.
+        shell.apply_action(Action::SetLibraryFilter(LibraryFilter::All), &mut display);
+        shell.apply_action(Action::ToggleLibrarySearch, &mut display);
+        for ch in "med".chars() {
+            shell.apply_action(Action::KeyChar(ch), &mut display);
+        }
+        assert_eq!(
+            shell.last_library_filtered_count,
+            shell.state.filtered_books().len()
+        );
+        assert_eq!(shell.last_library_count_label, "1 match");
+    }
+
+    #[test]
+    fn error_page_has_no_highlight_marks_or_remote_progress_banner() {
+        let mut state = AppState::sample();
+        state.books[0].loaded = false;
+        state.books[0].file_path = Some("/nonexistent/missing.epub".into());
+        state.books[0].needs_download = false;
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert!(shell.state.books[0].open_failed);
+        assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
+        assert!(shell
+            .hit_zones
+            .iter()
+            .all(|z| !matches!(z.action, Action::OpenHighlight(_))));
     }
 
     #[test]

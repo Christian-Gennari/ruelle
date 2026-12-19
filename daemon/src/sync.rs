@@ -8,6 +8,8 @@ use ruelle_protocol::{
     AnnotationsSyncRequest, AnnotationsSyncResponse, LibraryBookDto, LibrarySyncResponse,
     PairPollResponse, PairStartRequest, PairStartResponse, ProgressEntryDto, ProgressSyncRequest,
     ProgressSyncResponse, SyncReason, SyncSummaryDto, TopicsSyncRequest, TopicsSyncResponse,
+    SYNC_STEP_BOOKS, SYNC_STEP_LIBRARY, SYNC_STEP_NOTES, SYNC_STEP_PROGRESS, SYNC_STEP_TOPICS,
+    SYNC_STEP_WIFI, SYNC_STEP_WIFI_OFF,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -411,8 +413,9 @@ impl SyncClient {
         let server_url = store.get_kv("server_url")?.ok_or(SyncError::NotPaired)?;
         let auth = format!("Bearer {token}");
 
+        self.set_progress(Some(SYNC_STEP_WIFI.to_string()));
         let _guard = RadioGuard::acquire(radio)?;
-        let mut steps = vec!["Wi-Fi connected".to_string()];
+        self.set_progress(Some(SYNC_STEP_LIBRARY.to_string()));
 
         // 0. Library catalog (metadata only). This runs first on every sync so
         // that annotations and progress pulled below always find their book row;
@@ -441,7 +444,8 @@ impl SyncClient {
             })?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
-        let books_updated = lib_resp.books.len();
+        // Nostos can send the whole list again: count and write only changes.
+        let mut books_updated = 0;
         for b in &lib_resp.books {
             let existing = store.get_book(&b.book_id)?;
             // A status set on this Kobo and not pushed yet (step 3) wins over
@@ -452,7 +456,7 @@ impl SyncClient {
                 Some(s) if status_pending => s,
                 _ => b.reading_status.clone(),
             };
-            let mut existing_path = existing.and_then(|e| e.file_path);
+            let mut existing_path = existing.as_ref().and_then(|e| e.file_path.clone());
             if b.deleted {
                 // Remove the copy Ruelle downloaded (named after the book id);
                 // left behind, a later reindex would bring it back as a
@@ -472,7 +476,7 @@ impl SyncClient {
                 }
             }
             let forget_file = b.deleted && existing_path.is_none();
-            store.upsert_book(&StoredBook {
+            let updated = StoredBook {
                 id: b.book_id.clone(),
                 title: b.title.clone(),
                 author: b.author.clone(),
@@ -487,16 +491,29 @@ impl SyncClient {
                 deleted: b.deleted,
                 work_id: b.work_id.clone(),
                 has_file: b.has_file,
-            })?;
+            };
+            if existing.as_ref() != Some(&updated) {
+                store.upsert_book(&updated)?;
+                let same_content = existing.is_some_and(|e| {
+                    e == StoredBook {
+                        updated_at: e.updated_at.clone(),
+                        ..updated
+                    }
+                });
+                if !same_content {
+                    books_updated += 1;
+                }
+            }
             if forget_file {
                 store.clear_book_file(&b.book_id)?;
             }
         }
         store.set_kv("library_cursor", &lib_resp.cursor)?;
-        steps.push(format!("Synced library ({books_updated} books)"));
+        self.set_progress(Some(SYNC_STEP_TOPICS.to_string()));
 
         // 1. Topics & TopicKinds
         let dirty_topics = store.dirty_topics()?;
+        let topics_pushed = dirty_topics.len();
         let topics_req = TopicsSyncRequest {
             since: store.get_kv("topics_cursor")?,
             kinds_cursor: store.get_kv("kinds_cursor")?,
@@ -521,8 +538,10 @@ impl SyncClient {
         for (local_id, canonical_id) in &topics_resp.remapped_ids {
             store.remap_topic_id(local_id, canonical_id)?;
         }
+        let mut topics_pulled = 0;
         for remote_topic in &topics_resp.topics {
-            store.upsert_topic(&StoredTopic {
+            let existing = store.get_topic(&remote_topic.topic_id)?;
+            let updated = StoredTopic {
                 topic_id: remote_topic.topic_id.clone(),
                 name: remote_topic.name.clone(),
                 normalized_name: remote_topic.normalized_name.clone(),
@@ -532,7 +551,20 @@ impl SyncClient {
                 updated_at: remote_topic.updated_at.clone(),
                 deleted: remote_topic.deleted,
                 dirty: false,
-            })?;
+            };
+            if existing.as_ref() != Some(&updated) {
+                store.upsert_topic(&updated)?;
+                let same_content = existing.is_some_and(|e| {
+                    e == StoredTopic {
+                        updated_at: e.updated_at.clone(),
+                        dirty: e.dirty,
+                        ..updated
+                    }
+                });
+                if !same_content {
+                    topics_pulled += 1;
+                }
+            }
         }
         let pushed_topic_ids: Vec<String> = dirty_topics
             .iter()
@@ -549,11 +581,7 @@ impl SyncClient {
         if let Some(ref kc) = topics_resp.kinds_cursor {
             store.set_kv("kinds_cursor", kc)?;
         }
-        steps.push(format!(
-            "Synced {} Nostos topics ({} remapped)",
-            topics_resp.topics.len(),
-            topics_resp.remapped_ids.len()
-        ));
+        self.set_progress(Some(SYNC_STEP_NOTES.to_string()));
 
         // 2. Highlights, Passages & Margin Notes
         let dirty_anns = store.dirty_annotations()?;
@@ -606,9 +634,7 @@ impl SyncClient {
         let pushed_note_ids: Vec<String> = dirty_anns.into_iter().map(|a| a.note_id).collect();
         store.mark_annotations_synced(&pushed_note_ids)?;
         store.set_kv("annotations_cursor", &anns_resp.cursor)?;
-        steps.push(format!(
-            "Synced highlights & margin notes ({anns_pushed} pushed, {anns_pulled} pulled)"
-        ));
+        self.set_progress(Some(SYNC_STEP_PROGRESS.to_string()));
 
         // 3. Automatic Two-Way Reading Progress
         let dirty_prog = store.dirty_progress()?;
@@ -662,9 +688,7 @@ impl SyncClient {
             }
         }
         store.set_kv("progress_cursor", &prog_resp.cursor)?;
-        steps.push(format!(
-            "Synced reading progress ({progress_pushed} pushed, {progress_pulled} updated)"
-        ));
+        self.set_progress(Some(SYNC_STEP_BOOKS.to_string()));
 
         // 4. Book downloads (full sync only; skip heavy file transfers on quick
         // BookClosed / PreSleep auto-progress bursts). Downloads every Nostos
@@ -681,7 +705,15 @@ impl SyncClient {
                 .as_deref()
                 .map(DownloadPolicy::from_name)
                 .unwrap_or_default();
-            let candidates = download_candidates(store.list_books()?, policy);
+            // Work-level removal marks keep every edition off the device
+            // until the reader downloads the book explicitly.
+            let mut available = Vec::new();
+            for book in store.list_books()? {
+                if !store.is_book_removed_from_device(&book.id)? {
+                    available.push(book);
+                }
+            }
+            let candidates = download_candidates(available, policy);
 
             let total = candidates.len();
             if total > 0 {
@@ -692,7 +724,6 @@ impl SyncClient {
                     cancelled = true;
                     break;
                 }
-                self.set_progress(Some(format!("Downloading {} of {total}", idx + 1)));
 
                 // Check free space BEFORE EACH download, keeping a 500 MB reserve.
                 if let Some(free) = disk.free_bytes(&self.paths.books_dir) {
@@ -705,12 +736,13 @@ impl SyncClient {
                             "books"
                         };
                         low_space_notice = Some(format!(
-                            "{books_skipped_space} {noun} not downloaded: not enough space. Manage storage"
+                            "{books_skipped_space} {noun} not downloaded: not enough space"
                         ));
                         break;
                     }
                 }
 
+                self.set_progress(Some(format!("{SYNC_STEP_BOOKS} {} of {total}", idx + 1)));
                 let dto = LibraryBookDto {
                     book_id: book.id.clone(),
                     title: book.title.clone(),
@@ -734,6 +766,7 @@ impl SyncClient {
                         let mut updated = book;
                         updated.file_path = Some(saved.to_string_lossy().into_owned());
                         store.upsert_book(&updated)?;
+                        store.set_book_removed_from_device(&updated.id, false)?;
                         books_downloaded += 1;
                     }
                     Err(SyncError::Cancelled) => {
@@ -747,30 +780,14 @@ impl SyncClient {
                     }
                 }
             }
-            self.set_progress(None);
-
-            if cancelled {
-                steps.push(format!(
-                    "Cancelled after downloading {books_downloaded} of {total} books"
-                ));
-            } else if let Some(ref notice) = low_space_notice {
-                steps.push(format!("Downloaded {books_downloaded} books · {notice}"));
-            } else if books_failed.is_empty() {
-                steps.push(format!("Downloaded {books_downloaded} books"));
-            } else {
-                steps.push(format!(
-                    "Downloaded {books_downloaded} books; {} will retry next sync: {}",
-                    books_failed.len(),
-                    books_failed.join(", ")
-                ));
-            }
         }
 
         store.set_kv("last_sync_at", &Utc::now().to_rfc3339())?;
-        steps.push("Wi-Fi powered off.".to_string());
+        self.set_progress(Some(SYNC_STEP_WIFI_OFF.to_string()));
 
-        Ok(SyncSummaryDto {
-            topics_pulled: topics_resp.topics.len(),
+        let mut summary = SyncSummaryDto {
+            topics_pushed,
+            topics_pulled,
             topics_remapped: topics_resp.remapped_ids.len(),
             annotations_pushed: anns_pushed,
             annotations_pulled: anns_pulled,
@@ -779,10 +796,13 @@ impl SyncClient {
             books_updated,
             books_downloaded,
             books_skipped_space,
+            books_failed: books_failed.len(),
             cancelled,
             low_space_notice,
-            steps,
-        })
+            steps: Vec::new(),
+        };
+        summary.steps = ruelle_core::sync_step_results(&summary);
+        Ok(summary)
     }
 
     /// Download a single book by ID with HTTP `Range` resume and SHA-256 verification.
@@ -819,6 +839,7 @@ impl SyncClient {
         let mut updated = book;
         updated.file_path = Some(saved.to_string_lossy().into_owned());
         store.upsert_book(&updated)?;
+        store.set_book_removed_from_device(book_id, false)?;
         Ok(saved)
     }
 
