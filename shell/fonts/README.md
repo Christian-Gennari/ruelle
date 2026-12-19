@@ -12,8 +12,7 @@ needs no font files on disk.
 | `HankenGrotesk-SemiBold.ttf` | Hanken Grotesk, wght 600 | Running heads, labels, buttons |
 | `GreekFallback-Serif.otf` | EB Garamond 12 Regular (Greek subset) | Fallback glyphs missing from the serif/display faces |
 | `GreekFallback-SerifItalic.otf` | EB Garamond 12 Italic (Greek subset) | Fallback glyphs missing from Newsreader Italic |
-| `GreekFallback-Sans.otf` | DejaVu Sans (Greek subset) | Fallback glyphs missing from Hanken Grotesk |
-| `GreekFallback-SansBold.otf` | DejaVu Sans Bold (Greek subset) | Fallback glyphs missing from Hanken Grotesk SemiBold |
+| `GreekFallback-Sans.otf` | DejaVu Sans (Greek subset) | Fallback glyphs missing from both Hanken Grotesk weights |
 
 Source: the variable fonts in [google/fonts](https://github.com/google/fonts)
 (`ofl/newsreader`, `ofl/hankengrotesk`). Each file is a static instance made

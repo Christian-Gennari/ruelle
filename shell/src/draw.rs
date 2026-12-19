@@ -72,12 +72,10 @@ const HANKEN_SEMIBOLD: &[u8] = include_bytes!("../fonts/HankenGrotesk-SemiBold.t
 const GREEK_SERIF: &[u8] = include_bytes!("../fonts/GreekFallback-Serif.otf");
 const GREEK_SERIF_ITALIC: &[u8] = include_bytes!("../fonts/GreekFallback-SerifItalic.otf");
 const GREEK_SANS: &[u8] = include_bytes!("../fonts/GreekFallback-Sans.otf");
-const GREEK_SANS_BOLD: &[u8] = include_bytes!("../fonts/GreekFallback-SansBold.otf");
 
 static GREEK_SERIF_FONT: OnceLock<FontArc> = OnceLock::new();
 static GREEK_SERIF_ITALIC_FONT: OnceLock<FontArc> = OnceLock::new();
 static GREEK_SANS_FONT: OnceLock<FontArc> = OnceLock::new();
-static GREEK_SANS_BOLD_FONT: OnceLock<FontArc> = OnceLock::new();
 static FALLBACKS: OnceLock<Mutex<HashMap<usize, &'static FontArc>>> = OnceLock::new();
 
 fn static_font(
@@ -131,16 +129,12 @@ impl FontPack {
             "Greek italic fallback",
         );
         let greek_sans = static_font(&GREEK_SANS_FONT, GREEK_SANS, "Greek sans fallback");
-        let greek_sans_bold = static_font(
-            &GREEK_SANS_BOLD_FONT,
-            GREEK_SANS_BOLD,
-            "Greek sans bold fallback",
-        );
         register_fallback(&pack.serif, greek_serif);
         register_fallback(&pack.serif_italic, greek_italic);
         register_fallback(&pack.display, greek_serif);
         register_fallback(&pack.sans, greek_sans);
-        register_fallback(&pack.sans_bold, greek_sans_bold);
+        // DejaVu Sans Regular is already as dark as Hanken Grotesk SemiBold.
+        register_fallback(&pack.sans_bold, greek_sans);
         Ok(pack)
     }
 }
