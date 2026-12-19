@@ -208,6 +208,7 @@ impl RuelleStore {
             )));
         }
         let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         if existing_nonempty {
             let status: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
             if !status.eq_ignore_ascii_case("ok") {
@@ -258,10 +259,10 @@ impl RuelleStore {
     fn configure_and_migrate(&self) -> Result<()> {
         self.conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS books (
                 id TEXT PRIMARY KEY,
