@@ -461,14 +461,14 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                                 shell.state.pair_id = None;
                                                 shell.state.pair_status = None;
                                                 shell.state.screen = Screen::Sync;
-                                                shell.state.set_status(
-                                                    "Paired with Nostos! Tap Sync Now to download your books & Topics.",
-                                                );
+                                                shell.state.set_status("Paired with Nostos");
                                             } else {
-                                                shell.state.pair_status = Some(format!(
-                                                    "Status: {} — tap Check Approval once approved",
-                                                    poll.status
-                                                ));
+                                                shell.state.pair_status =
+                                                    Some(if poll.status == "pending" {
+                                                        "Waiting for approval".into()
+                                                    } else {
+                                                        format!("Pairing: {}", poll.status)
+                                                    });
                                                 shell.state.clear_status();
                                             }
                                         }
@@ -524,9 +524,9 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                                     );
                                                     continue;
                                                 }
-                                                _ => shell.state.set_status(
-                                                    "Download finished, but the book is missing. Tap Sync and try again.",
-                                                ),
+                                                _ => shell
+                                                    .state
+                                                    .set_status("Download finished; book missing"),
                                             }
                                         }
                                         Ok(DaemonResponse::Error { message }) => {
@@ -794,7 +794,9 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                             shell.state.fail_sync(message);
                         }
                         Err(e) => {
-                            shell.state.fail_sync(format!("No answer from ruelled: {e}"));
+                            shell
+                                .state
+                                .fail_sync(format!("No answer from ruelled: {e}"));
                         }
                     }
                     shell.render(&mut display, RefreshMode::Partial);

@@ -603,11 +603,7 @@ impl RuelleStore {
             return Ok(());
         };
         let flag = if removed { 1i64 } else { 0i64 };
-        match work_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|w| !w.is_empty())
-        {
+        match work_id.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
             Some(work) => {
                 tx.execute(
                     "UPDATE books SET removed_from_device = ?2
@@ -2217,5 +2213,67 @@ mod tests {
         let again = reopened.get_book("old-book").unwrap().unwrap();
         assert_eq!(again.work_id.as_deref(), Some("work-42"));
         assert!(!again.has_file);
+        assert!(!store.is_book_removed_from_device("old-book").unwrap());
+    }
+
+    #[test]
+    fn old_database_migrates_removal_mark_and_mark_belongs_to_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    file_path TEXT,
+                    file_sha256 TEXT NOT NULL DEFAULT '',
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    cover_sha256 TEXT,
+                    shelf_tags_json TEXT NOT NULL DEFAULT '[]',
+                    reading_status TEXT NOT NULL DEFAULT 'unread',
+                    updated_at TEXT NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    work_id TEXT,
+                    has_file INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO books(id, title, author, format, file_path, updated_at, work_id, has_file)
+                VALUES ('old-edition', 'Old Book', 'An Author', 'epub', '/tmp/old.epub',
+                        '2026-12-01T00:00:00Z', 'w-old', 1);
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let store = RuelleStore::open(&db).unwrap();
+        let old = store.get_book("old-edition").unwrap().unwrap();
+        assert_eq!(old.file_path.as_deref(), Some("/tmp/old.epub"));
+        assert!(!store.is_book_removed_from_device("old-edition").unwrap());
+
+        store.clear_book_file("old-edition").unwrap();
+        store
+            .set_book_removed_from_device("old-edition", true)
+            .unwrap();
+        assert!(store.is_book_removed_from_device("old-edition").unwrap());
+
+        // A new edition of the same work inherits the work-level mark.
+        let mut other = old.clone();
+        other.id = "new-edition".into();
+        other.format = "pdf".into();
+        other.file_path = None;
+        store.upsert_book(&other).unwrap();
+        assert!(store.is_book_removed_from_device("new-edition").unwrap());
+
+        // Reopening preserves the mark; an explicit download clears it for
+        // every edition of the work.
+        let reopened = RuelleStore::open(&db).unwrap();
+        assert!(reopened.is_book_removed_from_device("old-edition").unwrap());
+        reopened
+            .set_book_removed_from_device("new-edition", false)
+            .unwrap();
+        assert!(!reopened.is_book_removed_from_device("old-edition").unwrap());
+        assert!(!reopened.is_book_removed_from_device("new-edition").unwrap());
     }
 }

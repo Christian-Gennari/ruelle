@@ -260,12 +260,13 @@ pub const SYNC_STEP_LABELS: [&str; 7] = [
     "Wi-Fi off",
 ];
 
-fn sent_received(sent: usize, received: usize, noun: &str) -> String {
+fn sent_received(sent: usize, received: usize, one: &str, many: &str) -> String {
+    let noun = |n: usize| if n == 1 { one } else { many };
     match (sent, received) {
         (0, 0) => "Nothing new".into(),
-        (s, 0) => format!("{s} {noun} sent"),
+        (s, 0) => format!("{s} {} sent", noun(s)),
         (0, r) => format!("{r} received"),
-        (s, r) => format!("{s} {noun} sent, {r} received"),
+        (s, r) => format!("{s} {} sent, {r} received", noun(s)),
     }
 }
 
@@ -276,15 +277,22 @@ pub fn sync_step_results(summary: &SyncSummaryDto) -> Vec<String> {
         1 => "1 book updated".into(),
         n => format!("{n} books updated"),
     };
-    let topics = sent_received(summary.topics_pushed, summary.topics_pulled, "topics");
+    let topics = sent_received(
+        summary.topics_pushed,
+        summary.topics_pulled,
+        "topic",
+        "topics",
+    );
     let notes = sent_received(
         summary.annotations_pushed,
         summary.annotations_pulled,
+        "note",
         "notes",
     );
     let places = sent_received(
         summary.progress_pushed,
         summary.progress_pulled,
+        "place",
         "places",
     );
     let books = if summary.cancelled {
@@ -4632,5 +4640,131 @@ mod tests {
         state.active_book_index = alpha_idx;
         let hero_idx = state.continue_reading_book().unwrap();
         assert_eq!(state.books[hero_idx].id, "b-work-pdf");
+    }
+
+    #[test]
+    fn sleep_screen_uses_the_same_book_as_continue_reading() {
+        let mut state = AppState::sample();
+        // The most recently opened book is finished; Continue reading still
+        // points at the work in progress (Meditations).
+        let finished = state
+            .books
+            .iter()
+            .position(|b| b.is_finished())
+            .expect("finished sample book");
+        state.screen = Screen::Library;
+        state.active_book_index = finished;
+        state.books[finished].last_opened_at = "2026-12-06T23:00:00Z".into();
+        let continue_idx = state
+            .continue_reading_book()
+            .expect("continue reading book");
+        let sleep_book = state.sleep_screen_book().expect("sleep book");
+        assert_eq!(sleep_book.id, state.books[continue_idx].id);
+        assert_ne!(sleep_book.id, state.books[finished].id);
+    }
+
+    #[test]
+    fn sync_step_results_use_plain_words_and_keep_the_fixed_order() {
+        let summary = SyncSummaryDto {
+            topics_pushed: 1,
+            topics_pulled: 2,
+            topics_remapped: 1,
+            annotations_pushed: 3,
+            annotations_pulled: 12,
+            progress_pushed: 0,
+            progress_pulled: 0,
+            books_updated: 0,
+            books_downloaded: 2,
+            books_skipped_space: 0,
+            books_failed: 0,
+            cancelled: false,
+            low_space_notice: None,
+            steps: Vec::new(),
+        };
+        let results = sync_step_results(&summary);
+        assert_eq!(results.len(), SYNC_STEP_LABELS.len());
+        assert_eq!(results[0], "Connected");
+        assert_eq!(results[1], "Nothing new");
+        assert_eq!(results[2], "1 topic sent, 2 received");
+        assert_eq!(results[3], "3 notes sent, 12 received");
+        assert_eq!(results[4], "Nothing new");
+        assert_eq!(results[5], "2 books downloaded");
+        assert_eq!(results[6], "Off");
+        for text in &results {
+            for forbidden in ["pushed", "pulled", "remapped", "will retry"] {
+                assert!(!text.contains(forbidden), "{text} contains {forbidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn removing_several_books_waits_for_confirmation_and_keeps_unsynced_changes() {
+        let mut state = AppState::sample();
+        state.screen = Screen::Storage;
+        // Make two books finished and downloaded, with unsynced highlight and
+        // progress on one of them.
+        for idx in [1, 2] {
+            state.books[idx].reading_status = "finished".into();
+            state.books[idx].percent = 100;
+        }
+        let book_id = state.books[1].id.clone();
+        state.add_highlight(
+            book_id.clone(),
+            (0, 0),
+            "kept".into(),
+            "kept note".into(),
+            HighlightColour::Sage,
+            vec![],
+        );
+        state
+            .store
+            .save_progress(&StoredProgress {
+                book_id: book_id.clone(),
+                locator: "epubcfi(/6/2!/4/2)".into(),
+                chapter_index: 0,
+                page_index: 0,
+                total_pages: 1,
+                percent: 100,
+                updated_at: "2026-12-06T12:00:00Z".into(),
+                remote_locator: None,
+                remote_percent: None,
+                remote_updated_at: None,
+                dirty: true,
+            })
+            .unwrap();
+        let ids = vec![state.books[1].id.clone(), state.books[2].id.clone()];
+        let bytes: u64 = state.books[1].file_size + state.books[2].file_size;
+        assert_eq!(state.request_remove_downloads(&ids), None);
+        let pending = state.pending_removal.clone().expect("confirmation");
+        assert_eq!(pending.count(), 2);
+        assert_eq!(pending.bytes_freed, bytes);
+        assert!(state.books[1].is_downloaded() && state.books[2].is_downloaded());
+
+        // Cancel leaves them on the device.
+        state.cancel_pending_removal();
+        assert!(state.pending_removal.is_none());
+        assert!(state.books[1].is_downloaded());
+
+        // Confirm removes them, marks the store, and keeps notes/progress.
+        assert_eq!(state.request_remove_downloads(&ids), None);
+        assert_eq!(state.confirm_pending_removal(), 2);
+        assert!(state.pending_removal.is_none());
+        assert!(state.books[1].needs_download && state.books[2].needs_download);
+        assert!(state.store.is_book_removed_from_device(&book_id).unwrap());
+        let annotations = state.store.list_annotations_for_book(&book_id).unwrap();
+        assert!(annotations.iter().any(|a| a.content.contains("kept note")));
+        let progress = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert_eq!(progress.percent, 100);
+        assert!(progress.dirty, "unsynced progress is kept");
+
+        // An open book is never removed.
+        state.screen = Screen::Reader;
+        state.active_book_index = 3;
+        let open_id = state.books[3].id.clone();
+        assert_eq!(
+            state.remove_downloaded_books(std::slice::from_ref(&open_id)),
+            0
+        );
+        assert!(state.books[3].is_downloaded());
     }
 }

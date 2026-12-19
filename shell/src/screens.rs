@@ -456,6 +456,9 @@ impl Shell {
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
         let max_w = w - margin * 2.0;
+        self.last_library_total_pages = 1;
+        self.last_library_filtered_count = 0;
+        self.last_library_count_label.clear();
 
         let search_open = self.state.library_search_open;
         let search_has_query = !self.state.library_search_query.trim().is_empty();
@@ -550,7 +553,7 @@ impl Shell {
                 self.text_fit(
                     pixmap,
                     &self.fonts.serif_italic.clone(),
-                    "Search title or author…",
+                    "Search",
                     qs,
                     field_x,
                     qbase,
@@ -743,17 +746,19 @@ impl Shell {
                 )
             })
             .collect();
+        self.last_library_filtered_count = filtered.len();
         let count = if search_has_query {
             match filtered.len() {
                 1 => "1 match".to_string(),
                 n => format!("{n} matches"),
             }
         } else {
-            match self.state.library_entries().len() {
+            match filtered.len() {
                 1 => "1 book".to_string(),
                 n => format!("{n} books"),
             }
         };
+        self.last_library_count_label = count.clone();
         let sort_label = format!("Sort: {}", self.state.library_sort.label());
         let current = self.state.library_filter;
         let tabs: Vec<(String, bool, Action)> = [
@@ -861,6 +866,7 @@ impl Shell {
         } else {
             1 + (filtered.len() - per_first).div_ceil(per_rest)
         };
+        self.last_library_total_pages = total_pages;
         if self.state.library_page >= total_pages {
             self.state.library_page = total_pages - 1;
         }
@@ -1826,6 +1832,7 @@ impl Shell {
         let remote_banner_pct = if !self.state.annotation_sheet_open
             && !self.word_select_mode
             && !self.state.reader_overlay_open
+            && !book.open_failed
         {
             self.state.should_show_remote_progress_banner()
         } else {
@@ -1861,7 +1868,8 @@ impl Shell {
                 .iter()
                 .enumerate()
                 .filter(|(_, hl)| {
-                    hl.book_id == book.id
+                    !book.open_failed
+                        && hl.book_id == book.id
                         && hl.chapter_index == page_chapter
                         && hl.paragraph_index == pp.paragraph_index
                 })
@@ -3652,14 +3660,7 @@ impl Shell {
         let query = self.state.book_search_query.clone();
         let input_y = y;
         let clear_w = if query.is_empty() { 0.0 } else { m.px(72.0) };
-        y = self.input_line(
-            pixmap,
-            m,
-            input_y,
-            &query,
-            "Search",
-            kbd_open,
-        );
+        y = self.input_line(pixmap, m, input_y, &query, "Search", kbd_open);
         if !kbd_open {
             self.register_hit(
                 margin,
@@ -3694,7 +3695,9 @@ impl Shell {
         } else if total_hits == 1 {
             Some("1 match".to_string())
         } else if total_hits > shown_hits_total {
-            Some(format!("Showing first {shown_hits_total} of {total_hits} matches"))
+            Some(format!(
+                "Showing first {shown_hits_total} of {total_hits} matches"
+            ))
         } else {
             Some(format!("{total_hits} matches"))
         };
@@ -3936,7 +3939,7 @@ impl Shell {
         self.caps(pixmap, "Attach topics", m.sp(20.0), margin, y, ink::muted());
         y += m.px(8.0);
         let query = self.state.topic_search_query.clone();
-        y = self.input_line(pixmap, m, y, &query, "Find or create a topic…", true);
+        y = self.input_line(pixmap, m, y, &query, "Search", true);
 
         let attached: Vec<String> = self
             .state
@@ -4176,17 +4179,6 @@ impl Shell {
         let max_lines = (((kbd_top - strip_h - y - m.px(28.0)) / line_h).floor() as usize).max(1);
         let skip = lines.len().saturating_sub(max_lines);
         let mut caret = (margin, ly);
-        if lines.is_empty() {
-            draw_text(
-                pixmap,
-                &self.fonts.serif_italic,
-                "Write a note…",
-                es * 0.8,
-                margin + m.px(12.0),
-                ly,
-                ink::faint(),
-            );
-        }
         for line in lines.iter().skip(skip) {
             draw_text(
                 pixmap,
@@ -4331,10 +4323,7 @@ impl Shell {
                 } else {
                     format!(
                         "Last sync {}",
-                        ruelle_core::friendly_time(
-                            &self.state.last_sync_label,
-                            chrono::Utc::now()
-                        )
+                        ruelle_core::friendly_time(&self.state.last_sync_label, chrono::Utc::now())
                     )
                 }
             }
@@ -4343,13 +4332,7 @@ impl Shell {
             ruelle_core::SyncState::Failed(reason) => format!("Sync failed: {reason}"),
         };
         let ss = m.sp(30.0);
-        let state_lines = wrap_clamped(
-            &self.fonts.serif_italic,
-            &state_text,
-            ss,
-            max_w,
-            2,
-        );
+        let state_lines = wrap_clamped(&self.fonts.serif_italic, &state_text, ss, max_w, 2);
         let mut state_base = state_top + ss;
         for line in state_lines {
             draw_text(
@@ -4369,9 +4352,8 @@ impl Shell {
         let timeline_top = state_top + state_h;
         let timeline_bottom = actions_top - m.px(18.0);
         let step_count = ruelle_core::SYNC_STEP_LABELS.len();
-        let row_h = (((timeline_bottom - timeline_top) / step_count as f32)
-            .max(m.px(72.0)))
-        .min(m.px(104.0));
+        let row_h = (((timeline_bottom - timeline_top) / step_count as f32).max(m.px(72.0)))
+            .min(m.px(104.0));
         let running = matches!(state, ruelle_core::SyncState::Running);
         let done = matches!(state, ruelle_core::SyncState::Done);
         let failed = matches!(state, ruelle_core::SyncState::Failed(_));
@@ -4390,8 +4372,7 @@ impl Shell {
         let res_s = m.sp(22.0);
         for (i, label) in ruelle_core::SYNC_STEP_LABELS.iter().enumerate() {
             let cy = timeline_top + i as f32 * row_h + row_h / 2.0;
-            let filled = done
-                || active_idx.is_some_and(|a| i < a || (failed && i == a));
+            let filled = done || active_idx.is_some_and(|a| i < a || (failed && i == a));
             let active = running && active_idx == Some(i);
             if i + 1 < step_count {
                 fill_rect(
@@ -4536,14 +4517,7 @@ impl Shell {
         y += top_gap;
 
         // i. Nostos
-        self.section_label(
-            pixmap,
-            m,
-            margin,
-            y + heading_s,
-            Some("i."),
-            "Nostos",
-        );
+        self.section_label(pixmap, m, margin, y + heading_s, Some("i."), "Nostos");
         y += heading_s + heading_gap;
         {
             let x = margin + indent;
@@ -4728,14 +4702,7 @@ impl Shell {
         y += section_gap;
 
         // iv. Books & USB
-        self.section_label(
-            pixmap,
-            m,
-            margin,
-            y + heading_s,
-            Some("iv."),
-            "Books & USB",
-        );
+        self.section_label(pixmap, m, margin, y + heading_s, Some("iv."), "Books & USB");
         y += heading_s + heading_gap;
         let storage_summary = {
             let used = ruelle_core::format_bytes(self.state.downloaded_bytes());
