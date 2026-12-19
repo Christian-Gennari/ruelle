@@ -206,7 +206,7 @@ impl Shell {
                 draw_gear(pixmap, gcx, mid, gr, ink::ink());
                 self.register_hit(gear_x, 0.0, cell, head_h, Action::OpenSettings);
 
-                // Sync + pending count, right aligned inside its own cell.
+                // Sync + pending count, centred in its own cell.
                 let pending = self.state.pending_sync_count();
                 let sf = m.sp(24.0);
                 let mut sync_w = measure_text(&self.fonts.sans_bold, "Sync", sf);
@@ -217,8 +217,7 @@ impl Shell {
                 let sync_cell_w = (sync_w + m.px(24.0)).max(cell);
                 let sync_right = (gear_x - gap).max(sync_cell_w);
                 let sync_x = sync_right - sync_cell_w;
-                let content_right = sync_right - m.px(12.0);
-                let sx = content_right - sync_w;
+                let sx = sync_x + (sync_cell_w - sync_w) / 2.0;
                 draw_text(
                     pixmap,
                     &self.fonts.sans_bold,

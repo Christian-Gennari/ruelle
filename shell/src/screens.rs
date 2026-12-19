@@ -526,7 +526,7 @@ impl Shell {
                 m.px(3.0),
             );
 
-            let lf = m.sp(22.0);
+            let lf = m.sp(24.0);
             let lbase = mid + lf * 0.36;
             // Links stand at equal distances; each one owns the space to the
             // next, so the tap areas are large and never overlap.
