@@ -485,7 +485,8 @@ impl FontMetricsCache {
 }
 
 thread_local! {
-    static FONT_METRICS: RefCell<FontMetricsCache> = RefCell::new(FontMetricsCache { entries: Vec::new() });
+    static FONT_METRICS: RefCell<FontMetricsCache> =
+        const { RefCell::new(FontMetricsCache { entries: Vec::new() }) };
 }
 
 fn with_measurer<R>(

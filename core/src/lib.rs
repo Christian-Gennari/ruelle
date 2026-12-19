@@ -2322,6 +2322,20 @@ impl AppState {
         self.repaginate_all();
     }
 
+    /// Typography change that also changes the renderer's page frame (font
+    /// size): store the new frame before the single repagination instead of
+    /// repaginating once here and again in the next frame.
+    pub fn adjust_typography_with_page_frame(
+        &mut self,
+        f: impl FnOnce(&mut TypographySettings),
+        frame: impl FnOnce(&TypographySettings) -> PageFrame,
+    ) {
+        f(&mut self.typography);
+        self.page_frame = Some(frame(&self.typography));
+        self.persist_typography();
+        self.repaginate_all();
+    }
+
     pub fn toggle_footer_progress(&mut self) {
         self.typography.toggle_footer_progress();
         self.persist_typography();

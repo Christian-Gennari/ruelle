@@ -388,6 +388,26 @@ impl Shell {
         std::mem::take(&mut self.pending_signals)
     }
 
+    fn adjust_typography<D: Display>(
+        &mut self,
+        display: &D,
+        f: impl FnOnce(&mut ruelle_core::reader::TypographySettings),
+    ) {
+        let spec = display.spec();
+        let m = Metrics::for_dpi(spec.dpi);
+        let dpi = spec.dpi;
+        self.state
+            .adjust_typography_with_page_frame(f, move |typo| {
+                let scaled = typo.scaled_for_dpi(dpi);
+                screens::reader_page_frame(
+                    m,
+                    spec.height as f32,
+                    scaled.font_size_px,
+                    scaled.page_chrome,
+                )
+            });
+    }
+
     pub fn render<D: Display>(&mut self, display: &mut D, requested_mode: RefreshMode) {
         self.render_with(display, requested_mode, true);
     }
@@ -1362,23 +1382,23 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::FontLarger => {
-                self.state.adjust_typography(|t| t.increase_font());
+                self.adjust_typography(display, |t| t.increase_font());
                 self.render(display, RefreshMode::Partial);
             }
             Action::FontSmaller => {
-                self.state.adjust_typography(|t| t.decrease_font());
+                self.adjust_typography(display, |t| t.decrease_font());
                 self.render(display, RefreshMode::Partial);
             }
             Action::CycleMargin => {
-                self.state.adjust_typography(|t| t.cycle_margin());
+                self.adjust_typography(display, |t| t.cycle_margin());
                 self.render(display, RefreshMode::Partial);
             }
             Action::CycleLineHeight => {
-                self.state.adjust_typography(|t| t.cycle_line_height());
+                self.adjust_typography(display, |t| t.cycle_line_height());
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleTypeface => {
-                self.state.adjust_typography(|t| {
+                self.adjust_typography(display, |t| {
                     t.typeface = match t.typeface {
                         ruelle_core::reader::Typeface::Serif => ruelle_core::reader::Typeface::Sans,
                         ruelle_core::reader::Typeface::Sans => ruelle_core::reader::Typeface::Serif,
