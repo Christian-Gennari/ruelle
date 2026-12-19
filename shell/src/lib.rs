@@ -15,7 +15,7 @@ use ruelle_core::{
     AppState, DisplayTab, LibraryFilter, LibrarySort, NotesFilter, PdfViewMode, PdfZoom, Screen,
     SettingsTab, WifiEditField,
 };
-use ruelle_platform::{Display, HardwareButton, InputEvent, Rect, RefreshMode};
+use ruelle_platform::{Display, DisplaySpec, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
 use std::time::Instant;
 use tiny_skia::Pixmap;
@@ -377,6 +377,16 @@ impl ruelle_core::reader::LineMeasure for FontLineMeasure {
     }
 }
 
+/// Cached per-highlight passage heights for the Notes screen. Rebuilt only
+/// when highlights, topics, or the display metrics change; one page of Notes
+/// never re-lays out the whole library every frame.
+struct NotesLayout {
+    width: u32,
+    font_scale: u32,
+    highlight_len: usize,
+    heights: Vec<f32>,
+}
+
 pub struct Shell {
     pub state: AppState,
     fonts: FontPack,
@@ -400,6 +410,9 @@ pub struct Shell {
     /// diffing) and a work buffer to draw the next frame into.
     last_pixmap: Option<Pixmap>,
     work_pixmap: Option<Pixmap>,
+    /// Area last refreshed with FastMono that still needs a grayscale Partial
+    /// pass so anti-aliased glyphs do not stay grey or ghost on the panel.
+    fast_mono_dirty: Option<Rect>,
     /// Whether the active display has a warm frontlight channel.
     pub(crate) has_warmth: bool,
     /// Sliders drawn by the current render.
@@ -413,6 +426,7 @@ pub struct Shell {
     /// Count label and number of books shown in the Library's current filter.
     pub(crate) last_library_count_label: String,
     pub(crate) last_library_filtered_count: usize,
+    notes_layout: Option<NotesLayout>,
 }
 
 fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height: u32, rect: Rect) {
@@ -428,6 +442,37 @@ fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height
     for y in rect.y as usize..y_end {
         let start = y * stride + x0;
         pixels[start..start + len].copy_from_slice(&frame[start..start + len]);
+    }
+}
+
+fn clamp_rect(rect: Rect, width: u32, height: u32) -> Rect {
+    let x = rect.x.min(width);
+    let y = rect.y.min(height);
+    Rect {
+        x,
+        y,
+        width: rect.width.min(width - x),
+        height: rect.height.min(height - y),
+    }
+}
+
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
     }
 }
 
@@ -458,6 +503,7 @@ impl Shell {
             accent_key: None,
             last_pixmap: None,
             work_pixmap: None,
+            fast_mono_dirty: None,
             has_warmth: true,
             slider_zones: Vec::new(),
             active_slider: None,
@@ -465,11 +511,30 @@ impl Shell {
             last_library_total_pages: 1,
             last_library_count_label: String::new(),
             last_library_filtered_count: 0,
+            notes_layout: None,
         }
     }
 
     pub fn take_signals(&mut self) -> Vec<ShellSignal> {
         std::mem::take(&mut self.pending_signals)
+    }
+
+    /// Full RGBA frame last sent to the display (for audit tests and previews).
+    #[doc(hidden)]
+    pub fn rendered_frame(&self) -> Option<&[u8]> {
+        self.last_pixmap.as_ref().map(Pixmap::data)
+    }
+
+    /// Drop derived screen caches after an out-of-process library reload.
+    pub fn invalidate_layout_cache(&mut self) {
+        self.notes_layout = None;
+    }
+
+    /// Reload library state from SQLite and drop derived screen caches.
+    pub fn reload_from_store(&mut self) -> ruelle_core::store::Result<()> {
+        let result = self.state.reload_from_store();
+        self.notes_layout = None;
+        result
     }
 
     /// Poll background PDF rendering/text extraction without blocking and
@@ -498,14 +563,24 @@ impl Shell {
             });
     }
 
+    /// Render after a UI interaction. Small changes refresh only the changed
+    /// pixels with the clean grayscale partial waveform. Ordinary UI changes
+    /// never count towards the reader's page-turn full-refresh interval.
     pub fn render<D: Display>(&mut self, display: &mut D, requested_mode: RefreshMode) {
-        self.render_with(display, requested_mode, true);
+        self.render_with(display, requested_mode, false);
+    }
+
+    /// Render a reader page turn: partial page turns count towards the
+    /// user's full-refresh interval, chapter crossings and other Full
+    /// requests reset it.
+    fn render_page<D: Display>(&mut self, display: &mut D, requested_mode: RefreshMode) {
+        let count = matches!(requested_mode, RefreshMode::Partial);
+        self.render_with(display, requested_mode, count);
     }
 
     /// Refresh after a keystroke or a light/warmth step. Uses the clean grayscale
     /// partial waveform on just the changed pixels (A2/DU turn anti-aliased
-    /// glyphs ragged and leave ghosts on delete) and does not count towards
-    /// the periodic full-flash refresh, so typing never flashes the screen.
+    /// glyphs ragged and leave ghosts on delete) and never flashes the screen.
     fn render_typing<D: Display>(&mut self, display: &mut D) {
         self.render_with(display, RefreshMode::Partial, false);
     }
@@ -522,23 +597,7 @@ impl Shell {
     /// One FastMono refresh of only the dragged slider's row. The page and
     /// the rest of the sheet do not flash while the value moves.
     fn render_fast_region<D: Display>(&mut self, display: &mut D, rect: Rect) {
-        self.render_inner(
-            display,
-            RefreshMode::FastMono,
-            false,
-            Some((rect, RefreshMode::FastMono)),
-        );
-    }
-
-    /// One clean Partial refresh of the whole page when a slider is released.
-    fn render_partial_page<D: Display>(&mut self, display: &mut D) {
-        let spec = display.spec();
-        self.render_inner(
-            display,
-            RefreshMode::Partial,
-            false,
-            Some((Rect::full(spec.width, spec.height), RefreshMode::Partial)),
-        );
+        self.render_inner(display, RefreshMode::FastMono, false, Some(rect));
     }
 
     fn render_inner<D: Display>(
@@ -546,7 +605,7 @@ impl Shell {
         display: &mut D,
         requested_mode: RefreshMode,
         count_partial: bool,
-        forced: Option<(Rect, RefreshMode)>,
+        forced_fast: Option<Rect>,
     ) {
         let spec = display.spec();
         self.has_warmth = spec.has_warmth;
@@ -560,33 +619,6 @@ impl Shell {
             typo.font_size_px,
         ));
         self.state.poll_background();
-
-        let mode = if let Some((_, forced_mode)) = forced {
-            forced_mode
-        } else {
-            match requested_mode {
-                RefreshMode::Partial if !count_partial => RefreshMode::Partial,
-                RefreshMode::Partial => {
-                    let interval = self.state.typography.full_refresh_interval;
-                    if interval > 0 {
-                        self.partial_count += 1;
-                        if self.partial_count >= interval {
-                            self.partial_count = 0;
-                            RefreshMode::Full
-                        } else {
-                            RefreshMode::Partial
-                        }
-                    } else {
-                        RefreshMode::Partial
-                    }
-                }
-                RefreshMode::Full => {
-                    self.partial_count = 0;
-                    RefreshMode::Full
-                }
-                RefreshMode::FastMono => RefreshMode::FastMono,
-            }
-        };
 
         draw::set_dark_mode(self.state.typography.night_mode);
         display.set_dark(self.state.typography.night_mode);
@@ -638,27 +670,98 @@ impl Shell {
         }
 
         let frame = pixmap.data();
-        let rect = if let Some((rect, _)) = forced {
-            Some(rect)
-        } else if mode == RefreshMode::Full
-            || self
-                .last_pixmap
-                .as_ref()
-                .is_none_or(|p| p.width() != spec.width || p.height() != spec.height)
-        {
-            Some(Rect::full(spec.width, spec.height))
-        } else {
+        let last_ok = self
+            .last_pixmap
+            .as_ref()
+            .is_some_and(|p| p.width() == spec.width && p.height() == spec.height);
+        let changed = if last_ok {
             let previous = self.last_pixmap.as_ref().map(Pixmap::data).unwrap_or(&[]);
             changed_rect(previous, frame, spec.width, spec.height)
-        };
-        if let Some(rect) = rect {
-            copy_frame_rect(display, frame, spec.width, spec.height, rect);
-            display.flush(rect, mode);
-            let old = self.last_pixmap.replace(pixmap);
-            self.work_pixmap = old;
         } else {
+            Some(Rect::full(spec.width, spec.height))
+        };
+
+        // A dragged slider updates its own row with FastMono. Only flush when
+        // the row's pixels actually changed, and keep track of the area so the
+        // release cleanly refreshes it with Partial.
+        if let Some(rect) = forced_fast {
+            if let Some(changed) = changed {
+                let rect = clamp_rect(rect, spec.width, spec.height);
+                if rect_contains(rect, changed) {
+                    copy_frame_rect(display, frame, spec.width, spec.height, rect);
+                    display.flush(rect, RefreshMode::FastMono);
+                    self.fast_mono_dirty = Some(match self.fast_mono_dirty {
+                        Some(old) => union_rect(old, rect),
+                        None => rect,
+                    });
+                    let old = self.last_pixmap.replace(pixmap);
+                    self.work_pixmap = old;
+                    return;
+                }
+                // A change outside the row cannot be shown with the row-only
+                // FastMono update: fall back to a clean Partial refresh.
+                let rect = union_rect(changed, self.fast_mono_dirty.take().unwrap_or(changed));
+                self.flush_frame(display, &spec, pixmap, rect, RefreshMode::Partial);
+                return;
+            }
             self.work_pixmap = Some(pixmap);
+            return;
         }
+
+        // No changed pixels: only a pending FastMono row still needs one
+        // grayscale pass to clear its anti-aliased content.
+        let clean_rect = self.fast_mono_dirty.take();
+        let Some(changed) = changed else {
+            if let Some(rect) = clean_rect {
+                self.flush_frame(display, &spec, pixmap, rect, RefreshMode::Partial);
+            } else {
+                self.work_pixmap = Some(pixmap);
+            }
+            return;
+        };
+
+        let mut mode = if requested_mode == RefreshMode::Full {
+            RefreshMode::Full
+        } else {
+            requested_mode
+        };
+        if mode == RefreshMode::Partial && count_partial {
+            let interval = self.state.typography.full_refresh_interval;
+            if interval > 0 {
+                self.partial_count += 1;
+                if self.partial_count >= interval {
+                    self.partial_count = 0;
+                    mode = RefreshMode::Full;
+                }
+            }
+        }
+        if mode == RefreshMode::Full {
+            self.partial_count = 0;
+        }
+        let rect = if mode == RefreshMode::Full {
+            Rect::full(spec.width, spec.height)
+        } else {
+            match clean_rect {
+                Some(rect) => union_rect(changed, rect),
+                None => changed,
+            }
+        };
+        self.flush_frame(display, &spec, pixmap, rect, mode);
+    }
+
+    fn flush_frame<D: Display>(
+        &mut self,
+        display: &mut D,
+        spec: &DisplaySpec,
+        pixmap: Pixmap,
+        rect: Rect,
+        mode: RefreshMode,
+    ) {
+        let rect = clamp_rect(rect, spec.width, spec.height);
+        copy_frame_rect(display, pixmap.data(), spec.width, spec.height, rect);
+        display.flush(rect, mode);
+        let old = self.last_pixmap.replace(pixmap);
+        self.work_pixmap = old;
     }
 
     /// Render a calm full-refresh sleep screen right before suspending Kobo
@@ -677,6 +780,7 @@ impl Shell {
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
         self.last_pixmap = None;
+        self.fast_mono_dirty = None;
         self.work_pixmap = Some(pixmap);
     }
 
@@ -697,6 +801,7 @@ impl Shell {
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
         self.last_pixmap = None;
+        self.fast_mono_dirty = None;
         self.work_pixmap = Some(pixmap);
     }
 
@@ -1168,7 +1273,7 @@ impl Shell {
         }
         self.slider_draft = None;
         self.active_slider = None;
-        self.render_partial_page(display);
+        self.render(display, RefreshMode::Partial);
     }
 
     fn reader_has_modal(&self) -> bool {
@@ -1562,18 +1667,24 @@ impl Shell {
                     .active_book()
                     .and_then(|b| b.active_page())
                     .map(|p| p.chapter_index);
+                let pdf_page = self
+                    .state
+                    .active_book()
+                    .is_some_and(|b| b.is_pdf_page_view());
                 if self.state.next_page() {
                     let next_ch = self
                         .state
                         .active_book()
                         .and_then(|b| b.active_page())
                         .map(|p| p.chapter_index);
-                    let mode = if prev_ch != next_ch {
+                    // A PDF page has no book chapter; its synthetic page
+                    // rows must not flip the waveform to a flashing Full.
+                    let mode = if !pdf_page && prev_ch != next_ch {
                         RefreshMode::Full
                     } else {
                         RefreshMode::Partial
                     };
-                    self.render(display, mode);
+                    self.render_page(display, mode);
                 }
             }
             Action::PrevPage => {
@@ -1582,18 +1693,22 @@ impl Shell {
                     .active_book()
                     .and_then(|b| b.active_page())
                     .map(|p| p.chapter_index);
+                let pdf_page = self
+                    .state
+                    .active_book()
+                    .is_some_and(|b| b.is_pdf_page_view());
                 if self.state.prev_page() {
                     let next_ch = self
                         .state
                         .active_book()
                         .and_then(|b| b.active_page())
                         .map(|p| p.chapter_index);
-                    let mode = if prev_ch != next_ch {
+                    let mode = if !pdf_page && prev_ch != next_ch {
                         RefreshMode::Full
                     } else {
                         RefreshMode::Partial
                     };
-                    self.render(display, mode);
+                    self.render_page(display, mode);
                 }
             }
             Action::ToggleReaderOverlay => {
@@ -1898,6 +2013,7 @@ impl Shell {
                 }
             }
             Action::HighlightParagraph(para_idx) => {
+                self.notes_layout = None;
                 if self.state.active_book().is_some_and(|b| b.open_failed) {
                     return;
                 }
@@ -1945,6 +2061,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::DeleteActiveHighlight => {
+                self.notes_layout = None;
                 self.state.delete_active_highlight();
                 self.render(display, RefreshMode::Partial);
             }
@@ -1957,10 +2074,12 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleTopicOnActive(tid) => {
+                self.notes_layout = None;
                 self.state.toggle_topic_on_active_highlight(&tid);
                 self.render(display, RefreshMode::Partial);
             }
             Action::CreateSearchedTopic(kind_id) => {
+                self.notes_layout = None;
                 let name = self.state.topic_search_query.trim().to_string();
                 if !name.is_empty() {
                     let tid = self.state.ensure_topic(&name, kind_id);
@@ -2110,6 +2229,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::CommitNote => {
+                self.notes_layout = None;
                 self.state.commit_note_draft();
                 self.render(display, RefreshMode::Partial);
             }
@@ -2359,6 +2479,7 @@ impl Shell {
                 start_char,
                 end_char,
             } => {
+                self.notes_layout = None;
                 if self.state.active_book().is_some_and(|b| b.open_failed) {
                     return;
                 }
@@ -2434,6 +2555,7 @@ impl Shell {
                 }
             }
             Action::SelectWholeParagraph => {
+                self.notes_layout = None;
                 if self.word_select_editing_active {
                     if let Some(idx) = self.state.active_highlight_index {
                         if let Some((ch, para)) = self
