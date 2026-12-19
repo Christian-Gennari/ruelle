@@ -465,25 +465,89 @@ pub fn measure_tracked(font: &FontArc, text: &str, size: f32, tracking: f32) -> 
     width + tracking * count.saturating_sub(1) as f32
 }
 
+/// One scaled font reused across a whole paragraph, so wrapping adds word
+/// widths incrementally instead of re-measuring the line from its start for
+/// every word. The floating-point operations happen in the same order as
+/// `measure_text`, so line breaks and pixels stay identical.
+struct TextMeasurer<'a> {
+    font: &'a FontArc,
+    scaled: ab_glyph::PxScaleFont<&'a FontArc>,
+}
+
+impl<'a> TextMeasurer<'a> {
+    fn new(font: &'a FontArc, size: f32) -> Self {
+        Self {
+            font,
+            scaled: font.as_scaled(PxScale::from(size)),
+        }
+    }
+
+    fn width(&self, text: &str) -> f32 {
+        let mut width = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            let (next, id) = self.extend(width, prev, ch);
+            width = next;
+            prev = Some(id);
+        }
+        width
+    }
+
+    #[inline]
+    fn extend(
+        &self,
+        mut width: f32,
+        prev: Option<ab_glyph::GlyphId>,
+        ch: char,
+    ) -> (f32, ab_glyph::GlyphId) {
+        let id = self.font.glyph_id(ch);
+        if let Some(p) = prev {
+            width += self.scaled.kern(p, id);
+        }
+        width += self.scaled.h_advance(id);
+        (width, id)
+    }
+
+    fn append_width(
+        &self,
+        mut width: f32,
+        mut prev: Option<ab_glyph::GlyphId>,
+        extra: &str,
+    ) -> (f32, Option<ab_glyph::GlyphId>) {
+        for ch in extra.chars() {
+            let (next, id) = self.extend(width, prev, ch);
+            width = next;
+            prev = Some(id);
+        }
+        (width, prev)
+    }
+}
+
 /// Truncate `text` with a trailing ellipsis (`…`) if its measured pixel width
 /// exceeds `max_width`.
 pub fn truncate_to_width(font: &FontArc, text: &str, size: f32, max_width: f32) -> String {
     if max_width <= 0.0 {
         return String::new();
     }
-    if measure_text(font, text, size) <= max_width {
+    let measurer = TextMeasurer::new(font, size);
+    if measurer.width(text) <= max_width {
         return text.to_string();
     }
     let ellipsis = "…";
-    let ellipsis_w = measure_text(font, ellipsis, size);
+    let ellipsis_w = measurer.width(ellipsis);
     let budget = (max_width - ellipsis_w).max(0.0);
     let mut out = String::new();
+    let mut width = 0.0f32;
+    let mut prev = None;
     for ch in text.chars() {
+        let (next, id) = measurer.extend(width, prev, ch);
         out.push(ch);
-        if measure_text(font, &out, size) > budget {
+        if next > budget {
             out.pop();
             break;
         }
+        width = next;
+        prev = Some(id);
     }
     while out.ends_with(' ') {
         out.pop();
@@ -493,27 +557,47 @@ pub fn truncate_to_width(font: &FontArc, text: &str, size: f32, max_width: f32) 
 }
 
 pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<String> {
+    let measurer = TextMeasurer::new(font, size);
     let mut lines = Vec::new();
     let mut current = String::new();
+    let mut current_width = 0.0f32;
+    let mut current_prev = None;
     for word in text.split_whitespace() {
         // A word wider than the whole line (a URL, a long identifier) is
         // broken into pieces instead of running off the edge of the screen.
-        let pieces = if measure_text(font, word, size) > max_width {
-            break_long_word(font, word, size, max_width)
+        let word_width = measurer.width(word);
+        let pieces = if word_width > max_width {
+            break_long_word(&measurer, word, max_width)
         } else {
             vec![word.to_string()]
         };
         for piece in pieces {
-            let candidate = if current.is_empty() {
-                piece.clone()
+            let piece_width = if piece == word {
+                word_width
             } else {
-                format!("{current} {piece}")
+                measurer.width(&piece)
             };
-            if !current.is_empty() && measure_text(font, &candidate, size) > max_width {
+            let piece_prev = piece.chars().last().map(|c| font.glyph_id(c));
+            if current.is_empty() {
+                current.push_str(&piece);
+                current_width = piece_width;
+                current_prev = piece_prev;
+                continue;
+            }
+            let (candidate_width, candidate_prev) =
+                measurer.append_width(current_width, current_prev, " ");
+            let (candidate_width, candidate_prev) =
+                measurer.append_width(candidate_width, candidate_prev, &piece);
+            if candidate_width > max_width {
                 lines.push(std::mem::take(&mut current));
                 current.push_str(&piece);
+                current_width = piece_width;
+                current_prev = piece_prev;
             } else {
-                current = candidate;
+                current.push(' ');
+                current.push_str(&piece);
+                current_width = candidate_width;
+                current_prev = candidate_prev;
             }
         }
     }
@@ -525,17 +609,20 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
 
 /// Split one overlong word into pieces that each fit `max_width`, preferring
 /// to break after `/ - . _ ? & =` so URLs stay readable.
-fn break_long_word(font: &FontArc, word: &str, size: f32, max_width: f32) -> Vec<String> {
+fn break_long_word(measurer: &TextMeasurer<'_>, word: &str, max_width: f32) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut rest: Vec<char> = word.chars().collect();
     while !rest.is_empty() {
         let mut fit = 0;
-        let mut chunk = String::new();
+        let mut width = 0.0f32;
+        let mut prev = None;
         for (i, c) in rest.iter().enumerate() {
-            chunk.push(*c);
-            if measure_text(font, &chunk, size) > max_width {
+            let (next, id) = measurer.extend(width, prev, *c);
+            if next > max_width {
                 break;
             }
+            width = next;
+            prev = Some(id);
             fit = i + 1;
         }
         if fit == rest.len() {
