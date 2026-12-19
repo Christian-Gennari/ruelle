@@ -609,7 +609,9 @@ impl Paginator {
         typo: &TypographySettings,
         layout: Option<Layout<'_>>,
     ) -> Vec<RenderedPage> {
-        let max_w = viewport_w.saturating_sub(typo.margin_px * 2).max(200) as f32;
+        let max_w = viewport_w
+            .saturating_sub(typo.margin_px.saturating_mul(2))
+            .max(200) as f32;
         let line_h = (typo.font_size_px * typo.line_height).max(1.0);
         let frame = layout.map(|l| l.frame).unwrap_or_else(|| {
             let vertical_chrome = ((viewport_h as f32) * 0.18).clamp(180.0, 270.0);
