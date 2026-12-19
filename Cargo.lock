@@ -1356,6 +1356,7 @@ name = "ruelle-sim"
 version = "0.3.4"
 dependencies = [
  "libc",
+ "lopdf",
  "png 0.17.16",
  "ruelle-core",
  "ruelle-platform",

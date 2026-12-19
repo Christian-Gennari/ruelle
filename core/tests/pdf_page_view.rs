@@ -206,20 +206,26 @@ fn pdf_page_renders_text_and_crops_odd_even_margins_with_outlier() {
     let path = dir.path().join("margins.pdf");
     // Odd pages have text from x=60..400, even from x=170..500; page 5 is an
     // outlier extending further left. All should stay un-cut.
+    let words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
     let pages: Vec<Vec<(f32, f32, String)>> = (0..6)
         .map(|i| {
-            let (x0, x1) = if i % 2 == 0 {
+            let (mut x0, x1) = if i % 2 == 0 {
                 (60.0, 420.0)
             } else {
                 (170.0, 510.0)
             };
-            let x0 = if i == 4 { 25.0 } else { x0 };
             let mut lines = Vec::new();
             for line in 0..8 {
+                if i == 4 && line == 5 {
+                    x0 = 25.0;
+                }
                 lines.push((
                     x0,
                     (760 - line * 30) as f32,
-                    "Margin sample line of readable text on this PDF page".to_string(),
+                    format!(
+                        "{} margin sample line {} of readable text on this PDF page",
+                        words[i], line
+                    ),
                 ));
             }
             let _ = x1;
@@ -237,15 +243,32 @@ fn pdf_page_renders_text_and_crops_odd_even_margins_with_outlier() {
         "odd/even boxes differ: {odd:?} vs {even:?}"
     );
     assert!(odd.x0 > 0.0 && odd.x1 < 1.0);
-    // Outlier page expanded the odd box (never cut content).
-    assert!(odd.x0 <= 25.0 / 595.0 + 0.03, "odd box {odd:?}");
-    // Render page and check ink is visible and no error.
+    // Render normal page and check ink is visible and no error.
     let key = pdf.key_for(0, 0, 1072, 1448, PdfZoom::FitPage);
     pdf.request_page(0, 0, 1072, 1448, PdfZoom::FitPage);
     let page = wait_page(&pdf, key).expect("page rendered");
     assert_eq!(page.width, 1072);
     assert_eq!(page.height, 1448);
     assert!(page.pixels.iter().any(|&v| v < 128));
+
+    // Outlier page 4 (unsampled) extends left of the odd crop box. It must
+    // render with the larger box, not clip its left edge.
+    let k4 = pdf.key_for(4, 0, 1072, 1448, PdfZoom::FitPage);
+    pdf.request_page(4, 0, 1072, 1448, PdfZoom::FitPage);
+    let p4 = wait_page(&pdf, k4).expect("outlier rendered");
+    let mut left = p4.width;
+    for y in 0..p4.height {
+        for x in 0..left {
+            if p4.pixels[(y * p4.width + x) as usize] < 128 {
+                left = x;
+                break;
+            }
+        }
+    }
+    assert!(
+        left > 20 && left < 120,
+        "outlier content was clipped or missing (leftmost ink at {left})"
+    );
 }
 
 #[test]
@@ -486,6 +509,7 @@ fn pdf_choice_is_kept_per_book_and_no_text_pdf_hides_text() {
     state.open_book(0);
     assert!(state.books[0].pdf_has_text());
     assert!(state.set_pdf_view_mode(PdfViewMode::Text));
+    assert!(state.set_pdf_zoom(PdfZoom::FitWidth));
     state.open_book(1);
     assert!(!state.books[1].pdf_has_text());
     assert!(!state.set_pdf_view_mode(PdfViewMode::Text));
@@ -494,9 +518,11 @@ fn pdf_choice_is_kept_per_book_and_no_text_pdf_hides_text() {
     let i1 = reopened.books.iter().position(|b| b.id == "b1").unwrap();
     reopened.open_book(i1);
     assert_eq!(reopened.books[i1].pdf_view_mode, PdfViewMode::Text);
+    assert_eq!(reopened.books[i1].pdf_zoom, PdfZoom::FitWidth);
     let i2 = reopened.books.iter().position(|b| b.id == "b2").unwrap();
     reopened.open_book(i2);
     assert_eq!(reopened.books[i2].pdf_view_mode, PdfViewMode::Page);
+    assert_eq!(reopened.books[i2].pdf_zoom, PdfZoom::FitPage);
 }
 
 #[test]
@@ -780,4 +806,35 @@ fn headings_start_new_text_chapters_and_screens_break_only_there() {
         }
     }
     assert_eq!(seen_ch, vec![0, 1], "only chapters start new screens");
+}
+
+/// `cargo test --release -p ruelle-core --test pdf_page_view bench_large_colour_scan -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_large_colour_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large-scan.pdf");
+    let jpeg = jpeg_rgb(3600, 4800, |x, y| {
+        if (240..3300).contains(&x) && (300..4500).contains(&y) && ((x / 36 + y / 36) % 5 == 0) {
+            [55, 50, 40]
+        } else {
+            [232, 220, 170]
+        }
+    });
+    image_page_pdf(&path, &jpeg, 3600, 4800);
+    let t = Instant::now();
+    let pdf = PdfBook::open(&path).unwrap();
+    let open_ms = t.elapsed().as_millis();
+    let key = pdf.key_for(0, 0, 1072, 1448, PdfZoom::FitPage);
+    let t = Instant::now();
+    pdf.request_page(0, 0, 1072, 1448, PdfZoom::FitPage);
+    let page = wait_page(&pdf, key).expect("large scan rendered");
+    let page_ms = t.elapsed().as_millis();
+    let _ = page;
+    let peak = std::fs::read_to_string("/proc/self/status")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:").map(|v| v.trim().to_string()))
+        .unwrap_or_default();
+    println!("large colour scan 3600x4800: open={open_ms} ms page={page_ms} ms peak={peak}");
 }

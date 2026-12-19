@@ -3505,9 +3505,17 @@ impl Shell {
         );
         let opt_s = m.sp(31.0);
         let base = mid + opt_s * 0.34;
-        let mut x = control_x;
-        for (name, active, action) in choices {
+        let control_right = control_x + control_w;
+        let half_w = control_w / 2.0;
+        for (i, (name, active, action)) in choices.iter().enumerate() {
             let tw = measure_text(&self.fonts.serif, name, opt_s);
+            let x = if choices.len() == 1 {
+                control_x
+            } else if i == 0 {
+                control_x
+            } else {
+                control_right - tw
+            };
             draw_text(
                 pixmap,
                 &self.fonts.serif,
@@ -3520,20 +3528,20 @@ impl Shell {
             if *active {
                 fill_circle(
                     pixmap,
-                    x + tw + m.px(10.0),
-                    base - m.px(8.0),
+                    x + tw / 2.0,
+                    mid + m.px(30.0),
                     m.px(5.0),
                     ink::ink(),
                 );
             }
-            let hit_w = (tw + m.px(24.0) + if *active { m.px(24.0) } else { 0.0 })
-                .max(m.px(TAP_H))
-                .min(control_w);
-            self.register_hit(x - m.px(8.0), row_y, hit_w, row_h, action.clone());
-            x += hit_w + m.px(20.0);
-            if x > control_x + control_w {
-                break;
-            }
+            let (hit_x, hit_w) = if choices.len() == 1 {
+                (control_x, control_w)
+            } else if i == 0 {
+                (control_x, half_w)
+            } else {
+                (control_x + half_w, control_w - half_w)
+            };
+            self.register_hit(hit_x, row_y, hit_w, row_h, action.clone());
         }
     }
 

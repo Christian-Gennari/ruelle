@@ -1271,6 +1271,8 @@ struct RenderPlan {
     /// Content part height before centering (used for viewport composition).
     content_w: u32,
     content_h: u32,
+    at_top: bool,
+    at_bottom: bool,
 }
 
 fn plan_render(
@@ -1304,6 +1306,8 @@ fn plan_render(
                 offset_y,
                 content_w,
                 content_h,
+                at_top: true,
+                at_bottom: true,
             })
         }
         PdfZoom::FitWidth => {
@@ -1330,6 +1334,8 @@ fn plan_render(
                 offset_y: offset,
                 content_w: viewport_w,
                 content_h,
+                at_top: part == 0,
+                at_bottom: content_h_full <= viewport_h || offset >= max_offset - 0.5,
             })
         }
     }
@@ -1444,7 +1450,7 @@ fn render_page<'a>(
         key.zoom,
     )?;
     // Never cut content: if ink touches the crop border, re-render the whole page.
-    if !plan.crop.is_full() && boundary_has_ink(&pixmap) {
+    if !plan.crop.is_full() && boundary_has_ink(&pixmap, plan.at_top, plan.at_bottom, true, true) {
         if let Some(full_plan) = crop_plan(full) {
             plan = full_plan;
             pixmap = render_cropped(
@@ -1513,7 +1519,13 @@ fn render_cropped<'a>(
         .ok_or(PdfRenderError::DecodeFailed)
 }
 
-fn boundary_has_ink(pixmap: &Pixmap) -> bool {
+fn boundary_has_ink(
+    pixmap: &Pixmap,
+    check_top: bool,
+    check_bottom: bool,
+    check_left: bool,
+    check_right: bool,
+) -> bool {
     let w = pixmap.width() as u32;
     let h = pixmap.height() as u32;
     if w == 0 || h == 0 {
@@ -1524,14 +1536,32 @@ fn boundary_has_ink(pixmap: &Pixmap) -> bool {
         let i = ((y * w + x) * 4) as usize;
         luma(data[i], data[i + 1], data[i + 2]) < 225
     };
-    for x in 0..w {
-        if check(x, 0) || check(x, h - 1) {
-            return true;
+    if check_top {
+        for x in 0..w {
+            if check(x, 0) {
+                return true;
+            }
         }
     }
-    for y in 0..h {
-        if check(0, y) || check(w - 1, y) {
-            return true;
+    if check_bottom {
+        for x in 0..w {
+            if check(x, h - 1) {
+                return true;
+            }
+        }
+    }
+    if check_left {
+        for y in 0..h {
+            if check(0, y) {
+                return true;
+            }
+        }
+    }
+    if check_right {
+        for y in 0..h {
+            if check(w - 1, y) {
+                return true;
+            }
         }
     }
     false
@@ -1608,10 +1638,20 @@ fn run_render_worker(pdf: Pdf, shared: Arc<PdfShared>, crops: [PdfCropBox; 2]) {
         } else {
             crops[1]
         };
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut panicked = false;
+        let result = match catch_unwind(AssertUnwindSafe(|| {
             render_page(&pdf, &mut cache, &settings, &render_settings, job.key, crop)
-        }))
-        .unwrap_or(Err(PdfRenderError::Panicked));
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                panicked = true;
+                Err(PdfRenderError::Panicked)
+            }
+        };
+        if panicked {
+            // Do not reuse a cache that a panic may have left half-updated.
+            cache = RenderCache::new();
+        }
 
         let Ok(mut state) = shared.state.lock() else {
             return;
