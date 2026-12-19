@@ -2062,19 +2062,33 @@ impl AppState {
         if let Some(existing) = self.topics.iter().find(|t| t.normalized_name == norm) {
             return existing.id.clone();
         }
-        let stored = self
-            .store
-            .ensure_topic(name, kind_id.as_deref(), None)
-            .expect("ensure_topic sqlite");
-        let id = stored.topic_id.clone();
-        self.topics.push(Topic {
-            id: stored.topic_id,
-            name: stored.name,
-            normalized_name: stored.normalized_name,
-            kind_id: stored.kind_id,
-            description: stored.description,
-        });
-        id
+        match self.store.ensure_topic(name, kind_id.as_deref(), None) {
+            Ok(stored) => {
+                let id = stored.topic_id.clone();
+                self.topics.push(Topic {
+                    id: stored.topic_id,
+                    name: stored.name,
+                    normalized_name: stored.normalized_name,
+                    kind_id: stored.kind_id,
+                    description: stored.description,
+                });
+                id
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Topic not saved: {e}"));
+                // The store could not be written (locked, read-only or full).
+                // Keep the reader usable with an in-memory topic.
+                let id = Uuid::now_v7().to_string();
+                self.topics.push(Topic {
+                    id: id.clone(),
+                    name: name.trim().to_string(),
+                    normalized_name: norm,
+                    kind_id,
+                    description: None,
+                });
+                id
+            }
+        }
     }
 
     /// Add a highlight with optional margin note; durably persists to SQLite WAL
@@ -2147,30 +2161,38 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .unwrap_or(selected_text);
 
-        let stored = self
-            .store
-            .create_annotation(NewAnnotation {
-                book_id: book_id.clone(),
-                kind: NoteKind::Note,
-                selected_text: Some(final_selected.clone()),
-                content: note.clone(),
-                highlight_colour: colour,
-                cfi_range: anchor.as_ref().and_then(|a| a.cfi_range.clone()),
-                source_anchor_kind: anchor
-                    .as_ref()
-                    .map(|a| a.source_anchor_kind)
-                    .unwrap_or(SourceAnchorKind::EpubCfi),
-                source_anchor_value: anchor.as_ref().and_then(|a| a.source_anchor_value.clone()),
-                context_before: anchor.as_ref().and_then(|a| a.context_before.clone()),
-                context_after: anchor.as_ref().and_then(|a| a.context_after.clone()),
-                passage_title: None,
-                passage_end: None,
-                topic_ids: topic_ids.clone(),
-            })
-            .expect("persist annotation");
+        let stored = self.store.create_annotation(NewAnnotation {
+            book_id: book_id.clone(),
+            kind: NoteKind::Note,
+            selected_text: Some(final_selected.clone()),
+            content: note.clone(),
+            highlight_colour: colour,
+            cfi_range: anchor.as_ref().and_then(|a| a.cfi_range.clone()),
+            source_anchor_kind: anchor
+                .as_ref()
+                .map(|a| a.source_anchor_kind)
+                .unwrap_or(SourceAnchorKind::EpubCfi),
+            source_anchor_value: anchor.as_ref().and_then(|a| a.source_anchor_value.clone()),
+            context_before: anchor.as_ref().and_then(|a| a.context_before.clone()),
+            context_after: anchor.as_ref().and_then(|a| a.context_after.clone()),
+            passage_title: None,
+            passage_end: None,
+            topic_ids: topic_ids.clone(),
+        });
+        let (id, cfi_range, stored_topic_ids) = match stored {
+            Ok(stored) => (stored.note_id, stored.cfi_range, stored.topic_ids),
+            Err(e) => {
+                self.status_banner = Some(format!("Highlight not saved: {e}"));
+                (
+                    Uuid::now_v7().to_string(),
+                    anchor.as_ref().and_then(|a| a.cfi_range.clone()),
+                    topic_ids,
+                )
+            }
+        };
 
         self.highlights.push(Highlight {
-            id: stored.note_id,
+            id,
             book_id,
             chapter_index,
             paragraph_index,
@@ -2179,8 +2201,8 @@ impl AppState {
             selected_text: final_selected,
             note,
             colour,
-            cfi_range: stored.cfi_range,
-            topic_ids: stored.topic_ids,
+            cfi_range,
+            topic_ids: stored_topic_ids,
             synced: false,
         });
         let idx = self.highlights.len() - 1;
@@ -2411,8 +2433,7 @@ impl AppState {
         self.books
             .iter()
             .filter(|b| b.is_downloaded())
-            .map(|b| b.file_size)
-            .sum()
+            .fold(0u64, |total, b| total.saturating_add(b.file_size))
     }
 
     pub fn storage_probe_path(&self) -> std::path::PathBuf {

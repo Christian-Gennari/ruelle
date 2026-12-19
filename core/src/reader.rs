@@ -18,6 +18,7 @@ pub enum ReaderError {
     Xml(String),
     Pdf(String),
     UnsupportedFormat(String),
+    Limit(String),
 }
 
 impl std::fmt::Display for ReaderError {
@@ -28,6 +29,7 @@ impl std::fmt::Display for ReaderError {
             Self::Xml(e) => write!(f, "epub xml error: {e}"),
             Self::Pdf(e) => write!(f, "pdf error: {e}"),
             Self::UnsupportedFormat(ext) => write!(f, "unsupported format: {ext}"),
+            Self::Limit(msg) => write!(f, "epub entry too large: {msg}"),
         }
     }
 }
@@ -286,8 +288,10 @@ impl BookDocument {
         let (file_sha256, file_size) = hash_file(&path)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
+        let mut text_budget = MAX_EPUB_TEXT_BYTES;
 
-        let container_xml = read_zip_string(&mut archive, "META-INF/container.xml")?;
+        let container_xml =
+            read_zip_string_with_budget(&mut archive, "META-INF/container.xml", &mut text_budget)?;
         let opf_path = parse_container_rootfile(&container_xml)
             .ok_or_else(|| ReaderError::Xml("missing rootfile in container.xml".into()))?;
         let opf_dir = Path::new(&opf_path)
@@ -295,13 +299,15 @@ impl BookDocument {
             .map(Path::to_path_buf)
             .unwrap_or_default();
 
-        let opf_xml = read_zip_string(&mut archive, &opf_path)?;
+        let opf_xml = read_zip_string_with_budget(&mut archive, &opf_path, &mut text_budget)?;
         let opf = parse_opf(&opf_xml)?;
 
         let mut toc_labels: HashMap<String, String> = HashMap::new();
         if let Some(ncx_href) = opf.ncx_href.as_ref() {
             let ncx_full = join_zip_path(&opf_dir, ncx_href);
-            if let Ok(ncx_xml) = read_zip_string(&mut archive, &ncx_full) {
+            if let Ok(ncx_xml) =
+                read_zip_string_with_budget(&mut archive, &ncx_full, &mut text_budget)
+            {
                 for (src, label) in parse_ncx_nav_points(&ncx_xml) {
                     let clean_src = src.split('#').next().unwrap_or(&src).to_string();
                     toc_labels.entry(clean_src).or_insert(label);
@@ -316,9 +322,12 @@ impl BookDocument {
                 continue;
             };
             let full_href = join_zip_path(&opf_dir, href);
-            let Ok(xhtml) = read_zip_string(&mut archive, &full_href) else {
-                continue;
-            };
+            let xhtml =
+                match read_zip_string_with_budget(&mut archive, &full_href, &mut text_budget) {
+                    Ok(xhtml) => xhtml,
+                    Err(ReaderError::Limit(msg)) => return Err(ReaderError::Limit(msg)),
+                    Err(_) => continue,
+                };
             let (heading, paragraphs) = extract_xhtml_paragraphs(&xhtml);
             if paragraphs.is_empty() {
                 continue;
@@ -600,7 +609,9 @@ impl Paginator {
         typo: &TypographySettings,
         layout: Option<Layout<'_>>,
     ) -> Vec<RenderedPage> {
-        let max_w = viewport_w.saturating_sub(typo.margin_px * 2).max(200) as f32;
+        let max_w = viewport_w
+            .saturating_sub(typo.margin_px.saturating_mul(2))
+            .max(200) as f32;
         let line_h = (typo.font_size_px * typo.line_height).max(1.0);
         let frame = layout.map(|l| l.frame).unwrap_or_else(|| {
             let vertical_chrome = ((viewport_h as f32) * 0.18).clamp(180.0, 270.0);
@@ -949,30 +960,30 @@ fn build_excerpt(para: &str, orig_start: usize, orig_end: usize) -> (String, Str
     const BEFORE_CHARS: usize = 42;
     const AFTER_CHARS: usize = 72;
 
-    let before_chars: Vec<(usize, char)> = before_slice.char_indices().collect();
-    let before = if before_chars.len() > BEFORE_CHARS {
-        let cut_idx = before_chars[before_chars.len() - BEFORE_CHARS].0;
-        let tail = &before_slice[cut_idx..];
-        let trimmed = tail
-            .find(char::is_whitespace)
-            .map(|sp| tail[sp..].trim_start())
-            .unwrap_or(tail);
-        format!("…{trimmed}")
-    } else {
-        before_slice.to_string()
+    // Take only the last BEFORE_CHARS without scanning the whole prefix: a
+    // single long paragraph can be megabytes and is searched hit by hit.
+    let before = match before_slice.char_indices().rev().nth(BEFORE_CHARS - 1) {
+        Some((cut_idx, _)) if cut_idx > 0 => {
+            let tail = &before_slice[cut_idx..];
+            let trimmed = tail
+                .find(char::is_whitespace)
+                .map(|sp| tail[sp..].trim_start())
+                .unwrap_or(tail);
+            format!("…{trimmed}")
+        }
+        _ => before_slice.to_string(),
     };
 
-    let after_chars: Vec<(usize, char)> = after_slice.char_indices().collect();
-    let after = if after_chars.len() > AFTER_CHARS {
-        let cut_idx = after_chars[AFTER_CHARS].0;
-        let head = &after_slice[..cut_idx];
-        let trimmed = head
-            .rfind(char::is_whitespace)
-            .map(|sp| head[..sp].trim_end())
-            .unwrap_or(head);
-        format!("{trimmed}…")
-    } else {
-        after_slice.to_string()
+    let after = match after_slice.char_indices().nth(AFTER_CHARS) {
+        Some((cut_idx, _)) => {
+            let head = &after_slice[..cut_idx];
+            let trimmed = head
+                .rfind(char::is_whitespace)
+                .map(|sp| head[..sp].trim_end())
+                .unwrap_or(head);
+            format!("{trimmed}…")
+        }
+        None => after_slice.to_string(),
     };
 
     (before, matched, after)
@@ -1031,11 +1042,36 @@ pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<(String, u64)> {
     Ok((hex, total))
 }
 
+const MAX_EPUB_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_zip_string<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Result<String> {
+    let mut budget = MAX_ZIP_TEXT_BYTES;
+    read_zip_string_with_budget(archive, name, &mut budget)
+}
+
+fn read_zip_string_with_budget<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+    budget: &mut u64,
+) -> Result<String> {
     let normalized = name.trim_start_matches('/');
     let mut entry = archive.by_name(normalized)?;
+    let limit = (*budget).min(MAX_ZIP_TEXT_BYTES);
+    if entry.size() > limit {
+        return Err(ReaderError::Limit(format!(
+            "'{name}' is {} bytes, over the {limit} byte limit",
+            entry.size()
+        )));
+    }
     let mut out = String::new();
-    entry.read_to_string(&mut out)?;
+    let read = entry.by_ref().take(limit + 1).read_to_string(&mut out)?;
+    if read as u64 > limit {
+        return Err(ReaderError::Limit(format!(
+            "'{name}' exceeds the {limit} byte limit"
+        )));
+    }
+    *budget = budget.saturating_sub(read as u64);
     Ok(out)
 }
 
@@ -1448,7 +1484,13 @@ fn text_of(t: &quick_xml::events::BytesText<'_>) -> Option<String> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let end = after.find(';').filter(|&e| e > 0 && e <= 32);
+        // Entity names are at most 32 bytes; do not scan the whole rest of a
+        // long text node for a semicolon on every stray '&'.
+        let end = after
+            .bytes()
+            .take(33)
+            .position(|b| b == b';')
+            .filter(|&e| e > 0 && e <= 32);
         let resolved = end.and_then(|e| {
             let name = &after[..e];
             let decoded = if let Some(num) = name.strip_prefix('#') {
