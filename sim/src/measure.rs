@@ -695,8 +695,20 @@ fn peak_hwm_kb() -> u64 {
         .unwrap_or(0)
 }
 
+fn thread_cpu_time() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid timespec pointer for clock_gettime.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts);
+    }
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
 struct Rows {
-    rows: Vec<(String, f64, u64)>,
+    rows: Vec<(String, f64, f64, u64)>,
 }
 
 impl Rows {
@@ -704,18 +716,22 @@ impl Rows {
         Self { rows: Vec::new() }
     }
 
-    fn record(&mut self, name: &str, elapsed: Duration) {
+    fn record(&mut self, name: &str, wall: Duration, cpu: Duration) {
         self.rows.push((
             name.to_string(),
-            elapsed.as_secs_f64() * 1000.0,
+            cpu.as_secs_f64() * 1000.0,
+            wall.as_secs_f64() * 1000.0,
             peak_hwm_kb(),
         ));
     }
 
     fn timed(&mut self, name: &str, f: impl FnOnce()) {
-        let start = Instant::now();
+        let cpu_start = thread_cpu_time();
+        let wall_start = Instant::now();
         f();
-        self.record(name, start.elapsed());
+        let wall = wall_start.elapsed();
+        let cpu = thread_cpu_time().saturating_sub(cpu_start);
+        self.record(name, wall, cpu);
     }
 }
 
@@ -730,12 +746,17 @@ fn measure(profile: &DeviceProfile, data_dir: &Path) -> Result<(), String> {
     let mut display = BenchDisplay::new(*profile);
     let mut rows = Rows::new();
 
+    let cpu_start = thread_cpu_time();
     let start = Instant::now();
     let state = AppState::open(&run_db, spec.width, spec.height).map_err(|e| e.to_string())?;
     let fonts = FontPack::load_default()?;
     let mut shell = Shell::new(state, fonts);
     shell.render(&mut display, RefreshMode::Full);
-    rows.record("start_to_first_library_frame", start.elapsed());
+    rows.record(
+        "start_to_first_library_frame",
+        start.elapsed(),
+        thread_cpu_time().saturating_sub(cpu_start),
+    );
 
     rows.timed("next_library_page", || {
         shell.apply_action(Action::LibraryNextPage, &mut display);
@@ -843,9 +864,12 @@ fn measure(profile: &DeviceProfile, data_dir: &Path) -> Result<(), String> {
         profile.slug(),
         marker.trim().replace('\n', ", ")
     );
-    println!("{:<34} {:>10}  {:>10}", "action", "ms", "VmHWM kB");
-    for (name, ms, hwm) in &rows.rows {
-        println!("{name:<34} {ms:>10.2}  {hwm:>10}");
+    println!(
+        "{:<34} {:>10}  {:>10}  {:>10}",
+        "action", "cpu ms", "wall ms", "VmHWM kB"
+    );
+    for (name, cpu_ms, wall_ms, hwm) in &rows.rows {
+        println!("{name:<34} {cpu_ms:>10.2}  {wall_ms:>10.2}  {hwm:>10}");
     }
     let peak = peak_hwm_kb();
     println!("PEAK_VMHWM_KB {peak}");
