@@ -882,6 +882,7 @@ impl AppState {
         let edition_choices = store
             .get_kv(EDITION_CHOICES_KEY)?
             .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+            .unwrap_or_default();
         let display_tab = store
             .get_kv("display_tab")?
             .as_deref()
@@ -3780,6 +3781,8 @@ mod tests {
             }),
         );
         let mut book = Book {
+            work_id: None,
+            has_file: true,
             id: "b-old".into(),
             title: "T".into(),
             author: "A".into(),

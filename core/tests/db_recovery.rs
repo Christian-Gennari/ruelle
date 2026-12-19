@@ -88,3 +88,37 @@ fn shell_and_daemon_recovering_together_move_the_damaged_file_once() {
         }
     }
 }
+
+#[test]
+fn shell_and_daemon_can_upgrade_an_old_database_together() {
+    for _ in 0..10 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        drop(RuelleStore::open(&db).unwrap());
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE books DROP COLUMN work_id;
+                 ALTER TABLE books DROP COLUMN has_file;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let (db, start) = (&db, &start);
+                s.spawn(move || {
+                    start.wait();
+                    let store = RuelleStore::open(db).unwrap();
+                    store.set_kv(&format!("k{i}"), "1").unwrap();
+                });
+            }
+        });
+        let store = RuelleStore::open(&db).unwrap();
+        for i in 0..4 {
+            assert_eq!(store.get_kv(&format!("k{i}")).unwrap(), Some("1".into()));
+        }
+        assert!(backup_files(dir.path(), "ruelle.db").is_empty());
+    }
+}
