@@ -20,7 +20,7 @@ fn invalid_entities_without_semicolons_open_in_linear_time() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("amp.epub");
     let mut chapter = b"<html><body><p>".to_vec();
-    chapter.extend(std::iter::repeat(b'&').take(300_000));
+    chapter.extend(std::iter::repeat_n(b'&', 300_000));
     chapter.extend_from_slice(b" &amp; ok</p></body></html>");
     write_epub(&path, &chapter);
 

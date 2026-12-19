@@ -119,18 +119,15 @@ fn read_only_database_file_opens_only_when_writable_or_errors_cleanly() {
     std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
     // A read-only store must never panic; it either opens read-only or reports
     // a normal error.
-    match opened {
-        Ok(mut state) => {
-            // If it opened, writing must also fail gracefully, not panic.
-            state.add_highlight(
-                "b1".into(),
-                (0, 0),
-                "quote".into(),
-                "note".into(),
-                HighlightColour::Sage,
-                vec![],
-            );
-        }
-        Err(_) => {}
+    if let Ok(mut state) = opened {
+        // If it opened, writing must also fail gracefully, not panic.
+        state.add_highlight(
+            "b1".into(),
+            (0, 0),
+            "quote".into(),
+            "note".into(),
+            HighlightColour::Sage,
+            vec![],
+        );
     }
 }

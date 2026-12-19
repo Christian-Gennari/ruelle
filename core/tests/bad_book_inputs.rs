@@ -4,6 +4,8 @@ use ruelle_core::{AppState, Screen};
 use std::io::Write;
 use std::path::Path;
 
+type ZipFiles<'a> = Vec<(&'a str, &'a [u8])>;
+
 fn write_zip(path: &Path, files: &[(&str, &[u8])]) {
     let file = std::fs::File::create(path).unwrap();
     let mut z = zip::ZipWriter::new(file);
@@ -99,7 +101,7 @@ fn broken_epub_inputs_give_the_error_page_without_panicking() {
 #[test]
 fn missing_or_invalid_epub_container_opf_and_ncx_do_not_panic() {
     let dir = tempfile::tempdir().unwrap();
-    let bad: Vec<(&str, Vec<(&str, &[u8])>)> = vec![
+    let bad: Vec<(&str, ZipFiles<'_>)> = vec![
         (
             "no_rootfile.epub",
             vec![("META-INF/container.xml", b"<container><rootfiles></rootfiles></container>")],
