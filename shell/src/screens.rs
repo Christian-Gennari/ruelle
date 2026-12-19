@@ -485,11 +485,6 @@ impl Shell {
             self.content_bottom(m, h, true)
         };
 
-        if self.state.library_entries().is_empty() {
-            self.draw_library_empty(pixmap, m, y, bottom, is_color);
-            return;
-        }
-
         // Inline search bar (#83): opens with keyboard, updates results as you type.
         if search_open {
             let row_h = m.px(TAP_H);
@@ -621,6 +616,14 @@ impl Shell {
                 ink::ink(),
             );
             y += row_h;
+        }
+
+        if self.state.library_entries().is_empty() {
+            self.draw_library_empty(pixmap, m, y, bottom, is_color);
+            if show_keyboard {
+                self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+            }
+            return;
         }
 
         // Continue reading: the open work, else the first work in progress.
