@@ -2461,7 +2461,6 @@ impl AppState {
                 self.books[idx].saved_progress = prog.clone();
                 let b = &mut self.books[idx];
                 b.place_at_saved_progress(prog.as_ref());
-                return;
             }
             Ok(pdf) => {
                 let page_count = pdf.page_count;
@@ -2799,8 +2798,8 @@ impl AppState {
     pub fn poll_background(&mut self) -> bool {
         let mut changed = false;
         let mut results = Vec::new();
-        for i in 0..self.books.len() {
-            if let Some(pdf) = self.books[i].pdf.as_ref() {
+        for (i, book) in self.books.iter().enumerate() {
+            if let Some(pdf) = book.pdf.as_ref() {
                 if let Some(res) = pdf.take_text_result() {
                     results.push((i, res));
                 }

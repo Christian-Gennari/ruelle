@@ -604,7 +604,7 @@ fn opening_a_pdf_does_not_extract_text_until_needed() {
     assert!(state.book_search_results.hits.is_empty());
     assert!(pdf.text_requested());
     let wait = Instant::now();
-    while state.books[0].pdf_text_loaded == false {
+    while !state.books[0].pdf_text_loaded {
         state.poll_background();
         if wait.elapsed() > Duration::from_secs(20) {
             panic!("background text extraction timed out");

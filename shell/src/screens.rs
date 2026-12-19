@@ -3509,9 +3509,7 @@ impl Shell {
         let half_w = control_w / 2.0;
         for (i, (name, active, action)) in choices.iter().enumerate() {
             let tw = measure_text(&self.fonts.serif, name, opt_s);
-            let x = if choices.len() == 1 {
-                control_x
-            } else if i == 0 {
+            let x = if i == 0 || choices.len() == 1 {
                 control_x
             } else {
                 control_right - tw

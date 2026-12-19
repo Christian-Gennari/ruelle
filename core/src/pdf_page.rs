@@ -406,7 +406,7 @@ impl PdfBook {
 
     pub fn crop_for_page(&self, page_index: usize) -> PdfCropBox {
         // Odd 1-based pages are even 0-based indices.
-        if page_index % 2 == 0 {
+        if page_index.is_multiple_of(2) {
             self.crops[0]
         } else {
             self.crops[1]
@@ -1179,12 +1179,12 @@ fn decode_jpeg_scaled(
     use zune_jpeg::JpegDecoder;
 
     let scale = choose_jpeg_scale(img_w, img_h, needed_w, needed_h);
-    let mut options = DecoderOptions::default()
+    let options = DecoderOptions::default()
         .set_max_width(MAX_IMAGE_SIDE as usize)
         .set_max_height(MAX_IMAGE_SIDE as usize)
         .jpeg_set_scale(scale)
         .jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options.clone());
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     if decoder.decode_headers().is_err() {
         return Err(PdfRenderError::DecodeFailed);
     }
@@ -1201,8 +1201,6 @@ fn decode_jpeg_scaled(
     if (out_w as u64).saturating_mul(out_h as u64) > 16_000_000 {
         return Err(PdfRenderError::TooLarge);
     }
-    options = options.jpeg_set_out_colorspace(ColorSpace::RGB);
-    decoder.set_options(options);
     let pixels = decoder.decode().map_err(|_| PdfRenderError::DecodeFailed)?;
     let expected = out_w.saturating_mul(out_h).saturating_mul(3);
     if pixels.len() < expected {
@@ -1386,11 +1384,7 @@ fn render_page<'a>(
             let plan = initial_plan;
             // Needed pixels in content space (large enough for a crisp render).
             let needed_w = plan.content_w.max(1);
-            let needed_h = if key.zoom == PdfZoom::FitWidth {
-                plan.content_h.max(1)
-            } else {
-                plan.content_h.max(1)
-            };
+            let needed_h = plan.content_h.max(1);
             match decode_jpeg_scaled(jpeg, info.width, info.height, needed_w, needed_h) {
                 Ok((sw, sh, pixels, _)) => {
                     let mut rgba =
@@ -1633,7 +1627,7 @@ fn run_render_worker(pdf: Pdf, shared: Arc<PdfShared>, crops: [PdfCropBox; 2]) {
                 continue;
             }
         }
-        let crop = if job.key.page % 2 == 0 {
+        let crop = if job.key.page.is_multiple_of(2) {
             crops[0]
         } else {
             crops[1]
