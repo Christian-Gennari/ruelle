@@ -12,7 +12,7 @@ use ruelle_protocol::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -185,10 +185,38 @@ impl RuelleStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(&path_buf)?;
+        match Self::open_at(&path_buf) {
+            Ok(store) => Ok(store),
+            Err(err) if is_database_corruption(&err) => {
+                preserve_damaged_database(&path_buf)?;
+                Self::open_at(&path_buf)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_at(path: &Path) -> Result<Self> {
+        let existing_nonempty = match std::fs::metadata(path) {
+            Ok(meta) => meta.is_file() && meta.len() > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if existing_nonempty && !has_sqlite_header(path)? {
+            return Err(StoreError::Integrity(format!(
+                "{} is not a SQLite database",
+                path.display()
+            )));
+        }
+        let conn = Connection::open(path)?;
+        if existing_nonempty {
+            let status: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            if !status.eq_ignore_ascii_case("ok") {
+                return Err(StoreError::Integrity(status));
+            }
+        }
         let store = Self {
             conn,
-            path: Some(path_buf),
+            path: Some(path.to_path_buf()),
         };
         store.configure_and_migrate()?;
         Ok(store)
@@ -1394,6 +1422,75 @@ impl RuelleStore {
         }
         Ok(md)
     }
+}
+
+fn has_sqlite_header(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    let mut file = std::fs::File::open(path)?;
+    let mut read = 0usize;
+    while read < header.len() {
+        let n = file.read(&mut header[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    Ok(read == header.len() && &header == b"SQLite format 3\0")
+}
+
+fn is_database_corruption(err: &StoreError) -> bool {
+    match err {
+        StoreError::Integrity(_) => true,
+        StoreError::Sql(rusqlite::Error::SqliteFailure(e, _)) => matches!(
+            e.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+/// Move a damaged database (and its WAL sidecars) next to the new one so no
+/// user data is ever deleted. SQLite can still inspect the backup if needed.
+fn preserve_damaged_database(path: &Path) -> Result<()> {
+    let mut attempt = 0usize;
+    let backup = loop {
+        let mut candidate = path.as_os_str().to_os_string();
+        if attempt == 0 {
+            candidate.push(".corrupt");
+        } else {
+            candidate.push(format!(".corrupt.{attempt}"));
+        }
+        let candidate = PathBuf::from(candidate);
+        let mut sidecar = candidate.as_os_str().to_os_string();
+        sidecar.push("-wal");
+        if !candidate.exists() && !Path::new(&sidecar).exists() {
+            break candidate;
+        }
+        attempt += 1;
+        if attempt > 1000 {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "cannot choose a backup name for the damaged database",
+            )));
+        }
+    };
+    std::fs::rename(path, &backup)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut src = path.as_os_str().to_os_string();
+        src.push(suffix);
+        let src = PathBuf::from(src);
+        if src.exists() {
+            let mut dst = backup.as_os_str().to_os_string();
+            dst.push(suffix);
+            match std::fs::rename(&src, PathBuf::from(dst)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn now_rfc3339() -> String {
