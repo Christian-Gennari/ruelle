@@ -45,6 +45,17 @@ pub enum Screen {
     Wifi,
 }
 
+impl Screen {
+    /// True while a book is open, also behind its search, topic and note
+    /// screens.
+    pub fn in_book(self) -> bool {
+        matches!(
+            self,
+            Self::Reader | Self::BookSearch | Self::TopicPicker | Self::NoteComposer
+        )
+    }
+}
+
 /// In-app Ruelle update state shown in Settings (#89).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateState {
@@ -2847,7 +2858,7 @@ impl AppState {
             }
         }
         if idx == self.active_book_index {
-            self.persist_active_progress();
+            self.persist_open_book();
         }
         let loaded_book = self.books.get(idx);
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
@@ -3153,6 +3164,14 @@ impl AppState {
         let _ = self.store.accept_remote_progress(&book.id);
         self.request_active_pdf_page();
         true
+    }
+
+    /// Saves the position after a reflow. Outside the reader this must not
+    /// run: a position read on another device would lose to this one.
+    fn persist_open_book(&mut self) {
+        if self.screen.in_book() {
+            self.persist_active_progress();
+        }
     }
 
     fn persist_active_progress(&mut self) {
@@ -3980,7 +3999,7 @@ impl AppState {
         f(&mut self.typography);
         self.persist_typography();
         self.repaginate_all();
-        self.persist_active_progress();
+        self.persist_open_book();
     }
 
     /// Typography change that also changes the renderer's page frame (font
@@ -3995,7 +4014,7 @@ impl AppState {
         self.page_frame = Some(frame(&self.typography));
         self.persist_typography();
         self.repaginate_all();
-        self.persist_active_progress();
+        self.persist_open_book();
     }
 
     /// Light or dark page palette for the whole interface. Saved in the same

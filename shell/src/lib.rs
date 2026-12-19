@@ -173,7 +173,10 @@ pub enum Action {
 
 #[derive(Debug, Clone)]
 struct HitZone {
+    /// Touch area, at least the minimum tap size.
     rect: Rect,
+    /// Area the screen asked for, before it was enlarged.
+    drawn: Rect,
     action: Action,
 }
 
@@ -702,6 +705,31 @@ impl Shell {
         self.handle_input_at(event, now, display)
     }
 
+    /// The control under a tap. The last drawn control is on top, but the
+    /// margin that makes a small control easy to hit never covers a neighbour.
+    fn zone_at(&self, x: i32, y: i32, skip: impl Fn(&Action) -> bool) -> Option<Action> {
+        let mut hits = self
+            .hit_zones
+            .iter()
+            .rev()
+            .filter(|z| z.rect.contains(x, y) && !skip(&z.action));
+        let top = hits.next()?;
+        if top.drawn.contains(x, y) {
+            return Some(top.action.clone());
+        }
+        let contains = |outer: Rect, inner: Rect| {
+            outer.x <= inner.x
+                && outer.y <= inner.y
+                && outer.x + outer.width >= inner.x + inner.width
+                && outer.y + outer.height >= inner.y + inner.height
+        };
+        // A panel or row behind the control is not a neighbour.
+        let neighbour = hits
+            .find(|z| z.drawn.contains(x, y))
+            .filter(|z| !matches!(z.action, Action::Noop) && !contains(z.drawn, top.drawn));
+        Some(neighbour.unwrap_or(top).action.clone())
+    }
+
     fn highlight_at(&self, x: i32, y: i32) -> Option<Action> {
         self.hit_zones
             .iter()
@@ -837,12 +865,7 @@ impl Shell {
                 }
                 // Tap-start -> tap-end word selection mode (#76).
                 if self.word_select_mode && self.state.screen == Screen::Reader {
-                    let hit = self
-                        .hit_zones
-                        .iter()
-                        .rev()
-                        .find(|z| z.rect.contains(x, y))
-                        .map(|z| z.action.clone());
+                    let hit = self.zone_at(x, y, |_| false);
                     if let Some(action) = hit {
                         self.apply_action(action, display);
                         return true;
@@ -942,12 +965,7 @@ impl Shell {
                         && dy.abs() < long_press_jitter
                         && at_ms - started >= Self::LONG_PRESS_MS
                     {
-                        let key = self
-                            .hit_zones
-                            .iter()
-                            .rev()
-                            .find(|z| z.rect.contains(x, y))
-                            .map(|z| z.action.clone());
+                        let key = self.zone_at(x, y, |_| false);
                         if let Some(Action::KeyChar(c)) = key {
                             let base = c.to_ascii_lowercase();
                             if !ui::accent_variants(base, false).is_empty() {
@@ -986,15 +1004,9 @@ impl Shell {
                 let at_page_edge = self.state.screen == Screen::Reader
                     && !self.reader_has_modal()
                     && (x < width / 6 || x >= width - width / 6);
-                let hit = self
-                    .hit_zones
-                    .iter()
-                    .rev()
-                    .find(|z| {
-                        z.rect.contains(x, y)
-                            && !(at_page_edge && matches!(z.action, Action::OpenHighlight(_)))
-                    })
-                    .map(|z| z.action.clone());
+                let hit = self.zone_at(x, y, |a| {
+                    at_page_edge && matches!(a, Action::OpenHighlight(_))
+                });
                 if let Some(action) = hit {
                     self.apply_action(action, display);
                     return true;
@@ -2466,6 +2478,7 @@ impl Shell {
                 width: w as u32,
                 height: h as u32,
             };
+            let drawn = rect;
             // Every pointer target is at least 9 mm (TAP_H) in both directions
             // and stays on the display. Documented exceptions are the compact
             // on-screen keyboard/keypad keys, tab labels that share a row, and
@@ -2514,7 +2527,11 @@ impl Shell {
                 rect.x = rect.x.min(vw - rect.width);
                 rect.y = rect.y.min(vh - rect.height);
             }
-            self.hit_zones.push(HitZone { rect, action });
+            self.hit_zones.push(HitZone {
+                rect,
+                drawn,
+                action,
+            });
         }
     }
 }
@@ -5361,6 +5378,23 @@ mod tests {
         assert!(shell
             .take_signals()
             .contains(&ShellSignal::RequestRevertToNickel));
+    }
+
+    #[test]
+    fn an_enlarged_tap_area_never_covers_a_neighbour() {
+        let mut shell = Shell::new(AppState::sample(), fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.render(&mut display, RefreshMode::Full);
+        shell.hit_zones.clear();
+        shell.register_hit(0.0, 400.0, 1072.0, 400.0, Action::Noop);
+        shell.register_hit(100.0, 500.0, 300.0, 120.0, Action::OpenSync);
+        shell.register_hit(100.0, 620.0, 300.0, 20.0, Action::OpenNotes);
+        // Inside the first control, also in the margin of the second.
+        assert_eq!(shell.zone_at(200, 610, |_| false), Some(Action::OpenSync));
+        assert_eq!(shell.zone_at(200, 630, |_| false), Some(Action::OpenNotes));
+        // Below the second control there is only the panel: its margin counts.
+        assert_eq!(shell.zone_at(200, 660, |_| false), Some(Action::OpenNotes));
+        assert_eq!(shell.zone_at(200, 780, |_| false), Some(Action::Noop));
     }
 
     #[test]
