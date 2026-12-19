@@ -56,6 +56,7 @@ impl UsbStorageDriver for ScriptUsbStorageDriver {
         let output = Command::new("/bin/sh")
             .arg(&self.script_path)
             .arg("session")
+            .env("RUELLE_USB_PARENT_PID", std::process::id().to_string())
             .output()
             .map_err(|e| format!("spawn {}: {e}", self.script_path.display()))?;
         if !output.status.success() {
@@ -82,12 +83,22 @@ pub fn run_usb_handoff<D: UsbStorageDriver>(
         .detach_for_usb()
         .map_err(|e| format!("pre-unmount sqlite checkpoint failed: {e}"))?;
     let usb_res = driver.expose_and_wait_for_disconnect();
-    let reattach_res = store
-        .reattach_after_usb()
-        .map_err(|e| format!("post-usb sqlite reopen failed: {e}"));
-    usb_res?;
-    reattach_res?;
-    reindex_books_dir(store, &paths.books_dir)
+    // If the storage is still unmounted, reopening the store would create a
+    // shadow ruelle.db on the root filesystem. Keep the detached connection
+    // and report the failure instead.
+    let reattach_res = if paths.data_dir.is_dir() {
+        store
+            .reattach_after_usb()
+            .map_err(|e| format!("post-usb sqlite reopen failed: {e}"))
+    } else {
+        Err("storage is not mounted after the USB session".into())
+    };
+    match (usb_res, reattach_res) {
+        (Ok(()), Ok(())) => reindex_books_dir(store, &paths.books_dir),
+        (Err(usb), Ok(())) => Err(usb),
+        (Ok(()), Err(reattach)) => Err(reattach),
+        (Err(usb), Err(reattach)) => Err(format!("{usb}; {reattach}")),
+    }
 }
 
 /// Recursively scans `books_dir` for `.epub` and `.pdf` files, computes SHA-256,
@@ -325,6 +336,91 @@ mod tests {
         assert_eq!(report2.new_books, 0);
         assert_eq!(report2.updated_books, 0);
         assert_eq!(store.list_books().unwrap().len(), 1);
+    }
+
+    struct FailingUsbDriver;
+    impl UsbStorageDriver for FailingUsbDriver {
+        fn expose_and_wait_for_disconnect(&mut self) -> Result<(), String> {
+            Err("unmount failed: storage is busy".into())
+        }
+    }
+
+    #[test]
+    fn failed_usb_handoff_still_reattaches_the_store() {
+        let dir = tempdir().unwrap();
+        let paths = DaemonPaths {
+            data_dir: dir.path().join("data"),
+            books_dir: dir.path().join("Books"),
+        };
+        let mut store = RuelleStore::open(paths.db_path()).unwrap();
+        store.set_kv("device_name", "Kobo Test").unwrap();
+        let err = run_usb_handoff(&mut store, &paths, &mut FailingUsbDriver).unwrap_err();
+        assert!(err.contains("unmount failed"), "{err}");
+        // The store is usable again after the failed session.
+        assert_eq!(
+            store.get_kv("device_name").unwrap().as_deref(),
+            Some("Kobo Test")
+        );
+        store.set_kv("device_name", "Still Here").unwrap();
+        assert_eq!(
+            store.get_kv("device_name").unwrap().as_deref(),
+            Some("Still Here")
+        );
+    }
+
+    struct MissingStorageDriver {
+        data_dir: PathBuf,
+    }
+    impl UsbStorageDriver for MissingStorageDriver {
+        fn expose_and_wait_for_disconnect(&mut self) -> Result<(), String> {
+            // The USB session left /mnt/onboard unmounted and moved the data
+            // directory path away.
+            fs::remove_dir_all(&self.data_dir).unwrap();
+            Err("failed to remount /mnt/onboard".into())
+        }
+    }
+
+    #[test]
+    fn missing_storage_after_usb_failure_does_not_create_a_shadow_database() {
+        let dir = tempdir().unwrap();
+        let paths = DaemonPaths {
+            data_dir: dir.path().join("data"),
+            books_dir: dir.path().join("Books"),
+        };
+        let mut store = RuelleStore::open(paths.db_path()).unwrap();
+        let mut driver = MissingStorageDriver {
+            data_dir: paths.data_dir.clone(),
+        };
+        let err = run_usb_handoff(&mut store, &paths, &mut driver).unwrap_err();
+        assert!(err.contains("failed to remount"), "{err}");
+        assert!(err.contains("not mounted"), "{err}");
+        assert!(
+            !paths.data_dir.exists(),
+            "reopening must not create a database on the root filesystem"
+        );
+    }
+
+    #[test]
+    fn usb_script_driver_reports_failure_and_passes_its_parent_pid() {
+        let dir = tempdir().unwrap();
+        let script = dir.path().join("usb-gadget.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\necho \"$1:$RUELLE_USB_PARENT_PID\" > \"$0.log\"\necho busy >&2\nexit 3\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut driver = ScriptUsbStorageDriver::new(&script);
+        let err = driver.expose_and_wait_for_disconnect().unwrap_err();
+        assert!(err.contains("usb-gadget session failed"), "{err}");
+        assert!(err.contains("busy"), "{err}");
+        let log = fs::read_to_string(dir.path().join("usb-gadget.sh.log")).unwrap();
+        assert_eq!(
+            log.trim(),
+            format!("session:{}", std::process::id()),
+            "parent pid must reach the script"
+        );
     }
 
     #[test]
