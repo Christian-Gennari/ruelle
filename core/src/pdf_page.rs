@@ -6,14 +6,15 @@
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::content::UntypedIter;
-use hayro::hayro_syntax::object::{Name, Object};
+use hayro::hayro_syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
+use hayro::hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use hayro::hayro_syntax::page::{Page, Rotation};
 use hayro::hayro_syntax::{Filter, Pdf};
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{render_into, RenderCache, RenderSettings};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,6 +235,11 @@ impl PdfRenderQueue {
         None
     }
 
+    /// True when the newest request still waits for this page.
+    fn wants(&self, key: &PdfPageKey) -> bool {
+        self.pending.iter().any(|job| job.key == *key)
+    }
+
     fn is_current(&self, job: RenderJob) -> bool {
         job.generation == self.generation
     }
@@ -304,6 +310,8 @@ struct WorkerState {
     requested: Option<PdfPageKey>,
     cache: PdfPageCache,
     displayed: Option<(PdfPageKey, Arc<GreyPage>)>,
+    /// Pages whose content does not fit the crop box shared by the book.
+    page_crops: HashMap<usize, PdfCropBox>,
     failed_key: Option<PdfPageKey>,
     ack_failed: Option<PdfPageKey>,
     stats: PdfRenderStats,
@@ -369,6 +377,7 @@ impl PdfBook {
                 requested: None,
                 cache: PdfPageCache::new(),
                 displayed: None,
+                page_crops: HashMap::new(),
                 failed_key: None,
                 ack_failed: None,
                 stats: PdfRenderStats::default(),
@@ -405,6 +414,15 @@ impl PdfBook {
     }
 
     pub fn crop_for_page(&self, page_index: usize) -> PdfCropBox {
+        let own = self
+            .shared
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.page_crops.get(&page_index).copied());
+        if let Some(own) = own {
+            return own;
+        }
         // Odd 1-based pages are even 0-based indices.
         if page_index.is_multiple_of(2) {
             self.crops[0]
@@ -608,23 +626,20 @@ fn sample_crop_boxes(pdf: &Pdf) -> [PdfCropBox; 2] {
     if n == 0 {
         return [PdfCropBox::FULL; 2];
     }
-    let mut indices = vec![0usize];
-    if n > 1 {
-        indices.push(1);
-    }
-    let extra = 4usize;
-    for i in 0..extra {
-        let idx = if extra == 1 {
-            0
-        } else {
-            i * (n - 1) / (extra - 1)
-        };
-        if !indices.contains(&idx) {
-            indices.push(idx);
-        }
-    }
-    indices.truncate(6);
-    indices.sort_unstable();
+    // Covers and title pages say nothing about the margins of the text: in a
+    // longer book, look at three left and three right pages spread inside it.
+    let mut indices: Vec<usize> = if n < 12 {
+        (0..n.min(6)).collect()
+    } else {
+        (1..=3)
+            .flat_map(|i| {
+                let even = (n * i / 4) & !1;
+                [even, even + 1]
+            })
+            .filter(|&i| i < n)
+            .collect()
+    };
+    indices.dedup();
 
     let cache = RenderCache::new();
     let int_settings = InterpreterSettings::default();
@@ -635,14 +650,17 @@ fn sample_crop_boxes(pdf: &Pdf) -> [PdfCropBox; 2] {
         let Some(page) = pdf.pages().get(idx) else {
             continue;
         };
-        let box_ = catch_unwind(AssertUnwindSafe(|| {
-            if full_page_image(page).is_some() {
-                return PdfCropBox::FULL;
+        // Blank pages and scans have no margins to learn from.
+        let sampled = catch_unwind(AssertUnwindSafe(|| {
+            if scan_layers(page).is_some() || page_has_oversized_image(page, 0) {
+                return None;
             }
             sample_page_content_box(page, &cache, &int_settings, &render_settings)
-                .unwrap_or(PdfCropBox::FULL)
         }))
-        .unwrap_or(PdfCropBox::FULL);
+        .unwrap_or(Some(PdfCropBox::FULL));
+        let Some(box_) = sampled else {
+            continue;
+        };
         let slot = if idx % 2 == 0 { &mut odd } else { &mut even };
         *slot = Some(match slot.take() {
             Some(existing) => existing.union(box_),
@@ -654,6 +672,42 @@ fn sample_crop_boxes(pdf: &Pdf) -> [PdfCropBox; 2] {
         even.unwrap_or(PdfCropBox::FULL).clamp(),
     ]
 }
+
+/// The book's crop box, widened where this page has content outside it.
+fn crop_with_page<'a>(
+    pdf: &'a Pdf,
+    cache: &RenderCache<'a>,
+    settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+    page_index: usize,
+    crop: PdfCropBox,
+) -> PdfCropBox {
+    if crop.is_full() {
+        return crop;
+    }
+    let Some(page) = pdf.pages().get(page_index) else {
+        return crop;
+    };
+    if scan_layers(page).is_some() || page_has_oversized_image(page, 0) {
+        return PdfCropBox::FULL;
+    }
+    // A page without any ink fits every crop.
+    let Some(own) = sample_page_content_box(page, cache, settings, render_settings) else {
+        return crop;
+    };
+    let fits = own.x0 + CROP_PAD >= crop.x0
+        && own.y0 + CROP_PAD >= crop.y0
+        && own.x1 - CROP_PAD <= crop.x1
+        && own.y1 - CROP_PAD <= crop.y1;
+    if fits {
+        crop
+    } else {
+        crop.union(own).clamp()
+    }
+}
+
+/// Space kept around the content, as a fraction of the page.
+const CROP_PAD: f32 = 0.02;
 
 fn sample_page_content_box<'a>(
     page: &'a Page<'a>,
@@ -712,126 +766,159 @@ fn sample_page_content_box<'a>(
         x1: (max_x + 1) as f32 / w as f32,
         y1: (max_y + 1) as f32 / h as f32,
     };
-    Some(box_.pad(0.02))
+    Some(box_.pad(CROP_PAD))
 }
 
 // ---------------------------------------------------------------------------
 // PDF content analysis: single full-page image (scans) and text presence
 // ---------------------------------------------------------------------------
 
-struct FullPageImage {
+/// One image of a page that holds nothing but images covering the whole page:
+/// a plain scan, or a scan split into a background and a masked ink layer.
+struct ScanLayer<'a> {
+    stream: Stream<'a>,
     width: u32,
     height: u32,
-    /// JPEG bytes when the image is a single DCT stream.
-    jpeg: Option<Vec<u8>>,
+    /// Placement as fractions of the page, y down: x0, y0, x1, y1.
+    rect: [f64; 4],
+    mask: Option<LayerMask<'a>>,
 }
 
-fn full_page_image(page: &Page<'_>) -> Option<FullPageImage> {
+struct LayerMask<'a> {
+    stream: Stream<'a>,
+    /// Stencil masks paint where the sample is 0, soft masks where it is 1.
+    stencil: bool,
+}
+
+/// Most image layers a scanned page may have.
+const MAX_SCAN_LAYERS: usize = 4;
+
+fn image_side(dict: &Dict<'_>, long: &str, short: &str) -> u32 {
+    dict.get::<u32>(long)
+        .or_else(|| dict.get::<u32>(short))
+        .unwrap_or(0)
+}
+
+/// The image layers of a scanned page, or `None` when the page draws anything
+/// else. Invisible text (the searchable layer of an OCR scan) is ignored.
+fn scan_layers<'a>(page: &'a Page<'a>) -> Option<Vec<ScanLayer<'a>>> {
+    const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     if !matches!(page.rotation(), Rotation::None) {
         return None;
     }
-    let mut stack: Vec<[f64; 6]> = Vec::new();
-    let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut image_name: Option<Name<'_>> = None;
-    let mut image_ctm = ctm;
-    let mut image_count = 0usize;
+    let mut stack: Vec<([f64; 6], bool)> = Vec::new();
+    let mut ctm = IDENTITY;
+    let mut invisible_text = false;
+    let mut graphics_state = false;
+    let mut placed: Vec<(Name<'a>, [f64; 6])> = Vec::new();
     let mut ops = page.operations();
     while let Some(instr) = ops.next() {
-        let op = &instr.operator[..];
-        let operands: Vec<&Object<'_>> = instr.operands().collect();
-        match op {
-            b"q" => stack.push(ctm),
-            b"Q" => ctm = stack.pop().unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        match &instr.operator[..] {
+            b"q" => stack.push((ctm, invisible_text)),
+            b"Q" => (ctm, invisible_text) = stack.pop().unwrap_or((IDENTITY, false)),
             b"cm" => {
-                let nums: Vec<f64> = operands
-                    .iter()
+                let nums: Vec<f64> = instr
+                    .operands()
                     .filter_map(|o| match o {
                         Object::Number(n) => Some(n.as_f32() as f64),
                         _ => None,
                     })
                     .collect();
-                if nums.len() != 6 {
-                    return None;
-                }
-                let m = [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]];
+                let m: [f64; 6] = nums.try_into().ok()?;
                 ctm = mul_affine(m, ctm);
             }
+            b"Tr" => {
+                invisible_text = matches!(
+                    instr.operands().next(),
+                    Some(Object::Number(n)) if n.as_f32() == 3.0
+                );
+            }
+            b"gs" => graphics_state = true,
             b"Do" => {
-                image_count += 1;
-                if image_count > 1 {
+                if placed.len() == MAX_SCAN_LAYERS {
                     return None;
                 }
-                image_name = match operands.first() {
-                    Some(Object::Name(n)) => Some(n.clone()),
-                    _ => return None,
+                let Some(Object::Name(name)) = instr.operands().next() else {
+                    return None;
                 };
-                image_ctm = ctm;
+                placed.push((name.clone(), ctm));
             }
-            b"BI" | b"Tj" | b"TJ" | b"'" | b"\"" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B"
-            | b"B*" | b"b" | b"b*" | b"sh" => return None,
+            b"Tj" | b"TJ" | b"'" | b"\"" if !invisible_text => return None,
+            b"BI" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"sh" => {
+                return None
+            }
             _ => {}
         }
     }
-    if image_count != 1 {
+    // A graphics state may blend the layers in a way only the full renderer
+    // knows.
+    if placed.is_empty() || (placed.len() > 1 && graphics_state) {
         return None;
     }
-    let name = image_name?;
-    let stream = page.resources().get_x_object(&name)?;
+    placed
+        .into_iter()
+        .map(|(name, ctm)| scan_layer(page, &name, ctm))
+        .collect()
+}
+
+fn scan_layer<'a>(page: &'a Page<'a>, name: &Name<'a>, ctm: [f64; 6]) -> Option<ScanLayer<'a>> {
+    let stream = page.resources().get_x_object(name)?;
     let dict = stream.dict();
-    let subtype = dict.get::<Name<'_>>("Subtype")?;
-    if subtype.as_ref() != b"Image" {
+    if dict.get::<Name<'_>>("Subtype")?.as_ref() != b"Image" {
         return None;
     }
-    let width = dict
-        .get::<u32>("Width")
-        .or_else(|| dict.get::<u32>("W"))
-        .unwrap_or(0);
-    let height = dict
-        .get::<u32>("Height")
-        .or_else(|| dict.get::<u32>("H"))
-        .unwrap_or(0);
+    let width = image_side(dict, "Width", "W");
+    let height = image_side(dict, "Height", "H");
     if width == 0 || height == 0 {
         return None;
     }
     // Axis-aligned placement covering the page crop box.
-    let ctm = image_ctm;
     if ctm[1].abs() > 1e-6 || ctm[2].abs() > 1e-6 || ctm[0] <= 0.0 || ctm[3] <= 0.0 {
         return None;
     }
-    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-    let mut bx0 = f64::INFINITY;
-    let mut by0 = f64::INFINITY;
-    let mut bx1 = f64::NEG_INFINITY;
-    let mut by1 = f64::NEG_INFINITY;
-    for (x, y) in corners {
-        let px = ctm[0] * x + ctm[2] * y + ctm[4];
-        let py = ctm[1] * x + ctm[3] * y + ctm[5];
-        bx0 = bx0.min(px);
-        by0 = by0.min(py);
-        bx1 = bx1.max(px);
-        by1 = by1.max(py);
-    }
     let crop = page.intersected_crop_box();
-    let tol_x = crop.width() * 0.02 + 0.5;
-    let tol_y = crop.height() * 0.02 + 0.5;
-    if bx0 > crop.x0 + tol_x
-        || by0 > crop.y0 + tol_y
-        || bx1 < crop.x1 - tol_x
-        || by1 < crop.y1 - tol_y
+    let (crop_w, crop_h) = (crop.width(), crop.height());
+    if crop_w <= 0.0 || crop_h <= 0.0 {
+        return None;
+    }
+    let (x0, x1) = (ctm[4], ctm[4] + ctm[0]);
+    let (y0, y1) = (ctm[5], ctm[5] + ctm[3]);
+    let tol_x = crop_w * 0.02 + 0.5;
+    let tol_y = crop_h * 0.02 + 0.5;
+    if x0 > crop.x0 + tol_x || y0 > crop.y0 + tol_y || x1 < crop.x1 - tol_x || y1 < crop.y1 - tol_y
     {
         return None;
     }
-    let filters = stream.filters();
-    let is_dct = filters.len() == 1 && matches!(filters.first(), Some(Filter::DctDecode));
-    let jpeg = if is_dct {
-        Some(stream.raw_data().into_owned())
+    let rect = [
+        (x0 - crop.x0) / crop_w,
+        (crop.y1 - y1) / crop_h,
+        (x1 - crop.x0) / crop_w,
+        (crop.y1 - y0) / crop_h,
+    ];
+    let mask = if let Some(stream) = dict.get::<Stream<'_>>("SMask") {
+        if stream.dict().contains_key("Matte") {
+            return None;
+        }
+        Some(LayerMask {
+            stream,
+            stencil: false,
+        })
+    } else if let Some(stream) = dict.get::<Stream<'_>>("Mask") {
+        Some(LayerMask {
+            stream,
+            stencil: true,
+        })
+    } else if dict.contains_key("Mask") {
+        return None;
     } else {
         None
     };
-    Some(FullPageImage {
+    Some(ScanLayer {
+        stream,
         width,
         height,
-        jpeg,
+        rect,
+        mask,
     })
 }
 
@@ -927,10 +1014,7 @@ fn page_has_oversized_image(page: &Page<'_>, depth: u8) -> bool {
                     .get::<u32>("Height")
                     .or_else(|| dict.get::<u32>("H"))
                     .unwrap_or(0);
-                if w > MAX_IMAGE_SIDE
-                    || h > MAX_IMAGE_SIDE
-                    || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
-                {
+                if too_many_pixels(w, h) {
                     return true;
                 }
             }
@@ -985,10 +1069,7 @@ fn form_has_oversized_image(
                     .get::<u32>("Height")
                     .or_else(|| dict.get::<u32>("H"))
                     .unwrap_or(0);
-                if w > MAX_IMAGE_SIDE
-                    || h > MAX_IMAGE_SIDE
-                    || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
-                {
+                if too_many_pixels(w, h) {
                     return true;
                 }
             }
@@ -1055,15 +1136,12 @@ pub fn normalise_scan_rgba(width: u32, height: u32, data: &mut [u8]) -> bool {
         step = (pixels / 200_000).max(1);
     }
     let mut sampled = 0usize;
-    let mut total = 0usize;
     for i in (0..pixels).step_by(step) {
         let off = i * 4;
         let luma = luma(data[off], data[off + 1], data[off + 2]);
         hist[luma as usize] += 1;
         sampled += 1;
-        total += 1;
     }
-    let _ = total;
     if sampled == 0 {
         return false;
     }
@@ -1139,24 +1217,23 @@ pub fn normalise_scan_rgba(width: u32, height: u32, data: &mut [u8]) -> bool {
         let v = (c.saturating_sub(lo) as u32 * 255) / (hi - lo) as u32;
         v.min(255) as u8
     };
+    let levels: [[u8; 256]; 3] =
+        std::array::from_fn(|c| std::array::from_fn(|v| inv(v as u8, black[c], paper[c])));
     let pdist = |r: u8, g: u8, b: u8| -> i32 {
         (r as i32 - paper[0] as i32).abs()
             + (g as i32 - paper[1] as i32).abs()
             + (b as i32 - paper[2] as i32).abs()
     };
-    for i in 0..pixels {
-        let off = i * 4;
-        let (r, g, b) = (data[off], data[off + 1], data[off + 2]);
-        let maxc = r.max(g).max(b);
-        let minc = r.min(g).min(b);
-        let chroma = maxc - minc;
+    for px in data[..pixels * 4].as_chunks_mut::<4>().0.iter_mut() {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
         // Leave strongly coloured photo pixels (not paper) natural.
         if chroma > 48 && pdist(r, g, b) > 110 {
             continue;
         }
-        data[off] = inv(r, black[0], paper[0]);
-        data[off + 1] = inv(g, black[1], paper[1]);
-        data[off + 2] = inv(b, black[2], paper[2]);
+        px[0] = levels[0][r as usize];
+        px[1] = levels[1][g as usize];
+        px[2] = levels[2][b as usize];
     }
     true
 }
@@ -1235,29 +1312,332 @@ fn choose_jpeg_scale(
     Some(JpegScale::Half)
 }
 
-fn stretch_rgb_to_rgba(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let mut out = vec![255u8; (dst_w as usize) * (dst_h as usize) * 4];
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return out;
+/// Weights that map source samples to one output sample.
+struct SampleSpan {
+    start: usize,
+    /// Fixed point: the weights of one span add up to `WEIGHT_ONE`.
+    weights: Vec<u32>,
+}
+
+const WEIGHT_BITS: u32 = 12;
+const WEIGHT_ONE: u32 = 1 << WEIGHT_BITS;
+/// Extra bits kept in rows that are only scaled across so far.
+const ROW_BITS: u32 = 6;
+
+/// Spans for `out` samples that cover `from..to` (in source samples). Each
+/// output sample averages the area it covers; enlarging blends neighbours.
+fn sample_spans(src: usize, from: f64, to: f64, out: usize) -> Vec<SampleSpan> {
+    let step = (to - from) / out as f64;
+    let radius = step.max(1.0);
+    let last = src as f64 - 1.0;
+    (0..out)
+        .map(|i| {
+            let centre = (from + (i as f64 + 0.5) * step - 0.5).clamp(0.0, last);
+            let start = (centre - radius).ceil().max(0.0) as usize;
+            let end = ((centre + radius).floor().min(last) as usize).max(start);
+            let exact: Vec<f64> = (start..=end)
+                .map(|s| (1.0 - (s as f64 - centre).abs() / radius).max(0.0))
+                .collect();
+            let sum: f64 = exact.iter().sum();
+            let mut weights: Vec<u32> = exact
+                .iter()
+                .map(|w| (w * WEIGHT_ONE as f64 / sum.max(1e-9)) as u32)
+                .collect();
+            // Rounding down leaves a little over: the largest weight takes it.
+            let rest = WEIGHT_ONE - weights.iter().sum::<u32>().min(WEIGHT_ONE);
+            if let Some(largest) = weights.iter_mut().max() {
+                *largest += rest;
+            }
+            SampleSpan { start, weights }
+        })
+        .collect()
+}
+
+/// Scale the part `area` (fractions: x0, y0, x1, y1) of an image with `N`
+/// bytes per pixel to `dst_w` x `dst_h`.
+fn resample<const N: usize>(
+    src: &[u8],
+    (src_w, src_h): (u32, u32),
+    area: [f64; 4],
+    (dst_w, dst_h): (u32, u32),
+) -> Option<Vec<u8>> {
+    let (sw, sh) = (src_w as usize, src_h as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * N {
+        return None;
     }
-    // Nearest neighbour is enough for the ancient e-ink panel and keeps the
-    // fast path linear and allocation-light.
-    for y in 0..dst_h {
-        let sy = ((y as u64 * src_h as u64) / dst_h as u64) as u32;
-        let sy = sy.min(src_h - 1);
-        for x in 0..dst_w {
-            let sx = ((x as u64 * src_w as u64) / dst_w as u64) as u32;
-            let sx = sx.min(src_w - 1);
-            let s = ((sy * src_w + sx) * 3) as usize;
-            let d = ((y * dst_w + x) * 4) as usize;
-            if s + 2 < src.len() && d + 3 < out.len() {
-                out[d] = src[s];
-                out[d + 1] = src[s + 1];
-                out[d + 2] = src[s + 2];
+    let cols = sample_spans(sw, area[0] * sw as f64, area[2] * sw as f64, dw);
+    let rows = sample_spans(sh, area[1] * sh as f64, area[3] * sh as f64, dh);
+    let mut out = vec![0u8; dw * dh * N];
+    // Rows scaled across, kept only while a later output row still needs them.
+    let mut scaled: VecDeque<(usize, Vec<u16>)> = VecDeque::new();
+    let mut spare: Vec<Vec<u16>> = Vec::new();
+    let mut sum = vec![0u32; dw * N];
+    for (span, out_row) in rows.iter().zip(out.chunks_exact_mut(dw * N)) {
+        while scaled.front().is_some_and(|(y, _)| *y < span.start) {
+            spare.extend(scaled.pop_front().map(|(_, line)| line));
+        }
+        sum.fill(1 << (WEIGHT_BITS + ROW_BITS - 1));
+        for (i, &weight) in span.weights.iter().enumerate() {
+            let y = span.start + i;
+            if scaled.back().is_none_or(|(last, _)| *last < y) {
+                let mut line = spare.pop().unwrap_or_else(|| vec![0; dw * N]);
+                scale_row::<N>(&src[y * sw * N..(y + 1) * sw * N], &cols, &mut line);
+                scaled.push_back((y, line));
+            }
+            let line = scaled.iter().find(|(row, _)| *row == y)?;
+            for (acc, &v) in sum.iter_mut().zip(&line.1) {
+                *acc += weight * v as u32;
+            }
+        }
+        for (o, &v) in out_row.iter_mut().zip(&sum) {
+            *o = (v >> (WEIGHT_BITS + ROW_BITS)).min(255) as u8;
+        }
+    }
+    Some(out)
+}
+
+fn scale_row<const N: usize>(src: &[u8], cols: &[SampleSpan], line: &mut [u16]) {
+    for (col, px) in cols.iter().zip(line.as_chunks_mut::<N>().0.iter_mut()) {
+        let from = col.start * N;
+        let samples = &src[from..from + col.weights.len() * N];
+        let mut acc = [0u32; N];
+        for (&w, sample) in col.weights.iter().zip(samples.as_chunks::<N>().0.iter()) {
+            for (a, &v) in acc.iter_mut().zip(sample) {
+                *a += w * v as u32;
+            }
+        }
+        for (o, a) in px.iter_mut().zip(acc) {
+            *o = (a >> (WEIGHT_BITS - ROW_BITS)) as u16;
+        }
+    }
+}
+
+/// True for images whose samples are plain grey or RGB values.
+fn plain_samples(dict: &Dict<'_>) -> bool {
+    if dict.contains_key("Decode") || dict.contains_key("D") {
+        return false;
+    }
+    match dict.get::<Object<'_>>("ColorSpace") {
+        None => true,
+        Some(Object::Name(name)) => {
+            matches!(name.as_ref(), b"DeviceRGB" | b"DeviceGray")
+        }
+        Some(Object::Array(array)) => {
+            let mut items = array.iter::<Object<'_>>();
+            let named = |o: Option<Object<'_>>, want: &[&[u8]]| matches!(o, Some(Object::Name(n)) if want.contains(&n.as_ref()));
+            if named(array.iter::<Object<'_>>().next(), &[b"CalRGB", b"CalGray"]) {
+                return true;
+            }
+            named(items.next(), &[b"ICCBased"])
+                && matches!(items.next(), Some(Object::Stream(profile))
+                    if matches!(profile.dict().get::<u32>("N"), Some(1 | 3)))
+        }
+        _ => false,
+    }
+}
+
+/// Decode a layer to RGB, as small as the screen allows.
+fn decode_layer(
+    layer: &ScanLayer<'_>,
+    needed: (u32, u32),
+    layered: bool,
+) -> Result<Option<(u32, u32, Vec<u8>)>, PdfRenderError> {
+    let dict = layer.stream.dict();
+    if !plain_samples(dict) {
+        return Ok(None);
+    }
+    let filters = layer.stream.filters();
+    if filters.len() == 1 && matches!(filters.first(), Some(Filter::DctDecode)) {
+        let jpeg = layer.stream.raw_data();
+        return match decode_jpeg_scaled(&jpeg, layer.width, layer.height, needed.0, needed.1) {
+            Ok((w, h, rgb, _)) => Ok(Some((w, h, rgb))),
+            Err(PdfRenderError::DecodeFailed) => Ok(None),
+            Err(e) => Err(e),
+        };
+    }
+    // The full renderer handles single images of every other kind well. In a
+    // layered scan the mask holds the sharp letters, so the colour layers can
+    // be decoded at a reduced size.
+    if !layered {
+        return Ok(None);
+    }
+    if too_many_pixels(layer.width, layer.height) {
+        return Err(PdfRenderError::TooLarge);
+    }
+    // Percent of the screen size that is enough: a masked layer only gives the
+    // letters their colour.
+    let share = if layer.mask.is_some() { 25 } else { 65 };
+    let params = ImageDecodeParams {
+        bpc: Some(8),
+        target_dimension: Some((
+            (needed.0 * share / 100).max(1),
+            (needed.1 * share / 100).max(1),
+        )),
+        width: layer.width,
+        height: layer.height,
+        ..Default::default()
+    };
+    let Ok(decoded) = layer.stream.decoded_image(&params) else {
+        return Ok(None);
+    };
+    let Some(info) = decoded.image_data else {
+        return Ok(None);
+    };
+    if info.alpha.is_some() || info.bits_per_component != 8 {
+        return Ok(None);
+    }
+    let pixels = info.width as usize * info.height as usize;
+    let rgb = match info.color_space {
+        Some(ImageColorSpace::Rgb) if decoded.data.len() >= pixels * 3 => decoded.data.into_owned(),
+        Some(ImageColorSpace::Gray) if decoded.data.len() >= pixels => {
+            decoded.data.iter().flat_map(|&v| [v, v, v]).collect()
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((info.width, info.height, rgb)))
+}
+
+/// Decode a one-component mask to 8-bit coverage (255 = painted).
+fn decode_layer_mask(mask: &LayerMask<'_>) -> Result<Option<(u32, u32, Vec<u8>)>, PdfRenderError> {
+    let dict = mask.stream.dict();
+    let width = image_side(dict, "Width", "W");
+    let height = image_side(dict, "Height", "H");
+    if too_many_pixels(width, height) {
+        return Err(PdfRenderError::TooLarge);
+    }
+    let params = ImageDecodeParams {
+        bpc: Some(1),
+        num_components: Some(1),
+        width,
+        height,
+        ..Default::default()
+    };
+    let Ok(decoded) = mask.stream.decoded_image(&params) else {
+        return Ok(None);
+    };
+    let Some(info) = decoded.image_data else {
+        return Ok(None);
+    };
+    if info.bits_per_component != 8 || !matches!(info.color_space, Some(ImageColorSpace::Gray)) {
+        return Ok(None);
+    }
+    let flipped = match dict.get::<Array<'_>>("Decode") {
+        None => false,
+        Some(decode) => {
+            let ends: Vec<f32> = decode.iter::<f32>().collect();
+            match ends[..] {
+                [0.0, 1.0] => false,
+                [1.0, 0.0] => true,
+                _ => return Ok(None),
+            }
+        }
+    };
+    let mut data = decoded.data.into_owned();
+    if data.len() < info.width as usize * info.height as usize {
+        return Ok(None);
+    }
+    if flipped != mask.stencil {
+        data.iter_mut().for_each(|v| *v = 255 - *v);
+    }
+    Ok(Some((info.width, info.height, data)))
+}
+
+/// Draw a scanned page from its layers. `Ok(None)` leaves the page to the full
+/// renderer.
+fn render_scan(
+    layers: &[ScanLayer<'_>],
+    page_w: f32,
+    page_h: f32,
+    plan: &RenderPlan,
+    zoom: PdfZoom,
+) -> Result<Option<Vec<u8>>, PdfRenderError> {
+    let layered = layers.iter().any(|l| l.mask.is_some());
+    let (w, h) = (plan.content_w, plan.content_h);
+    let (full_w, full_h) = ((page_w * plan.scale) as f64, (page_h * plan.scale) as f64);
+    if full_w < 1.0 || full_h < 1.0 {
+        return Ok(None);
+    }
+    // The part of the page on screen, as fractions of the page.
+    let top = match zoom {
+        PdfZoom::FitPage => 0.0,
+        PdfZoom::FitWidth => plan.offset_y as f64,
+    };
+    let view_x0 = plan.crop.x0 as f64;
+    let view_y0 = plan.crop.y0 as f64 + top / full_h;
+    let view = [
+        view_x0,
+        view_y0,
+        view_x0 + w as f64 / full_w,
+        view_y0 + h as f64 / full_h,
+    ];
+    let mut rgba = vec![255u8; w as usize * h as usize * 4];
+    for layer in layers {
+        let [x0, y0, x1, y1] = layer.rect;
+        let (layer_w, layer_h) = (x1 - x0, y1 - y0);
+        let area = [
+            (view[0] - x0) / layer_w,
+            (view[1] - y0) / layer_h,
+            (view[2] - x0) / layer_w,
+            (view[3] - y0) / layer_h,
+        ];
+        let needed = (
+            (full_w * layer_w).ceil().max(1.0) as u32,
+            (full_h * layer_h).ceil().max(1.0) as u32,
+        );
+        let coverage = match &layer.mask {
+            None => None,
+            Some(mask) => {
+                let Some((mw, mh, data)) = decode_layer_mask(mask)? else {
+                    return Ok(None);
+                };
+                let Some(coverage) = resample::<1>(&data, (mw, mh), area, (w, h)) else {
+                    return Ok(None);
+                };
+                if coverage.iter().all(|&c| c == 0) {
+                    continue;
+                }
+                Some(coverage)
+            }
+        };
+        let Some((iw, ih, rgb)) = decode_layer(layer, needed, layered)? else {
+            return Ok(None);
+        };
+        let Some(colour) = resample::<3>(&rgb, (iw, ih), area, (w, h)) else {
+            return Ok(None);
+        };
+        match coverage {
+            None => {
+                for (out, px) in rgba
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(colour.as_chunks::<3>().0.iter())
+                {
+                    out[..3].copy_from_slice(px);
+                }
+            }
+            Some(coverage) => {
+                for ((out, px), &c) in rgba
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(colour.as_chunks::<3>().0.iter())
+                    .zip(&coverage)
+                {
+                    let c = c as u32;
+                    for (o, &v) in out.iter_mut().zip(px) {
+                        *o = ((v as u32 * c + *o as u32 * (255 - c) + 127) / 255) as u8;
+                    }
+                }
             }
         }
     }
-    out
+    Ok(Some(rgba))
+}
+
+fn too_many_pixels(w: u32, h: u32) -> bool {
+    w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE || w as u64 * h as u64 > MAX_IMAGE_PIXELS
 }
 
 #[derive(Clone, Copy)]
@@ -1374,50 +1754,57 @@ fn render_page<'a>(
     )
     .ok_or(PdfRenderError::TooLarge)?;
 
-    let scan = full_page_image(page);
-    let is_scan = scan.is_some();
+    let layers = scan_layers(page);
+    let compose = |rgba: &mut [u8], plan: &RenderPlan, scan: bool| {
+        if scan {
+            normalise_scan_rgba(plan.content_w, plan.content_h, rgba);
+        }
+        let mut viewport = vec![255u8; (key.width as usize) * (key.height as usize)];
+        blit_rgba_grey(
+            &mut viewport,
+            key.width,
+            key.height,
+            rgba,
+            plan.content_w,
+            plan.content_h,
+            plan.offset_x as i32,
+            if key.zoom == PdfZoom::FitWidth {
+                0
+            } else {
+                plan.offset_y as i32
+            },
+        );
+        GreyPage {
+            width: key.width,
+            height: key.height,
+            pixels: viewport,
+        }
+    };
 
-    // Fast path: a page that is one full-page JPEG is decoded directly at a
-    // reduced IDCT size chosen for the screen.
-    if let Some(ref info) = scan {
-        if let Some(ref jpeg) = info.jpeg {
-            let plan = initial_plan;
-            // Needed pixels in content space (large enough for a crisp render).
-            let needed_w = plan.content_w.max(1);
-            let needed_h = plan.content_h.max(1);
-            match decode_jpeg_scaled(jpeg, info.width, info.height, needed_w, needed_h) {
-                Ok((sw, sh, pixels, _)) => {
-                    let mut rgba =
-                        stretch_rgb_to_rgba(sw, sh, &pixels, plan.content_w, plan.content_h);
-                    if is_scan {
-                        normalise_scan_rgba(plan.content_w, plan.content_h, &mut rgba);
-                    }
-                    let mut viewport = vec![255u8; (key.width as usize) * (key.height as usize)];
-                    blit_rgba_grey(
-                        &mut viewport,
-                        key.width,
-                        key.height,
-                        &rgba,
-                        plan.content_w,
-                        plan.content_h,
-                        plan.offset_x as i32,
-                        if key.zoom == PdfZoom::FitWidth {
-                            0
-                        } else {
-                            plan.offset_y as i32
-                        },
-                    );
-                    return Ok(GreyPage {
-                        width: key.width,
-                        height: key.height,
-                        pixels: viewport,
-                    });
+    // Scans skip the full renderer: their images are decoded at a size close
+    // to the screen, which is several times faster and needs less memory.
+    if let Some(layers) = &layers {
+        let mut plan = initial_plan;
+        let mut drawn = render_scan(layers, page_w, page_h, &plan, key.zoom)?;
+        if let Some(rgba) = &drawn {
+            if !plan.crop.is_full()
+                && boundary_has_ink(
+                    rgba,
+                    (plan.content_w, plan.content_h),
+                    plan.at_top,
+                    plan.at_bottom,
+                )
+            {
+                if let Some(whole) = plan_render(
+                    page_w, page_h, full, key.width, key.height, key.zoom, key.part,
+                ) {
+                    plan = whole;
+                    drawn = render_scan(layers, page_w, page_h, &plan, key.zoom)?;
                 }
-                Err(PdfRenderError::DecodeFailed) => {
-                    // Fall back to hayro's own decoder below.
-                }
-                Err(e) => return Err(e),
             }
+        }
+        if let Some(mut rgba) = drawn {
+            return Ok(compose(&mut rgba, &plan, true));
         }
     }
 
@@ -1444,7 +1831,14 @@ fn render_page<'a>(
         key.zoom,
     )?;
     // Never cut content: if ink touches the crop border, re-render the whole page.
-    if !plan.crop.is_full() && boundary_has_ink(&pixmap, plan.at_top, plan.at_bottom, true, true) {
+    if !plan.crop.is_full()
+        && boundary_has_ink(
+            pixmap.data_as_u8_slice(),
+            (pixmap.width() as u32, pixmap.height() as u32),
+            plan.at_top,
+            plan.at_bottom,
+        )
+    {
         if let Some(full_plan) = crop_plan(full) {
             plan = full_plan;
             pixmap = render_cropped(
@@ -1461,29 +1855,8 @@ fn render_page<'a>(
         }
     }
     let mut rgba = pixmap.data_as_u8_slice().to_vec();
-    if is_scan {
-        normalise_scan_rgba(plan.content_w, plan.content_h, &mut rgba);
-    }
-    let mut viewport = vec![255u8; (key.width as usize) * (key.height as usize)];
-    blit_rgba_grey(
-        &mut viewport,
-        key.width,
-        key.height,
-        &rgba,
-        plan.content_w,
-        plan.content_h,
-        plan.offset_x as i32,
-        if key.zoom == PdfZoom::FitWidth {
-            0
-        } else {
-            plan.offset_y as i32
-        },
-    );
-    Ok(GreyPage {
-        width: key.width,
-        height: key.height,
-        pixels: viewport,
-    })
+    drop(pixmap);
+    Ok(compose(&mut rgba, &plan, layers.is_some()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1513,19 +1886,11 @@ fn render_cropped<'a>(
         .ok_or(PdfRenderError::DecodeFailed)
 }
 
-fn boundary_has_ink(
-    pixmap: &Pixmap,
-    check_top: bool,
-    check_bottom: bool,
-    check_left: bool,
-    check_right: bool,
-) -> bool {
-    let w = pixmap.width() as u32;
-    let h = pixmap.height() as u32;
+/// True when ink touches the left or right edge, or a checked top or bottom edge.
+fn boundary_has_ink(data: &[u8], (w, h): (u32, u32), check_top: bool, check_bottom: bool) -> bool {
     if w == 0 || h == 0 {
         return false;
     }
-    let data = pixmap.data_as_u8_slice();
     let check = |x: u32, y: u32| -> bool {
         let i = ((y * w + x) * 4) as usize;
         luma(data[i], data[i + 1], data[i + 2]) < 225
@@ -1544,21 +1909,7 @@ fn boundary_has_ink(
             }
         }
     }
-    if check_left {
-        for y in 0..h {
-            if check(0, y) {
-                return true;
-            }
-        }
-    }
-    if check_right {
-        for y in 0..h {
-            if check(w - 1, y) {
-                return true;
-            }
-        }
-    }
-    false
+    (0..h).any(|y| check(0, y) || check(w - 1, y))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1572,21 +1923,24 @@ fn blit_rgba_grey(
     dx: i32,
     dy: i32,
 ) {
-    for y in 0..src_h {
-        let ty = y as i32 + dy;
-        if ty < 0 || ty >= dst_h as i32 {
+    // Columns of the source that fall inside the destination.
+    let from = (-dx).clamp(0, src_w as i32) as usize;
+    let to = (dst_w as i32 - dx).clamp(from as i32, src_w as i32) as usize;
+    for y in 0..src_h as i32 {
+        let ty = y + dy;
+        if ty < 0 || ty >= dst_h as i32 || from == to {
             continue;
         }
-        for x in 0..src_w {
-            let tx = x as i32 + dx;
-            if tx < 0 || tx >= dst_w as i32 {
-                continue;
-            }
-            let si = ((y * src_w + x) * 4) as usize;
-            let di = ((ty as u32 * dst_w) + tx as u32) as usize;
-            if si + 2 < src_rgba.len() && di < dst.len() {
-                dst[di] = luma(src_rgba[si], src_rgba[si + 1], src_rgba[si + 2]);
-            }
+        let row = y as usize * src_w as usize;
+        let start = (ty as usize * dst_w as usize).wrapping_add_signed(from as isize + dx as isize);
+        let (Some(src), Some(dst)) = (
+            src_rgba.get((row + from) * 4..(row + to) * 4),
+            dst.get_mut(start..start + to - from),
+        ) else {
+            return;
+        };
+        for (px, out) in src.as_chunks::<4>().0.iter().zip(dst) {
+            *out = luma(px[0], px[1], px[2]);
         }
     }
 }
@@ -1632,6 +1986,25 @@ fn run_render_worker(pdf: Pdf, shared: Arc<PdfShared>, crops: [PdfCropBox; 2]) {
         } else {
             crops[1]
         };
+        let crop = match catch_unwind(AssertUnwindSafe(|| {
+            crop_with_page(
+                &pdf,
+                &cache,
+                &settings,
+                &render_settings,
+                job.key.page,
+                crop,
+            )
+        })) {
+            Ok(own) if own == crop => crop,
+            own => {
+                let own = own.unwrap_or(PdfCropBox::FULL);
+                if let Ok(mut state) = shared.state.lock() {
+                    state.page_crops.insert(job.key.page, own);
+                }
+                own
+            }
+        };
         let mut panicked = false;
         let result = match catch_unwind(AssertUnwindSafe(|| {
             render_page(&pdf, &mut cache, &settings, &render_settings, job.key, crop)
@@ -1653,7 +2026,9 @@ fn run_render_worker(pdf: Pdf, shared: Arc<PdfShared>, crops: [PdfCropBox; 2]) {
         if state.closed {
             return;
         }
-        if !state.queue.is_current(job) {
+        // The reader may have turned to the very page that was being prepared:
+        // keep it instead of rendering it again.
+        if !state.queue.is_current(job) && !state.queue.wants(&job.key) {
             state.stats.dropped += 1;
             continue;
         }
@@ -1703,6 +2078,7 @@ mod tests {
         let stale = q.pop().unwrap();
         q.request(key(5), Some(key(6)), Some(key(4)));
         assert!(!q.is_current(stale));
+        assert!(q.wants(&key(6)) && !q.wants(&stale.key));
         let first = q.pop().unwrap();
         assert_eq!(first.key.page, 5);
         assert_eq!(q.pop().unwrap().key.page, 6);

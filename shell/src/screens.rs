@@ -2982,7 +2982,13 @@ impl Shell {
         let head_base = sy + top_rule + head_h * 0.5 + ls * 0.36;
         let head_hit_y = sy + m.px(2.0);
         let head_hit_h = (top_rule + head_h - m.px(4.0)).max(m.px(TAP_H));
-        let tw_text = self.caps_width("Text", ls);
+        // A PDF page has no typography: its first tab holds the page view.
+        let first_tab = if show_pdf_rows_on_text {
+            "Page"
+        } else {
+            "Text"
+        };
+        let tw_text = self.caps_width(first_tab, ls);
         let tw_light = self.caps_width("Light", ls);
         let slot0 = (tw_text + m.px(40.0)).max(m.px(TAP_H) + m.px(20.0));
         let t0_x = margin;
@@ -2990,7 +2996,7 @@ impl Shell {
         let hit1_w = (tw_light + m.px(24.0)).max(m.px(TAP_H));
         for (label, value, tw, tx, hit_x, hit_w) in [
             (
-                "Text",
+                first_tab,
                 DisplayTab::Text,
                 tw_text,
                 t0_x,

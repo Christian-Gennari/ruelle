@@ -96,23 +96,73 @@ fn jpeg_rgb(w: u16, h: u16, f: impl Fn(u16, u16) -> [u8; 3]) -> Vec<u8> {
     out
 }
 
+fn jpeg_grey(w: u16, h: u16, f: impl Fn(u16, u16) -> u8) -> Vec<u8> {
+    let data: Vec<u8> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| f(x, y))
+        .collect();
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, 90)
+        .encode(&data, w, h, jpeg_encoder::ColorType::Luma)
+        .unwrap();
+    out
+}
+
+/// A full-page JPEG with an optional grey JPEG soft mask.
+struct Layer {
+    jpeg: Vec<u8>,
+    size: (u32, u32),
+    mask: Option<(Vec<u8>, (u32, u32))>,
+}
+
 fn image_page_pdf(path: &Path, jpeg: &[u8], w: u32, h: u32) {
+    let layer = Layer {
+        jpeg: jpeg.to_vec(),
+        size: (w, h),
+        mask: None,
+    };
+    layers_page_pdf(path, &[layer], None);
+}
+
+/// One page of full-page image layers, with a text in the given render mode.
+fn layers_page_pdf(path: &Path, layers: &[Layer], text_mode: Option<i64>) {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
-    let image_id = doc.add_object(Stream::new(
+    let image = |(w, h): (u32, u32), space: &str| {
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Image",
             "Width" => w as i64,
             "Height" => h as i64,
-            "ColorSpace" => "DeviceRGB",
+            "ColorSpace" => space,
             "BitsPerComponent" => 8,
             "Filter" => "DCTDecode",
-        },
-        jpeg.to_vec(),
-    ));
-    let content = Content {
-        operations: vec![
+        }
+    };
+    let mut operations = Vec::new();
+    if let Some(mode) = text_mode {
+        operations.extend([
+            Operation::new("BT", vec![]),
+            Operation::new("Tr", vec![mode.into()]),
+            Operation::new("Tf", vec!["F1".into(), 40.into()]),
+            Operation::new("Td", vec![60.into(), 60.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Searchable words")]),
+            Operation::new("ET", vec![]),
+        ]);
+    }
+    let mut xobjects = lopdf::Dictionary::new();
+    for (i, layer) in layers.iter().enumerate() {
+        let mut dict = image(layer.size, "DeviceRGB");
+        if let Some((mask, size)) = &layer.mask {
+            let id = doc.add_object(Stream::new(image(*size, "DeviceGray"), mask.clone()));
+            dict.set("SMask", id);
+        }
+        let name = format!("Im{i}");
+        xobjects.set(
+            name.clone(),
+            doc.add_object(Stream::new(dict, layer.jpeg.clone())),
+        );
+        operations.extend([
             Operation::new("q", vec![]),
             Operation::new(
                 "cm",
@@ -125,13 +175,16 @@ fn image_page_pdf(path: &Path, jpeg: &[u8], w: u32, h: u32) {
                     0.into(),
                 ],
             ),
-            Operation::new("Do", vec!["Im0".into()]),
+            Operation::new("Do", vec![name.into()]),
             Operation::new("Q", vec![]),
-        ],
-    };
+        ]);
+    }
+    let content = Content { operations };
     let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+    let font = simple_font(&mut doc);
     let resources = doc.add_object(dictionary! {
-        "XObject" => dictionary! { "Im0" => image_id },
+        "XObject" => xobjects,
+        "Font" => dictionary! { "F1" => font },
     });
     let page_id = doc.add_object(dictionary! {
         "Type" => "Page",
@@ -297,6 +350,99 @@ fn scan_page_with_yellow_paper_is_normalised_and_reduced_jpeg_decodes() {
     assert!(dark > 1000, "dark ink pixels {dark}");
     let stats = pdf.stats();
     assert_eq!(stats.errors, 0);
+}
+
+#[test]
+fn fit_width_shows_a_jpeg_scan_undistorted_and_part_by_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.pdf");
+    // A black square near the top and another near the bottom.
+    let (w, h) = (1190u16, 1684u16);
+    let jpeg = jpeg_rgb(w, h, |x, y| {
+        let square = |x0: u16, y0: u16| (x0..x0 + 200).contains(&x) && (y0..y0 + 200).contains(&y);
+        if square(400, 200) || square(700, 1400) {
+            [0; 3]
+        } else {
+            [255; 3]
+        }
+    });
+    image_page_pdf(&path, &jpeg, w as u32, h as u32);
+    let pdf = PdfBook::open(&path).unwrap();
+    // 1190 wide: one image pixel is one screen pixel.
+    let (vw, vh) = (1190u32, 900u32);
+    let ink = |page: &GreyPage| -> (u32, u32, u32, u32) {
+        let mut found = (u32::MAX, u32::MAX, 0, 0);
+        for (i, _) in page.pixels.iter().enumerate().filter(|(_, &v)| v < 128) {
+            let (x, y) = (i as u32 % vw, i as u32 / vw);
+            found = (
+                found.0.min(x),
+                found.1.min(y),
+                found.2.max(x),
+                found.3.max(y),
+            );
+        }
+        found
+    };
+    let near = |got: (u32, u32, u32, u32), want: (u32, u32, u32, u32)| {
+        let close = |a: u32, b: u32| a.abs_diff(b) <= 3;
+        assert!(
+            close(got.0, want.0)
+                && close(got.1, want.1)
+                && close(got.2, want.2)
+                && close(got.3, want.3),
+            "ink at {got:?}, expected {want:?}"
+        );
+    };
+    let parts = pdf.parts_for_page(0, vw, vh, PdfZoom::FitWidth);
+    assert_eq!(parts, 2);
+    let render = |part: usize| {
+        pdf.request_page(0, part, vw, vh, PdfZoom::FitWidth);
+        wait_page(&pdf, pdf.key_for(0, part, vw, vh, PdfZoom::FitWidth)).expect("part")
+    };
+    near(ink(&render(0)), (400, 200, 600, 400));
+    // The last part ends at the bottom of the page.
+    near(ink(&render(1)), (700, 616, 900, 816));
+}
+
+#[test]
+fn layered_scan_draws_masked_ink_on_white_paper_under_invisible_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layers.pdf");
+    let paper = |_: u16, _: u16| [214, 206, 188];
+    let layers = [
+        Layer {
+            jpeg: jpeg_rgb(400, 566, paper),
+            size: (400, 566),
+            mask: None,
+        },
+        Layer {
+            jpeg: jpeg_rgb(1190, 1684, |_, _| [30, 28, 26]),
+            size: (1190, 1684),
+            mask: Some((
+                jpeg_grey(1190, 1684, |x, y| {
+                    let line = (200..1000).contains(&x) && (300..1300).contains(&y);
+                    if line && (y / 20) % 2 == 0 {
+                        255
+                    } else {
+                        0
+                    }
+                }),
+                (1190, 1684),
+            )),
+        },
+    ];
+    let render = |mode: i64| {
+        layers_page_pdf(&path, &layers, Some(mode));
+        let pdf = PdfBook::open(&path).unwrap();
+        assert!(pdf.has_text());
+        pdf.request_page(0, 0, 595, 842, PdfZoom::FitPage);
+        wait_page(&pdf, pdf.key_for(0, 0, 595, 842, PdfZoom::FitPage)).expect("page")
+    };
+    let page = render(3);
+    let at = |x: usize, y: usize| page.pixels[y * 595 + x];
+    assert!(at(50, 50) > 245, "paper {}", at(50, 50));
+    assert!(at(300, 205) < 20, "ink {}", at(300, 205));
+    assert!(at(300, 215) > 235, "between lines {}", at(300, 215));
 }
 
 #[test]
