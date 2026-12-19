@@ -292,13 +292,52 @@ fn extra_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
     {
         let mut s = fresh(false);
         s.apply_action(Action::OpenSettings, &mut d);
-        shot(&d, "settings.png");
+        for (tab, name) in [
+            (ruelle_core::SettingsTab::Display, "settings-display.png"),
+            (ruelle_core::SettingsTab::Sync, "settings-sync.png"),
+            (ruelle_core::SettingsTab::Books, "settings-books.png"),
+            (ruelle_core::SettingsTab::Device, "settings-device.png"),
+        ] {
+            s.apply_action(Action::SetSettingsTab(tab), &mut d);
+            shot(&d, name);
+        }
+        s.state.nostos_connected = false;
+        s.apply_action(
+            Action::SetSettingsTab(ruelle_core::SettingsTab::Sync),
+            &mut d,
+        );
+        shot(&d, "settings-not-paired.png");
+        s.state.nostos_connected = true;
         s.state.update_state = ruelle_core::UpdateState::Available {
             version: "0.3.3".into(),
             size_bytes: 9_400_000,
         };
-        s.render(&mut d, RefreshMode::Full);
+        s.apply_action(
+            Action::SetSettingsTab(ruelle_core::SettingsTab::Device),
+            &mut d,
+        );
         shot(&d, "settings-update.png");
+        s.state.update_state = ruelle_core::UpdateState::Idle;
+        s.apply_action(
+            Action::SetSettingsTab(ruelle_core::SettingsTab::Device),
+            &mut d,
+        );
+        s.apply_action(Action::ArmRevertToNickel, &mut d);
+        shot(&d, "settings-nickel-confirm.png");
+    }
+    {
+        // A panel without a warm light leaves the Warmth row out.
+        let mut no_warmth = SimDisplay::new(profile);
+        no_warmth.set_has_warmth(false);
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenSettings, &mut no_warmth);
+        s.apply_action(
+            Action::SetSettingsTab(ruelle_core::SettingsTab::Display),
+            &mut no_warmth,
+        );
+        no_warmth
+            .save_png(&out_dir.join("settings-display-no-warmth.png"))
+            .expect("save screenshot");
     }
     {
         let mut s = fresh(false);
@@ -418,13 +457,41 @@ fn extra_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
     {
         let mut s = fresh(true);
         s.apply_action(Action::OpenSettings, &mut d);
-        shot(&d, "dark-settings.png");
+        for (tab, name) in [
+            (
+                ruelle_core::SettingsTab::Display,
+                "dark-settings-display.png",
+            ),
+            (ruelle_core::SettingsTab::Sync, "dark-settings-sync.png"),
+            (ruelle_core::SettingsTab::Books, "dark-settings-books.png"),
+            (ruelle_core::SettingsTab::Device, "dark-settings-device.png"),
+        ] {
+            s.apply_action(Action::SetSettingsTab(tab), &mut d);
+            shot(&d, name);
+        }
+        s.state.nostos_connected = false;
+        s.apply_action(
+            Action::SetSettingsTab(ruelle_core::SettingsTab::Sync),
+            &mut d,
+        );
+        shot(&d, "dark-settings-not-paired.png");
+        s.state.nostos_connected = true;
         s.state.update_state = ruelle_core::UpdateState::Available {
             version: "0.3.3".into(),
             size_bytes: 9_400_000,
         };
-        s.render(&mut d, RefreshMode::Full);
+        s.apply_action(
+            Action::SetSettingsTab(ruelle_core::SettingsTab::Device),
+            &mut d,
+        );
         shot(&d, "dark-settings-update.png");
+        s.state.update_state = ruelle_core::UpdateState::Idle;
+        s.apply_action(
+            Action::SetSettingsTab(ruelle_core::SettingsTab::Device),
+            &mut d,
+        );
+        s.apply_action(Action::ArmRevertToNickel, &mut d);
+        shot(&d, "dark-settings-nickel-confirm.png");
         s.apply_action(Action::OpenWifi, &mut d);
         s.state.wifi_status = None;
         s.render(&mut d, RefreshMode::Full);
@@ -830,14 +897,25 @@ fn run() -> Result<(), String> {
     display.save_png(&out_dir.join("19-keyboard-accents.png"))?;
     shell.apply_action(Action::DismissAccents, &mut display);
 
-    // 9. Settings screen (Nostos pairing, Auto-progress sync, Frontlight, Sleep, Storage, USB, Export, Revert)
+    // 9. Settings tabs (Nostos pairing, Sync, Storage/USB/export, Device/update)
     shell.apply_action(Action::OpenSettings, &mut display);
-    display.save_png(&out_dir.join("10-settings.png"))?;
+    for (tab, name) in [
+        (ruelle_core::SettingsTab::Display, "10-settings-display.png"),
+        (ruelle_core::SettingsTab::Sync, "10-settings-sync.png"),
+        (ruelle_core::SettingsTab::Books, "10-settings-books.png"),
+        (ruelle_core::SettingsTab::Device, "10-settings-device.png"),
+    ] {
+        shell.apply_action(Action::SetSettingsTab(tab), &mut display);
+        display.save_png(&out_dir.join(name))?;
+    }
     shell.state.update_state = ruelle_core::UpdateState::Available {
         version: "0.3.3".into(),
         size_bytes: 9_400_000,
     };
-    shell.render(&mut display, RefreshMode::Partial);
+    shell.apply_action(
+        Action::SetSettingsTab(ruelle_core::SettingsTab::Device),
+        &mut display,
+    );
     display.save_png(&out_dir.join("22-settings-update.png"))?;
     shell.state.update_state = ruelle_core::UpdateState::Idle;
 
@@ -948,7 +1026,11 @@ fn run() -> Result<(), String> {
     display.save_png(&out_dir.join("31-dark-display-light.png"))?;
     shell.apply_action(Action::CloseReaderOverlay, &mut display);
     shell.apply_action(Action::OpenSettings, &mut display);
-    display.save_png(&out_dir.join("32-dark-settings.png"))?;
+    shell.apply_action(
+        Action::SetSettingsTab(ruelle_core::SettingsTab::Display),
+        &mut display,
+    );
+    display.save_png(&out_dir.join("32-dark-settings-display.png"))?;
     shell.apply_action(Action::OpenBook(0), &mut display);
     shell.apply_action(Action::HighlightParagraph(0), &mut display);
     shell.apply_action(Action::OpenNoteComposer, &mut display);

@@ -44,6 +44,11 @@ impl SimDisplay {
         self.profile
     }
 
+    /// Simulate a panel without a warm frontlight channel.
+    pub fn set_has_warmth(&mut self, has_warmth: bool) {
+        self.spec.has_warmth = has_warmth;
+    }
+
     pub fn panel_rgba(&self) -> &[u8] {
         &self.panel
     }

@@ -94,6 +94,36 @@ impl DisplayTab {
     }
 }
 
+/// Tab the Settings screen opens on; remembers the last used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Display,
+    Sync,
+    Books,
+    Device,
+}
+
+impl SettingsTab {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Display => "display",
+            Self::Sync => "sync",
+            Self::Books => "books",
+            Self::Device => "device",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "sync" => Self::Sync,
+            "books" => Self::Books,
+            "device" => Self::Device,
+            _ => Self::Display,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryFilter {
     #[default]
@@ -1081,6 +1111,8 @@ pub struct AppState {
     pub typography: TypographySettings,
     /// Last Display sheet tab used (Text or Light).
     pub display_tab: DisplayTab,
+    /// Last Settings tab used (Display, Sync, Books or Device).
+    pub settings_tab: SettingsTab,
     /// Kept Page/Text choice per PDF book id ("page" or "text").
     pub pdf_view_modes: HashMap<String, String>,
     /// Kept Fit page/Fit width choice per PDF book id.
@@ -1282,6 +1314,21 @@ impl AppState {
             .as_deref()
             .map(DisplayTab::from_name)
             .unwrap_or_default();
+        let settings_tab = store
+            .get_kv("settings_tab")?
+            .as_deref()
+            .map(SettingsTab::from_name)
+            .unwrap_or_default();
+        let frontlight_percent = store
+            .get_kv("frontlight_percent")?
+            .and_then(|v| v.parse::<u8>().ok())
+            .map(|v| v.min(100))
+            .unwrap_or(35);
+        let warmth_percent = store
+            .get_kv("warmth_percent")?
+            .and_then(|v| v.parse::<u8>().ok())
+            .map(|v| v.min(100))
+            .unwrap_or(40);
 
         let pdf_view_modes = store
             .get_kv("pdf_view_modes")?
@@ -1334,6 +1381,7 @@ impl AppState {
             goto_page_draft: String::new(),
             typography,
             display_tab,
+            settings_tab,
             pdf_view_modes,
             pdf_zooms,
             pending_highlight: None,
@@ -1346,8 +1394,8 @@ impl AppState {
             new_topic_kind_id: None,
             note_draft: String::new(),
             battery_percent: 84,
-            frontlight_percent: 35,
-            warmth_percent: 40,
+            frontlight_percent,
+            warmth_percent,
             nostos_connected,
             nostos_server_url: server_url,
             device_name,
@@ -1742,6 +1790,7 @@ impl AppState {
             goto_page_draft: String::new(),
             typography: typo,
             display_tab: DisplayTab::Text,
+            settings_tab: SettingsTab::Display,
             pdf_view_modes: HashMap::new(),
             pdf_zooms: HashMap::new(),
             pending_highlight: None,
@@ -3917,6 +3966,41 @@ impl AppState {
             self.display_tab = tab;
             let _ = self.store.set_kv("display_tab", tab.as_str());
         }
+    }
+
+    pub fn set_settings_tab(&mut self, tab: SettingsTab) {
+        if self.settings_tab != tab {
+            self.settings_tab = tab;
+            let _ = self.store.set_kv("settings_tab", tab.as_str());
+        }
+    }
+
+    pub fn set_frontlight_percent(&mut self, percent: u8) {
+        let percent = percent.min(100);
+        if self.frontlight_percent != percent {
+            self.frontlight_percent = percent;
+            let _ = self
+                .store
+                .set_kv("frontlight_percent", &percent.to_string());
+        }
+    }
+
+    pub fn set_warmth_percent(&mut self, percent: u8) {
+        let percent = percent.min(100);
+        if self.warmth_percent != percent {
+            self.warmth_percent = percent;
+            let _ = self.store.set_kv("warmth_percent", &percent.to_string());
+        }
+    }
+
+    /// Persist the current light values after a slider drag ends.
+    pub fn save_light(&self) {
+        let _ = self
+            .store
+            .set_kv("frontlight_percent", &self.frontlight_percent.to_string());
+        let _ = self
+            .store
+            .set_kv("warmth_percent", &self.warmth_percent.to_string());
     }
 
     /// Marks a book "unread" (Not started), "reading" or "finished" by hand.
