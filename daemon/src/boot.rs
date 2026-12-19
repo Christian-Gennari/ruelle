@@ -1,11 +1,11 @@
 //! Boot-time kiosk takeover controls, safe revert to stock Kobo Nickel,
-//! and the 3-crashes-in-30s crash-loop guard.
+//! and the 3-crashes-in-10-minutes crash-loop guard.
 
 use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_CRASH_LIMIT: usize = 3;
-pub const DEFAULT_CRASH_WINDOW_SECS: u64 = 30;
+pub const DEFAULT_CRASH_WINDOW_SECS: u64 = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrashOutcome {
@@ -33,7 +33,7 @@ pub fn request_revert(data_dir: &Path) -> Result<(), String> {
 }
 
 /// Record a non-zero Ruelle exit at `now_epoch_secs` and enforce the
-/// 3-crashes-in-30s crash-loop guard.
+/// 3-crashes-in-10-minutes crash-loop guard.
 pub fn record_crash_and_evaluate(
     data_dir: &Path,
     now_epoch_secs: u64,

@@ -295,16 +295,16 @@ fn ipc_timeout_for(req: &DaemonRequest) -> Duration {
 fn ipc_error_text(err: &io::Error) -> String {
     match err.kind() {
         io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => {
-            "ruelled is not running".into()
+            "background service not running".into()
         }
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-            "ruelled did not answer in time".into()
+            "background service did not answer in time".into()
         }
         io::ErrorKind::UnexpectedEof
         | io::ErrorKind::BrokenPipe
         | io::ErrorKind::ConnectionReset
-        | io::ErrorKind::ConnectionAborted => "ruelled closed the connection".into(),
-        _ => "ruelled is unreachable".into(),
+        | io::ErrorKind::ConnectionAborted => "background service stopped".into(),
+        _ => "background service unreachable".into(),
     }
 }
 
@@ -442,35 +442,31 @@ fn send_daemon_ipc_with_timeout(
     req: &DaemonRequest,
     timeout: Duration,
 ) -> Result<DaemonResponse, String> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| format!("ruelled unreachable: {}", ipc_error_text(&e)))?;
+    let mut stream = UnixStream::connect(socket).map_err(|e| ipc_error_text(&e))?;
     stream
         .set_read_timeout(Some(timeout))
-        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
+        .map_err(|e| ipc_error_text(&e))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
+        .map_err(|e| ipc_error_text(&e))?;
     let encoded = serde_json::to_string(req).map_err(|_| "cannot encode request".to_string())?;
     stream
         .write_all(encoded.as_bytes())
-        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
-    stream
-        .write_all(b"\n")
-        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
-    stream
-        .flush()
-        .map_err(|e| format!("ruelled IPC: {}", ipc_error_text(&e)))?;
+        .map_err(|e| ipc_error_text(&e))?;
+    stream.write_all(b"\n").map_err(|e| ipc_error_text(&e))?;
+    stream.flush().map_err(|e| ipc_error_text(&e))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     match reader.read_line(&mut line) {
-        Ok(0) => return Err("ruelled closed the connection".into()),
+        Ok(0) => return Err("background service stopped".into()),
         Ok(_) => {}
-        Err(e) => return Err(format!("ruelled IPC: {}", ipc_error_text(&e))),
+        Err(e) => return Err(ipc_error_text(&e)),
     }
     if line.trim().is_empty() {
-        return Err("ruelled sent an invalid answer".into());
+        return Err("background service sent an invalid answer".into());
     }
-    serde_json::from_str(line.trim()).map_err(|_| "ruelled sent an invalid answer".into())
+    serde_json::from_str(line.trim())
+        .map_err(|_| "background service sent an invalid answer".into())
 }
 
 fn spawn_ipc(
@@ -1359,7 +1355,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                         &mut shell,
                         &mut display,
                         op.kind,
-                        Err("ruelled closed the connection".into()),
+                        Err("background service stopped".into()),
                         &mut manual_sync,
                         &mut status_rx,
                         &mut initial_reindex,
@@ -1405,9 +1401,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                             shell.state.fail_sync(message);
                         }
                         Err(e) => {
-                            shell
-                                .state
-                                .fail_sync(format!("No answer from ruelled: {e}"));
+                            shell.state.fail_sync(e);
                         }
                     }
                     shell.render(&mut display, RefreshMode::Partial);
@@ -1445,7 +1439,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     manual_sync = None;
                     status_rx = None;
-                    shell.state.fail_sync("No answer from ruelled");
+                    shell.state.fail_sync("background service stopped");
                     shell.render(&mut display, RefreshMode::Partial);
                 }
             }
@@ -1704,7 +1698,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                err.contains("closed") || err.contains("did not answer"),
+                err.contains("stopped") || err.contains("did not answer"),
                 "{err}"
             );
             server.join().unwrap();

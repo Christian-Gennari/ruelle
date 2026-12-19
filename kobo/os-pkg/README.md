@@ -35,9 +35,11 @@ See [spec/04-hardware.md](../../spec/04-hardware.md) for the reasons behind each
    ```text
    /mnt/onboard/.kobo/KoboRoot.tgz
    ```
-3. Safely eject your Kobo. It will unpack `KoboRoot.tgz`, reboot once, install
-   the guarded `/etc/init.d/rcS` hook (saving `/etc/init.d/rcS.ruelle.bak`),
-   power down Wi-Fi, and boot straight into **Ruelle OS**.
+3. Safely eject your Kobo. On a supported model it will unpack `KoboRoot.tgz`,
+   reboot once, install the guarded `/etc/init.d/rcS` hook (saving
+   `/etc/init.d/rcS.ruelle.bak`), power down Wi-Fi, and boot straight into
+   **Ruelle OS**. On an unsupported or unrecognized model the hook is not
+   installed and stock Nickel starts.
 
 ## Safety & Reversible Revert to Stock Kobo Nickel
 
@@ -54,6 +56,14 @@ See [spec/04-hardware.md](../../spec/04-hardware.md) for the reasons behind each
   writes `/mnt/onboard/.adds/ruelle/crash-revert`, powers off Wi-Fi, and hands
   off straight to stock Kobo Nickel. It does not detect a Ruelle that runs but draws
   nothing on the screen.
+- **In-app update safety:** An in-app update keeps a complete copy of the
+  previous files under `/mnt/onboard/.adds/ruelle/update/rollback` until the new
+  shell runs for 20 seconds. If the new version crashes at start 3 times, the
+  boot shim restores the previous files and starts the previous Ruelle instead
+  of staying on a broken version. Reader data (books, notes, places) is never
+  part of the replaced files. A power loss during the file swap restores the
+  old files on the next start, and leftover downloads and staging files are
+  cleaned.
 - **Daemon and relaunch supervision:** If `ruelled` dies while the shell runs
   (not stopped by the boot shim), Wi-Fi is powered off, the stale socket is
   removed, and `ruelled` restarts after a pause that grows to 60 s. The shell
@@ -63,8 +73,11 @@ See [spec/04-hardware.md](../../spec/04-hardware.md) for the reasons behind each
 - **Log size cap:** `shell.log`, `ruelled.log`, and `wifi.log` in `/tmp` are
   truncated in place to keep each below 256 KB, keeping the newest part.
 - **Full uninstall:** Run `/mnt/onboard/.adds/ruelle/scripts/uninstall.sh` in a shell
-  on the Kobo (SSH). It restores the saved `rcS` and removes the udev rule. It does not
-  touch `Books/`, `Ruelle-Highlights.md`, or the files in `.adds/ruelle`. The release
+  on the Kobo (SSH). It restores the saved `rcS`, removes the udev rule, and removes
+  Ruelle's takeover markers. It does not touch `Books/`, `Ruelle-Highlights.md`, or
+  the files in `.adds/ruelle` (including `ruelle.db` with notes and reading places).
+  Running it twice is harmless. If the saved `rcS` backup is missing or damaged, it
+  leaves `rcS` as is and removes `enabled`, so stock Nickel still starts. The release
   package has no SSH server; see [the dev agent](../dev-agent/README.md).
 - **If you delete `.adds/ruelle` instead:** Nickel starts, but the hook and the udev rule
   stay on the Kobo and do nothing. This also deletes `ruelle.db`, which holds your
