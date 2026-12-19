@@ -3482,28 +3482,6 @@ impl AppState {
         }
     }
 
-    /// Group every stored book by work. Books without `work_id` are each
-    /// their own work. Hidden paper-only editions stay in their work group
-    /// so their notes still count for the shown entry.
-    fn work_groups(&self) -> Vec<Vec<usize>> {
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut by_work: HashMap<&str, usize> = HashMap::new();
-        for (idx, book) in self.books.iter().enumerate() {
-            match Self::nonempty_work_id(book) {
-                Some(work) => {
-                    if let Some(&group) = by_work.get(work) {
-                        groups[group].push(idx);
-                    } else {
-                        by_work.insert(work, groups.len());
-                        groups.push(vec![idx]);
-                    }
-                }
-                None => groups.push(vec![idx]),
-            }
-        }
-        groups
-    }
-
     fn work_group_for_index(&self, idx: usize) -> Vec<usize> {
         let Some(book) = self.books.get(idx) else {
             return Vec::new();
@@ -3566,13 +3544,47 @@ impl AppState {
     /// One library entry per work, shown as its preferred edition. Books
     /// with `has_file = false` and no local file stay out of the shelf.
     pub fn library_entries(&self) -> Vec<(usize, &Book)> {
-        self.work_groups()
-            .into_iter()
-            .filter_map(|group| {
-                self.preferred_edition_index(&group)
-                    .map(|idx| (idx, &self.books[idx]))
-            })
-            .collect()
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for book in &self.books {
+            if let Some(work) = Self::nonempty_work_id(book) {
+                *counts.entry(work).or_insert(0) += 1;
+            }
+        }
+        let mut multi: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, book) in self.books.iter().enumerate() {
+            if let Some(work) = Self::nonempty_work_id(book) {
+                if counts.get(work).copied().unwrap_or(0) > 1 {
+                    multi.entry(work).or_default().push(idx);
+                }
+            }
+        }
+        let chosen: HashMap<&str, Option<usize>> = multi
+            .iter()
+            .map(|(work, group)| (*work, self.preferred_edition_index(group)))
+            .collect();
+        let mut out = Vec::with_capacity(self.books.len());
+        let mut emitted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (idx, book) in self.books.iter().enumerate() {
+            match Self::nonempty_work_id(book) {
+                Some(work) => {
+                    if counts.get(work).copied().unwrap_or(0) == 1 {
+                        if Self::edition_visible(book) {
+                            out.push((idx, book));
+                        }
+                    } else if emitted.insert(work) {
+                        if let Some(Some(preferred)) = chosen.get(work) {
+                            out.push((*preferred, &self.books[*preferred]));
+                        }
+                    }
+                }
+                None => {
+                    if Self::edition_visible(book) {
+                        out.push((idx, book));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Visible editions of the work containing `book_id`, ordered EPUB then PDF.
@@ -3626,28 +3638,41 @@ impl AppState {
         let Some(work) = Self::nonempty_work_id(book) else {
             return self.highlights_for_book(&book.id);
         };
+        // Most works have one visible edition; never scan every highlight
+        // against every book for the common case.
+        let mut editions = self
+            .books
+            .iter()
+            .filter(|b| Self::nonempty_work_id(b) == Some(work));
+        let first = editions.next();
+        let second = editions.next();
+        if let (Some(first), None) = (first, second) {
+            return self.highlights_for_book(&first.id);
+        }
+        let ids: std::collections::HashSet<&str> = self
+            .books
+            .iter()
+            .filter(|b| Self::nonempty_work_id(b) == Some(work))
+            .map(|b| b.id.as_str())
+            .collect();
         self.highlights
             .iter()
-            .filter(|h| {
-                self.books
-                    .iter()
-                    .any(|b| b.id == h.book_id && Self::nonempty_work_id(b) == Some(work))
-            })
+            .filter(|h| ids.contains(h.book_id.as_str()))
             .count()
     }
 
     /// The library entry shown in "Continue reading" (one per work).
     pub fn continue_reading_book(&self) -> Option<usize> {
-        let entries = self.library_entries();
         if self.active_book_index < self.books.len() {
             let active_work = self.work_group_for_index(self.active_book_index);
-            if let Some(&(idx, book)) = entries.iter().find(|(idx, _)| active_work.contains(idx)) {
+            if let Some(idx) = self.preferred_edition_index(&active_work) {
+                let book = &self.books[idx];
                 if book.percent > 0 && book.percent < 100 {
                     return Some(idx);
                 }
             }
         }
-        entries
+        self.library_entries()
             .into_iter()
             .find(|(_, book)| book.percent > 0 && book.percent < 100)
             .map(|(idx, _)| idx)
@@ -3655,72 +3680,106 @@ impl AppState {
 
     pub fn filtered_books(&self) -> Vec<(usize, &Book)> {
         let needle = reader::fold_for_search(self.library_search_query.trim());
-        let highlight_counts: Option<HashMap<String, usize>> =
+        let highlight_counts: Option<(Vec<usize>, Vec<usize>)> =
             (self.library_filter == LibraryFilter::Highlights).then(|| {
-                let by_id: HashMap<&str, String> = self
-                    .books
-                    .iter()
-                    .map(|b| (b.id.as_str(), Self::edition_work_key(b)))
-                    .collect();
-                let mut counts = HashMap::new();
+                // Key each book by the representative index of its work, so
+                // counting highlights never allocates a key per highlight.
+                let mut work_rep: HashMap<&str, usize> = HashMap::new();
+                let mut book_key: Vec<usize> = Vec::with_capacity(self.books.len());
+                let mut key_by_id: HashMap<&str, usize> = HashMap::with_capacity(self.books.len());
+                for (i, b) in self.books.iter().enumerate() {
+                    let key = match Self::nonempty_work_id(b) {
+                        Some(work) => *work_rep.entry(work).or_insert(i),
+                        None => i,
+                    };
+                    book_key.push(key);
+                    key_by_id.insert(b.id.as_str(), key);
+                }
+                let mut counts = vec![0usize; self.books.len()];
                 for h in &self.highlights {
-                    if let Some(key) = by_id.get(h.book_id.as_str()) {
-                        *counts.entry(key.clone()).or_insert(0) += 1;
+                    if let Some(&key) = key_by_id.get(h.book_id.as_str()) {
+                        counts[key] += 1;
                     }
                 }
-                counts
+                (book_key, counts)
             });
         let mut list: Vec<(usize, &Book)> = self
             .library_entries()
             .into_iter()
-            .filter(|(_, b)| match self.library_filter {
+            .filter(|(idx, b)| match self.library_filter {
                 LibraryFilter::All => true,
                 LibraryFilter::Reading => b.percent > 0 && b.percent < 100,
                 LibraryFilter::Unread => b.percent == 0,
-                LibraryFilter::Highlights => highlight_counts
-                    .as_ref()
-                    .and_then(|counts| counts.get(&Self::edition_work_key(b)))
-                    .is_some_and(|&count| count > 0),
-            })
-            .filter(|(_, b)| {
-                needle.is_empty()
-                    || reader::fold_for_search(&b.title).contains(&needle)
-                    || reader::fold_for_search(&b.author).contains(&needle)
+                LibraryFilter::Highlights => {
+                    highlight_counts.as_ref().is_some_and(|(keys, counts)| {
+                        keys.get(*idx)
+                            .and_then(|&key| counts.get(key))
+                            .is_some_and(|&count| count > 0)
+                    })
+                }
             })
             .collect();
 
         match self.library_sort {
             LibrarySort::Recent => {
+                if !needle.is_empty() {
+                    list.retain(|(_, b)| {
+                        reader::fold_for_search(&b.title).contains(&needle)
+                            || reader::fold_for_search(&b.author).contains(&needle)
+                    });
+                }
                 list.sort_by(|(ia, a), (ib, b)| {
                     b.last_opened_at
                         .cmp(&a.last_opened_at)
                         .then_with(|| ia.cmp(ib))
                 });
+                list
             }
             LibrarySort::Title => {
-                list.sort_by(|(ia, a), (ib, b)| {
-                    reader::fold_for_search(&a.title)
-                        .cmp(&reader::fold_for_search(&b.title))
-                        .then_with(|| {
-                            reader::fold_for_search(&a.author)
-                                .cmp(&reader::fold_for_search(&b.author))
-                        })
-                        .then_with(|| ia.cmp(ib))
+                let mut keyed: Vec<(usize, &Book, String, String)> = list
+                    .into_iter()
+                    .map(|(i, b)| {
+                        (
+                            i,
+                            b,
+                            reader::fold_for_search(&b.title),
+                            reader::fold_for_search(&b.author),
+                        )
+                    })
+                    .collect();
+                if !needle.is_empty() {
+                    keyed.retain(|(_, _, title, author)| {
+                        title.contains(&needle) || author.contains(&needle)
+                    });
+                }
+                keyed.sort_by(|(ia, _, ta, aa), (ib, _, tb, ab)| {
+                    ta.cmp(tb).then_with(|| aa.cmp(ab)).then_with(|| ia.cmp(ib))
                 });
+                keyed.into_iter().map(|(i, b, _, _)| (i, b)).collect()
             }
             LibrarySort::Author => {
-                list.sort_by(|(ia, a), (ib, b)| {
-                    reader::fold_for_search(&a.author)
-                        .cmp(&reader::fold_for_search(&b.author))
-                        .then_with(|| {
-                            reader::fold_for_search(&a.title)
-                                .cmp(&reader::fold_for_search(&b.title))
-                        })
-                        .then_with(|| ia.cmp(ib))
+                let mut keyed: Vec<(usize, &Book, String, String)> = list
+                    .into_iter()
+                    .map(|(i, b)| {
+                        (
+                            i,
+                            b,
+                            reader::fold_for_search(&b.author),
+                            reader::fold_for_search(&b.title),
+                        )
+                    })
+                    .collect();
+                if !needle.is_empty() {
+                    keyed.retain(|(_, _, author, title)| {
+                        author.contains(&needle) || title.contains(&needle)
+                    });
+                }
+                keyed.sort_by(|(ia, _, aa, ta), (ib, _, ab, tb)| {
+                    aa.cmp(ab).then_with(|| ta.cmp(tb)).then_with(|| ia.cmp(ib))
                 });
+                keyed.into_iter().map(|(i, b, _, _)| (i, b)).collect()
             }
         }
-        list
     }
 
     /// Highlight indices for the Notes view, newest first, matching the
@@ -3743,11 +3802,25 @@ impl AppState {
     /// in-memory normalized substring matching for non-FTS queries).
     pub fn filtered_topics(&self, query: &str) -> Vec<&Topic> {
         let kind = self.active_kind_filter.as_deref();
+        if query.trim().is_empty() {
+            let mut out: Vec<&Topic> = self
+                .topics
+                .iter()
+                .filter(|t| kind.is_none_or(|k| t.kind_id.as_deref() == Some(k)))
+                .collect();
+            out.sort_by(|a, b| a.normalized_name.cmp(&b.normalized_name));
+            return out;
+        }
         if let Ok(rows) = self.store.search_topics_fts(query, kind) {
-            let ids: Vec<String> = rows.into_iter().map(|r| r.topic_id).collect();
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(t) = self.topics.iter().find(|t| t.id == id) {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let found = self
+                    .topic_index
+                    .get(&row.topic_id)
+                    .and_then(|&idx| self.topics.get(idx))
+                    .filter(|t| t.id == row.topic_id)
+                    .or_else(|| self.topics.iter().find(|t| t.id == row.topic_id));
+                if let Some(t) = found {
                     out.push(t);
                 }
             }

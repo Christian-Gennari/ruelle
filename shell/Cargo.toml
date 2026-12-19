@@ -20,3 +20,4 @@ libc.workspace = true
 [dev-dependencies]
 tempfile = { workspace = true }
 lopdf = { workspace = true }
+rusqlite = { workspace = true }
