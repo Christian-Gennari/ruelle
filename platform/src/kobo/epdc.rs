@@ -150,7 +150,12 @@ pub enum PixelFormat {
 
 /// Map logical Ruelle `RefreshMode` to the exact hardware waveform ID for each
 /// Kobo SoC family (including Kaleido 3 color waveforms on Clara/Libra Colour).
-pub fn select_waveform(epdc: EpdcFamily, is_kaleido3: bool, mode: RefreshMode) -> (u32, u32) {
+pub fn select_waveform(
+    epdc: EpdcFamily,
+    is_kaleido3: bool,
+    dark: bool,
+    mode: RefreshMode,
+) -> (u32, u32) {
     // Returns (waveform_mode, update_mode: 0 = partial, 1 = full)
     match epdc {
         EpdcFamily::Imx6Mxcfb => match mode {
@@ -167,7 +172,10 @@ pub fn select_waveform(epdc: EpdcFamily, is_kaleido3: bool, mode: RefreshMode) -
             (_, RefreshMode::FastMono) => (1, 0), // HWTCON_WAVEFORM_MODE_DU (fast mono)
             (true, RefreshMode::Partial) => (10, 0), // HWTCON_WAVEFORM_MODE_GCC16 partial color
             (true, RefreshMode::Full) => (10, 1), // HWTCON_WAVEFORM_MODE_GCC16 full color
-            (false, RefreshMode::Partial) => (2, 0), // HWTCON_WAVEFORM_MODE_GC16 partial
+            // GLKW16 only redraws black areas when it is sent as a full update.
+            (false, RefreshMode::Partial) if dark => (9, 1), // HWTCON_WAVEFORM_MODE_GLKW16
+            (false, RefreshMode::Full) if dark => (8, 1),    // HWTCON_WAVEFORM_MODE_GCK16
+            (false, RefreshMode::Partial) => (2, 0),         // HWTCON_WAVEFORM_MODE_GC16 partial
             (false, RefreshMode::Full) => (2, 1), // HWTCON_WAVEFORM_MODE_GC16 full flashing clear
         },
     }
@@ -184,13 +192,42 @@ pub fn pack_rgba_to_fb(
     fmt: PixelFormat,
     flipped_180: bool,
 ) {
+    pack_rgba_to_fb_rect(
+        src_rgba,
+        dst_fb,
+        width,
+        height,
+        line_length,
+        fmt,
+        flipped_180,
+        Rect::full(width, height),
+    );
+}
+
+/// Pack only the pixels inside `rect`; pixels outside keep their existing
+/// framebuffer values (they are unchanged since the previous flush).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_rgba_to_fb_rect(
+    src_rgba: &[u8],
+    dst_fb: &mut [u8],
+    width: u32,
+    height: u32,
+    line_length: usize,
+    fmt: PixelFormat,
+    flipped_180: bool,
+    rect: Rect,
+) {
     let w = width as usize;
     let h = height as usize;
+    let x0 = (rect.x as usize).min(w);
+    let y0 = (rect.y as usize).min(h);
+    let x1 = (rect.x as usize + rect.width as usize).min(w);
+    let y1 = (rect.y as usize + rect.height as usize).min(h);
 
-    for y in 0..h {
+    for y in y0..y1 {
         let dst_y = if flipped_180 { h - 1 - y } else { y };
         let row_off = dst_y * line_length;
-        for x in 0..w {
+        for x in x0..x1 {
             let dst_x = if flipped_180 { w - 1 - x } else { x };
             let sidx = (y * w + x) * 4;
             let r = src_rgba[sidx];
@@ -241,6 +278,7 @@ pub struct KoboDisplay {
     spec: DisplaySpec,
     epdc: EpdcFamily,
     is_kaleido3: bool,
+    dark: bool,
     flipped_180: bool,
     marker: u32,
     staging: Vec<u8>,
@@ -377,6 +415,7 @@ impl KoboDisplay {
             epdc,
             is_kaleido3: info.is_kaleido3,
             flipped_180: false,
+            dark: false,
             marker: 1,
             staging: vec![255u8; (width * height * 4) as usize],
         })
@@ -391,7 +430,8 @@ impl KoboDisplay {
             return;
         }
 
-        let (waveform_mode, update_mode) = select_waveform(self.epdc, self.is_kaleido3, mode);
+        let (waveform_mode, update_mode) =
+            select_waveform(self.epdc, self.is_kaleido3, self.dark, mode);
         self.marker = self.marker.wrapping_add(1).max(1);
         let fd = self.fb_file.as_raw_fd();
 
@@ -519,7 +559,7 @@ impl Display for KoboDisplay {
                 self.mmap_len - self.fb_offset,
             )
         };
-        pack_rgba_to_fb(
+        pack_rgba_to_fb_rect(
             &self.staging,
             fb_slice,
             self.spec.width,
@@ -527,8 +567,13 @@ impl Display for KoboDisplay {
             self.line_length,
             self.pixel_format,
             self.flipped_180,
+            rect,
         );
         self.dispatch_epdc_update(rect, mode);
+    }
+
+    fn set_dark(&mut self, dark: bool) {
+        self.dark = dark;
     }
 }
 
@@ -546,25 +591,62 @@ mod tests {
     #[test]
     fn waveform_selection_handles_all_three_soc_families_and_kaleido3() {
         assert_eq!(
-            select_waveform(EpdcFamily::Imx6Mxcfb, false, RefreshMode::FastMono),
+            select_waveform(EpdcFamily::Imx6Mxcfb, false, false, RefreshMode::FastMono),
             (4, 0)
         );
         assert_eq!(
-            select_waveform(EpdcFamily::SunxiB300, false, RefreshMode::Full),
+            select_waveform(EpdcFamily::SunxiB300, false, false, RefreshMode::Full),
             (0x04, 1)
         );
         assert_eq!(
-            select_waveform(EpdcFamily::MediatekHwtcon, true, RefreshMode::Partial),
+            select_waveform(
+                EpdcFamily::MediatekHwtcon,
+                true,
+                false,
+                RefreshMode::Partial
+            ),
             (10, 0)
         );
         assert_eq!(
-            select_waveform(EpdcFamily::MediatekHwtcon, false, RefreshMode::Partial),
+            select_waveform(
+                EpdcFamily::MediatekHwtcon,
+                false,
+                false,
+                RefreshMode::Partial
+            ),
             (2, 0)
         );
         assert_eq!(
-            select_waveform(EpdcFamily::MediatekHwtcon, false, RefreshMode::FastMono),
+            select_waveform(
+                EpdcFamily::MediatekHwtcon,
+                false,
+                false,
+                RefreshMode::FastMono
+            ),
             (1, 0)
         );
+    }
+
+    #[test]
+    fn dark_pages_use_the_black_page_waveforms_on_mono_mediatek_only() {
+        let mtk = EpdcFamily::MediatekHwtcon;
+        assert_eq!(
+            select_waveform(mtk, false, true, RefreshMode::Partial),
+            (9, 1)
+        );
+        assert_eq!(select_waveform(mtk, false, true, RefreshMode::Full), (8, 1));
+        for (epdc, kaleido3) in [
+            (mtk, true),
+            (EpdcFamily::Imx6Mxcfb, false),
+            (EpdcFamily::SunxiB300, false),
+        ] {
+            for mode in [RefreshMode::Partial, RefreshMode::Full] {
+                assert_eq!(
+                    select_waveform(epdc, kaleido3, true, mode),
+                    select_waveform(epdc, kaleido3, false, mode)
+                );
+            }
+        }
     }
 
     #[test]
@@ -605,5 +687,47 @@ mod tests {
         // Pixel 0 becomes white, pixel 1 becomes BGRA red (0, 0, 255, 255)
         assert_eq!(&bgra_flipped[0..4], &[255, 255, 255, 255]);
         assert_eq!(&bgra_flipped[4..8], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn rect_packing_updates_only_the_requested_region() {
+        let src = [255u8, 0, 0, 255, 255, 255, 255, 255];
+        let mut partial = [7u8; 4];
+        pack_rgba_to_fb_rect(
+            &src,
+            &mut partial,
+            2,
+            1,
+            2,
+            PixelFormat::Gray8,
+            false,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 1,
+            },
+        );
+        assert_eq!(partial, [7u8; 4]);
+        pack_rgba_to_fb_rect(
+            &src,
+            &mut partial,
+            2,
+            1,
+            2,
+            PixelFormat::Gray8,
+            false,
+            Rect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        );
+        assert_eq!(partial[0], 7);
+        assert_eq!(partial[1], 255);
+        let mut full = [0u8; 2];
+        pack_rgba_to_fb(&src, &mut full, 2, 1, 2, PixelFormat::Gray8, false);
+        assert_eq!(&partial[1..2], &full[1..2]);
     }
 }

@@ -385,9 +385,10 @@ pub struct Shell {
     touch_start: Option<(i32, i32, Instant)>,
     /// Base letter whose accent row is open on the keyboard.
     accent_key: Option<char>,
-    /// RGBA of the last frame sent to the display, so each refresh only
-    /// updates the pixels that changed.
-    last_frame: Vec<u8>,
+    /// Reusable RGBA frame buffers: the last frame sent to the display (for
+    /// diffing) and a work buffer to draw the next frame into.
+    last_pixmap: Option<Pixmap>,
+    work_pixmap: Option<Pixmap>,
     /// Whether the active display has a warm frontlight channel.
     pub(crate) has_warmth: bool,
     /// Sliders drawn by the current render.
@@ -396,6 +397,22 @@ pub struct Shell {
     active_slider: Option<SliderKind>,
     /// Live draft value while dragging a slider (font size value or percent).
     slider_draft: Option<(SliderKind, f32)>,
+}
+
+fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height: u32, rect: Rect) {
+    let pixels = display.pixels_mut();
+    if rect.x == 0 && rect.y == 0 && rect.width == width && rect.height == height {
+        pixels.copy_from_slice(frame);
+        return;
+    }
+    let stride = width as usize * 4;
+    let x0 = rect.x as usize * 4;
+    let len = rect.width as usize * 4;
+    let y_end = (rect.y + rect.height) as usize;
+    for y in rect.y as usize..y_end {
+        let start = y * stride + x0;
+        pixels[start..start + len].copy_from_slice(&frame[start..start + len]);
+    }
 }
 
 impl Shell {
@@ -422,7 +439,8 @@ impl Shell {
             partial_count: 0,
             touch_start: None,
             accent_key: None,
-            last_frame: Vec::new(),
+            last_pixmap: None,
+            work_pixmap: None,
             has_warmth: true,
             slider_zones: Vec::new(),
             active_slider: None,
@@ -432,6 +450,21 @@ impl Shell {
 
     pub fn take_signals(&mut self) -> Vec<ShellSignal> {
         std::mem::take(&mut self.pending_signals)
+    }
+
+    fn adjust_typography<D: Display>(
+        &mut self,
+        display: &D,
+        f: impl FnOnce(&mut ruelle_core::reader::TypographySettings),
+    ) {
+        let spec = display.spec();
+        let m = Metrics::for_dpi(spec.dpi);
+        let dpi = spec.dpi;
+        self.state
+            .adjust_typography_with_page_frame(f, move |typo| {
+                let scaled = typo.scaled_for_dpi(dpi);
+                screens::reader_page_frame(m, spec.height as f32, scaled.font_size_px)
+            });
     }
 
     pub fn render<D: Display>(&mut self, display: &mut D, requested_mode: RefreshMode) {
@@ -524,7 +557,13 @@ impl Shell {
         };
 
         draw::set_dark_mode(self.state.typography.night_mode);
-        let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
+        display.set_dark(self.state.typography.night_mode);
+        let mut pixmap = match self.work_pixmap.take() {
+            Some(pixmap) if pixmap.width() == spec.width && pixmap.height() == spec.height => {
+                pixmap
+            }
+            _ => Pixmap::new(spec.width, spec.height).expect("valid display dimensions"),
+        };
         pixmap.fill(draw::ink::paper());
         self.hit_zones.clear();
         self.paragraph_zones.clear();
@@ -569,18 +608,25 @@ impl Shell {
         let frame = pixmap.data();
         let rect = if let Some((rect, _)) = forced {
             Some(rect)
-        } else if mode == RefreshMode::Full || self.last_frame.len() != frame.len() {
+        } else if mode == RefreshMode::Full
+            || self
+                .last_pixmap
+                .as_ref()
+                .is_none_or(|p| p.width() != spec.width || p.height() != spec.height)
+        {
             Some(Rect::full(spec.width, spec.height))
         } else {
-            changed_rect(&self.last_frame, frame, spec.width, spec.height)
+            let previous = self.last_pixmap.as_ref().map(Pixmap::data).unwrap_or(&[]);
+            changed_rect(previous, frame, spec.width, spec.height)
         };
-        self.last_frame.clear();
-        self.last_frame.extend_from_slice(frame);
-        let Some(rect) = rect else {
-            return; // Nothing changed on screen.
-        };
-        display.pixels_mut().copy_from_slice(frame);
-        display.flush(rect, mode);
+        if let Some(rect) = rect {
+            copy_frame_rect(display, frame, spec.width, spec.height, rect);
+            display.flush(rect, mode);
+            let old = self.last_pixmap.replace(pixmap);
+            self.work_pixmap = old;
+        } else {
+            self.work_pixmap = Some(pixmap);
+        }
     }
 
     /// Render a calm full-refresh sleep screen right before suspending Kobo
@@ -588,11 +634,18 @@ impl Shell {
     pub fn render_sleep_screen<D: Display>(&mut self, display: &mut D) {
         let spec = display.spec();
         let m = Metrics::for_dpi(spec.dpi);
-        let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
+        let mut pixmap = match self.work_pixmap.take() {
+            Some(pixmap) if pixmap.width() == spec.width && pixmap.height() == spec.height => {
+                pixmap
+            }
+            _ => Pixmap::new(spec.width, spec.height).expect("valid display dimensions"),
+        };
         self.paint_sleep(&mut pixmap, m, spec.is_color);
-        self.last_frame.clear();
+        display.set_dark(false);
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
+        self.last_pixmap = None;
+        self.work_pixmap = Some(pixmap);
     }
 
     /// Render a clear full-refresh screen while `/mnt/onboard` is exported to
@@ -601,11 +654,18 @@ impl Shell {
         let spec = display.spec();
         let m = Metrics::for_dpi(spec.dpi);
         draw::set_dark_mode(self.state.typography.night_mode);
-        let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
+        display.set_dark(self.state.typography.night_mode);
+        let mut pixmap = match self.work_pixmap.take() {
+            Some(pixmap) if pixmap.width() == spec.width && pixmap.height() == spec.height => {
+                pixmap
+            }
+            _ => Pixmap::new(spec.width, spec.height).expect("valid display dimensions"),
+        };
         self.paint_usb(&mut pixmap, m);
-        self.last_frame.clear();
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
+        self.last_pixmap = None;
+        self.work_pixmap = Some(pixmap);
     }
 
     pub fn handle_input<D: Display>(&mut self, event: InputEvent, display: &mut D) -> bool {
@@ -1581,40 +1641,38 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::FontLarger => {
-                self.state.adjust_typography(|t| t.increase_font());
+                self.adjust_typography(display, |t| t.increase_font());
                 self.slider_draft = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::FontSmaller => {
-                self.state.adjust_typography(|t| t.decrease_font());
+                self.adjust_typography(display, |t| t.decrease_font());
                 self.slider_draft = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::SetFontSizeStop(index) => {
-                self.state
-                    .adjust_typography(|t| t.set_font_size_stop(index));
+                self.adjust_typography(display, |t| t.set_font_size_stop(index));
                 self.slider_draft = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::CycleMargin => {
-                self.state.adjust_typography(|t| t.cycle_margin());
+                self.adjust_typography(display, |t| t.cycle_margin());
                 self.render(display, RefreshMode::Partial);
             }
             Action::SetMarginStop(index) => {
-                self.state.adjust_typography(|t| t.set_margin_stop(index));
+                self.adjust_typography(display, |t| t.set_margin_stop(index));
                 self.render(display, RefreshMode::Partial);
             }
             Action::CycleLineHeight => {
-                self.state.adjust_typography(|t| t.cycle_line_height());
+                self.adjust_typography(display, |t| t.cycle_line_height());
                 self.render(display, RefreshMode::Partial);
             }
             Action::SetLineHeightStop(index) => {
-                self.state
-                    .adjust_typography(|t| t.set_line_height_stop(index));
+                self.adjust_typography(display, |t| t.set_line_height_stop(index));
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleTypeface => {
-                self.state.adjust_typography(|t| {
+                self.adjust_typography(display, |t| {
                     t.typeface = match t.typeface {
                         Typeface::Serif => Typeface::Sans,
                         Typeface::Sans => Typeface::Serif,
@@ -1623,7 +1681,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::SetTypeface(face) => {
-                self.state.adjust_typography(|t| t.typeface = face);
+                self.adjust_typography(display, |t| t.typeface = face);
                 self.render(display, RefreshMode::Partial);
             }
             Action::SetBrightness(percent) => {
