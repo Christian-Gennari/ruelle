@@ -362,6 +362,7 @@ struct FontLineMeasure {
     serif_bold: ab_glyph::FontArc,
     sans: ab_glyph::FontArc,
     sans_bold: ab_glyph::FontArc,
+    mono: ab_glyph::FontArc,
 }
 
 impl ruelle_core::reader::LineMeasure for FontLineMeasure {
@@ -394,7 +395,42 @@ impl ruelle_core::reader::LineMeasure for FontLineMeasure {
             &self.serif_bold,
             &self.sans,
             &self.sans_bold,
+            &self.mono,
         ))
+    }
+
+    fn measure_rich(
+        &self,
+        request: &ruelle_core::layout::RichLayoutRequest<'_>,
+        byte_start: usize,
+        byte_end: usize,
+        char_start: u32,
+        _char_end: u32,
+    ) -> f32 {
+        draw::measure_rich_range(
+            request,
+            byte_start,
+            byte_end,
+            char_start,
+            &self.serif,
+            &self.serif_italic,
+            &self.serif_bold,
+            &self.sans,
+            &self.sans_bold,
+            &self.mono,
+        )
+    }
+
+    fn measure_face(&self, text: &str, face: ruelle_core::layout::FontFace, size_px: f32) -> f32 {
+        let font = match face {
+            ruelle_core::layout::FontFace::Serif => &self.serif,
+            ruelle_core::layout::FontFace::SerifItalic => &self.serif_italic,
+            ruelle_core::layout::FontFace::SerifBold => &self.serif_bold,
+            ruelle_core::layout::FontFace::Sans => &self.sans,
+            ruelle_core::layout::FontFace::SansBold => &self.sans_bold,
+            ruelle_core::layout::FontFace::Mono => &self.mono,
+        };
+        draw::measure_text(font, text, size_px)
     }
 }
 
@@ -464,6 +500,7 @@ impl Shell {
             serif_bold: fonts.display.clone(),
             sans: fonts.sans.clone(),
             sans_bold: fonts.sans_bold.clone(),
+            mono: fonts.mono.clone(),
         }));
         Self {
             state,

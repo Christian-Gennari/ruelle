@@ -3,7 +3,8 @@
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use ruelle_core::layout::{
     block_base_style, font_face, inline_style_at, is_nbsp, transform_text, FontFace, GlyphMeasure,
-    InlineStyle, LaidItem, RichImageBox, RichLayoutRequest, RichLineBox, RichParagraph,
+    InlineStyle, LaidItem, RichImageBox, RichInlineImageBox, RichLayoutRequest, RichLineBox,
+    RichParagraph,
 };
 use ruelle_core::reader::Typeface;
 use ruelle_protocol::HighlightColour;
@@ -50,7 +51,7 @@ impl Drop for LightPaletteGuard {
 
 /// Bundled typefaces (SIL Open Font License, see `shell/fonts/`):
 /// Newsreader for titles, book text and navigation; Hanken Grotesk for
-/// running heads, labels, numbers and buttons.
+/// running heads, labels, numbers and buttons; JetBrains Mono for code.
 pub struct FontPack {
     /// Newsreader Regular (text optical size): book text and body copy.
     pub serif: FontArc,
@@ -62,6 +63,8 @@ pub struct FontPack {
     pub sans: FontArc,
     /// Hanken Grotesk SemiBold: running heads, labels and buttons.
     pub sans_bold: FontArc,
+    /// JetBrains Mono Regular: code blocks and inline code.
+    pub mono: FontArc,
 }
 
 const NEWSREADER_REGULAR: &[u8] = include_bytes!("../fonts/Newsreader-Regular.ttf");
@@ -69,6 +72,7 @@ const NEWSREADER_ITALIC: &[u8] = include_bytes!("../fonts/Newsreader-Italic.ttf"
 const NEWSREADER_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-DisplayMedium.ttf");
 const HANKEN_REGULAR: &[u8] = include_bytes!("../fonts/HankenGrotesk-Regular.ttf");
 const HANKEN_SEMIBOLD: &[u8] = include_bytes!("../fonts/HankenGrotesk-SemiBold.ttf");
+const CODE_MONO: &[u8] = include_bytes!("../fonts/CodeMono-Regular.ttf");
 
 /// Greek-capable fallbacks used only for glyphs the bundled Latin subsets do
 /// not cover. EB Garamond (OFL) matches the serif book faces; DejaVu Sans
@@ -126,6 +130,7 @@ impl FontPack {
             display: embedded(NEWSREADER_DISPLAY, "Newsreader Display Medium")?,
             sans,
             sans_bold: embedded(HANKEN_SEMIBOLD, "Hanken Grotesk SemiBold")?,
+            mono: embedded(CODE_MONO, "JetBrains Mono Regular")?,
         };
         let greek_serif = static_font(&GREEK_SERIF_FONT, GREEK_SERIF, "Greek serif fallback");
         let greek_italic = static_font(
@@ -140,6 +145,7 @@ impl FontPack {
         register_fallback(&pack.sans, greek_sans);
         // DejaVu Sans Regular is already as dark as Hanken Grotesk SemiBold.
         register_fallback(&pack.sans_bold, greek_sans);
+        register_fallback(&pack.mono, greek_sans);
         Ok(pack)
     }
 }
@@ -1590,6 +1596,7 @@ struct RichMeasurer<'a> {
     serif_bold: &'a FontArc,
     sans: &'a FontArc,
     sans_bold: &'a FontArc,
+    mono: &'a FontArc,
 }
 
 impl GlyphMeasure for RichMeasurer<'_> {
@@ -1600,6 +1607,7 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::SerifBold => self.serif_bold,
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
+            FontFace::Mono => self.mono,
         };
         let metrics = self.cache.get(font, size_px);
         if text.is_ascii() {
@@ -1656,6 +1664,7 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::SerifBold => self.serif_bold,
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
+            FontFace::Mono => self.mono,
         };
         let metrics = self.cache.get(font, size_px);
         (
@@ -1678,6 +1687,7 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::SerifBold => self.serif_bold,
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
+            FontFace::Mono => self.mono,
         };
         let metrics = self.cache.get(font, size_px);
         if metrics.ascii_kern.is_empty() {
@@ -1714,6 +1724,40 @@ impl GlyphMeasure for RichMeasurer<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn measure_rich_range(
+    request: &RichLayoutRequest<'_>,
+    byte_start: usize,
+    byte_end: usize,
+    char_start: u32,
+    serif: &FontArc,
+    serif_italic: &FontArc,
+    serif_bold: &FontArc,
+    sans: &FontArc,
+    sans_bold: &FontArc,
+    mono: &FontArc,
+) -> f32 {
+    FONT_METRICS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut measurer = RichMeasurer {
+            cache: &mut cache,
+            serif,
+            serif_italic,
+            serif_bold,
+            sans,
+            sans_bold,
+            mono,
+        };
+        ruelle_core::layout::measure_rich_range(
+            request,
+            byte_start,
+            byte_end,
+            char_start,
+            &mut measurer,
+        )
+    })
+}
+
 pub fn layout_rich(
     request: &RichLayoutRequest<'_>,
     serif: &FontArc,
@@ -1721,6 +1765,7 @@ pub fn layout_rich(
     serif_bold: &FontArc,
     sans: &FontArc,
     sans_bold: &FontArc,
+    mono: &FontArc,
 ) -> Vec<LaidItem> {
     FONT_METRICS.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -1731,6 +1776,7 @@ pub fn layout_rich(
             serif_bold,
             sans,
             sans_bold,
+            mono,
         };
         ruelle_core::layout::layout_paragraph(request, &mut measurer)
     })
@@ -1749,6 +1795,7 @@ fn font_for_face(fonts: &FontPack, face: FontFace) -> &FontArc {
         FontFace::SerifBold => &fonts.display,
         FontFace::Sans => &fonts.sans,
         FontFace::SansBold => &fonts.sans_bold,
+        FontFace::Mono => &fonts.mono,
     }
 }
 
@@ -1906,6 +1953,19 @@ pub fn draw_rich_line(
     text: &str,
     line: &RichLineBox,
 ) -> RichLineMetrics {
+    draw_rich_line_with_images(pixmap, fonts, typeface, paragraph, text, line, &[])
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn draw_rich_line_with_images(
+    pixmap: &mut Pixmap,
+    fonts: &FontPack,
+    typeface: Typeface,
+    paragraph: &RichParagraph,
+    text: &str,
+    line: &RichLineBox,
+    inline_images: &[RichInlineImageBox],
+) -> RichLineMetrics {
     let start_byte = (line.start_byte as usize).min(text.len());
     let end_byte = (line.end_byte as usize).min(text.len()).max(start_byte);
     let slice = &text[start_byte..end_byte];
@@ -1920,6 +1980,7 @@ pub fn draw_rich_line(
     let total_chars = line.end_char.saturating_sub(line.start_char) as usize;
     let mut char_x: Vec<f32> = Vec::with_capacity(total_chars + 1);
     let mut cursor_x = line.x;
+    let mut image_cursor = 0usize;
     let data = pixmap.data_mut();
 
     FONT_METRICS.with(|cell| {
@@ -1970,8 +2031,19 @@ pub fn draw_rich_line(
             };
             let mut prev: Option<GlyphId> = None;
             for (char_in_group, ch) in group.chars().enumerate() {
-                char_x.push(cursor_x);
                 let abs_char = rel_char + char_in_group as u32;
+                while image_cursor < inline_images.len()
+                    && inline_images[image_cursor].at_char <= abs_char
+                {
+                    let im = &inline_images[image_cursor];
+                    if im.x > cursor_x {
+                        cursor_x = im.x;
+                    }
+                    cursor_x += im.advance;
+                    prev = None;
+                    image_cursor += 1;
+                }
+                char_x.push(cursor_x);
                 if ch == '\u{ad}' || ch == '\u{200b}' {
                     continue;
                 }
@@ -2013,6 +2085,14 @@ pub fn draw_rich_line(
             rel_char += run_len as u32;
             byte_in_slice += run_bytes;
             rest = &rest[run_bytes..];
+        }
+        while image_cursor < inline_images.len() {
+            let im = &inline_images[image_cursor];
+            if im.x > cursor_x {
+                cursor_x = im.x;
+            }
+            cursor_x += im.advance;
+            image_cursor += 1;
         }
         // Synthetic hyphen at the end of a hyphenated line (not part of the
         // highlighted text or word boxes).
@@ -2071,6 +2151,17 @@ pub fn rich_line_positions(
     text: &str,
     line: &RichLineBox,
 ) -> RichLineMetrics {
+    rich_line_positions_with_images(fonts, typeface, paragraph, text, line, &[])
+}
+
+pub fn rich_line_positions_with_images(
+    fonts: &FontPack,
+    typeface: Typeface,
+    paragraph: &RichParagraph,
+    text: &str,
+    line: &RichLineBox,
+    inline_images: &[RichInlineImageBox],
+) -> RichLineMetrics {
     let start_byte = (line.start_byte as usize).min(text.len());
     let end_byte = (line.end_byte as usize).min(text.len()).max(start_byte);
     let slice = &text[start_byte..end_byte];
@@ -2078,6 +2169,7 @@ pub fn rich_line_positions(
     let total_chars = line.end_char.saturating_sub(line.start_char) as usize;
     let mut char_x: Vec<f32> = Vec::with_capacity(total_chars + 1);
     let mut cursor_x = line.x;
+    let mut image_cursor = 0usize;
     FONT_METRICS.with(|cell| {
         let mut cache = cell.borrow_mut();
         let mut rel_char = line.start_char;
@@ -2113,8 +2205,19 @@ pub fn rich_line_positions(
             };
             let mut prev: Option<GlyphId> = None;
             for (char_in_group, ch) in group.chars().enumerate() {
-                char_x.push(cursor_x);
                 let abs_char = rel_char + char_in_group as u32;
+                while image_cursor < inline_images.len()
+                    && inline_images[image_cursor].at_char <= abs_char
+                {
+                    let im = &inline_images[image_cursor];
+                    if im.x > cursor_x {
+                        cursor_x = im.x;
+                    }
+                    cursor_x += im.advance;
+                    prev = None;
+                    image_cursor += 1;
+                }
+                char_x.push(cursor_x);
                 if ch == '\u{ad}' || ch == '\u{200b}' {
                     continue;
                 }
@@ -2135,6 +2238,14 @@ pub fn rich_line_positions(
             let _ = needs_transform;
             rel_char += run_len as u32;
             rest = &rest[run_bytes..];
+        }
+        while image_cursor < inline_images.len() {
+            let im = &inline_images[image_cursor];
+            if im.x > cursor_x {
+                cursor_x = im.x;
+            }
+            cursor_x += im.advance;
+            image_cursor += 1;
         }
     });
     char_x.push(cursor_x);
@@ -2158,7 +2269,25 @@ pub fn draw_epub_image(
     dark: bool,
     is_color: bool,
 ) {
-    let key = format!("{}\0{}\0{}", doc.file_sha256, img.href, dark);
+    draw_epub_image_at(
+        pixmap, doc, &img.href, img.x, img.y, img.width, img.height, fonts, dark, is_color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_epub_image_at(
+    pixmap: &mut Pixmap,
+    doc: &ruelle_core::reader::BookDocument,
+    href: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    fonts: &FontPack,
+    dark: bool,
+    is_color: bool,
+) {
+    let key = format!("{}\0{}\0{}", doc.file_sha256, href, dark);
     let cached = RICH_IMAGE_CACHE.with(|cell| {
         let cache = cell.borrow();
         cache
@@ -2169,7 +2298,7 @@ pub fn draw_epub_image(
     let source = match cached {
         Some(pm) => pm,
         None => {
-            let Some(bytes) = ruelle_core::layout::load_image_bytes(doc, &img.href) else {
+            let Some(bytes) = ruelle_core::layout::load_image_bytes(doc, href) else {
                 return;
             };
             let Some(mut pm) = decode_image_to_pixmap_with_fonts(&bytes, Some(fonts)) else {
@@ -2193,9 +2322,7 @@ pub fn draw_epub_image(
             pm
         }
     };
-    draw_pixmap_fit(
-        pixmap, &source, img.x, img.y, img.width, img.height, !is_color,
-    );
+    draw_pixmap_fit(pixmap, &source, x, y, width, height, !is_color);
 }
 
 // ---------------------------------------------------------------------------

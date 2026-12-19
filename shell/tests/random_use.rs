@@ -1549,6 +1549,7 @@ fn run_sequence(
             display: fonts.display.clone(),
             sans: fonts.sans.clone(),
             sans_bold: fonts.sans_bold.clone(),
+            mono: fonts.mono.clone(),
         },
     );
     let mut display = TestDisplay::new(profile);
@@ -1803,6 +1804,7 @@ fn clone_fonts(fonts: &FontPack) -> FontPack {
         display: fonts.display.clone(),
         sans: fonts.sans.clone(),
         sans_bold: fonts.sans_bold.clone(),
+        mono: fonts.mono.clone(),
     }
 }
 
