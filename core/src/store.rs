@@ -195,10 +195,11 @@ impl RuelleStore {
         }
         match Self::open_at(&path_buf) {
             Ok(store) => Ok(store),
-            Err(err) if is_database_corruption(&err) => {
+            Err(err) if is_database_corruption(&err) || is_file_missing(&err) => {
                 // ruelle-shell and ruelled open the database at the same time.
                 // Only one may move the damaged file; the other must then use
-                // the new one, not move it away too.
+                // the new one, not move it away too. A file that vanished while
+                // it was being read is that move in progress.
                 let mut lock_path = path_buf.as_os_str().to_os_string();
                 lock_path.push(".recovery-lock");
                 let lock = std::fs::File::create(lock_path)?;
@@ -276,14 +277,38 @@ impl RuelleStore {
         Ok(())
     }
 
+    /// ruelle-shell and ruelled open the database at the same time. SQLite
+    /// does not wait for the busy timeout when two connections switch to WAL
+    /// together, so wait here instead.
     fn configure_and_migrate(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.try_configure_and_migrate() {
+                Err(err) if is_database_busy(&err) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn try_configure_and_migrate(&self) -> Result<()> {
         self.conn.execute_batch(
             "
             PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
-
+            ",
+        )?;
+        // One writer at a time: the column check below must not race with the
+        // same migration in the other process.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        tx.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS books (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -388,21 +413,19 @@ impl RuelleStore {
         // them keeps every existing row as its own book with a file.
         let mut columns = Vec::new();
         {
-            let mut stmt = self.conn.prepare("PRAGMA table_info(books)")?;
+            let mut stmt = tx.prepare("PRAGMA table_info(books)")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
             for row in rows {
                 columns.push(row?);
             }
         }
         if !columns.iter().any(|c| c == "work_id") {
-            self.conn
-                .execute_batch("ALTER TABLE books ADD COLUMN work_id TEXT;")?;
+            tx.execute_batch("ALTER TABLE books ADD COLUMN work_id TEXT;")?;
         }
         if !columns.iter().any(|c| c == "has_file") {
-            self.conn.execute_batch(
-                "ALTER TABLE books ADD COLUMN has_file INTEGER NOT NULL DEFAULT 1;",
-            )?;
+            tx.execute_batch("ALTER TABLE books ADD COLUMN has_file INTEGER NOT NULL DEFAULT 1;")?;
         }
+        tx.commit()?;
 
         // Seed Nostos's 6 built-in TopicKinds if the table is empty.
         let kind_count: i64 = self
@@ -1489,6 +1512,21 @@ fn has_sqlite_header(path: &Path) -> Result<bool> {
         read += n;
     }
     Ok(read == header.len() && &header == b"SQLite format 3\0")
+}
+
+fn is_file_missing(err: &StoreError) -> bool {
+    matches!(err, StoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn is_database_busy(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Sql(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
 
 fn is_database_corruption(err: &StoreError) -> bool {

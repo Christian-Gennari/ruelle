@@ -129,6 +129,16 @@ pub enum FrontlightDriver {
     NtxIo { device: PathBuf },
 }
 
+impl FrontlightDriver {
+    /// True only for dual-channel white + amber ComfortLight PRO drivers.
+    pub fn has_warmth(&self) -> bool {
+        matches!(
+            self,
+            Self::SysfsBrightnessAndMixer { .. } | Self::SysfsDualWhiteAmber { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KoboHardwareInfo {
     pub model_id: u32,
@@ -170,6 +180,7 @@ pub fn detect_from_root(root: &Path) -> Option<KoboHardwareInfo> {
 
     let mut info = lookup_model(model_id, &resolved_codename);
     info.frontlight = detect_frontlight_driver(root, info.generation);
+    info.display.has_warmth = info.frontlight.has_warmth();
     info.battery_dir = detect_battery_dir(root);
     Some(info)
 }
@@ -287,6 +298,7 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
                 dpi: 300,
                 is_color: true,
                 has_page_buttons: false,
+                has_warmth: true,
                 model_label: "Kobo Clara Colour",
             },
             is_kaleido3: true,
@@ -338,6 +350,7 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
                 dpi: 300,
                 is_color: false,
                 has_page_buttons: false,
+                has_warmth: true,
                 model_label: "Kobo Clara 2E",
             },
             is_kaleido3: false,
@@ -409,6 +422,7 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
                 dpi: 300,
                 is_color: false,
                 has_page_buttons: true,
+                has_warmth: true,
                 model_label: "Kobo Sage",
             },
             is_kaleido3: false,
@@ -437,6 +451,7 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
                 dpi: 227,
                 is_color: false,
                 has_page_buttons: false,
+                has_warmth: true,
                 model_label: "Kobo Elipsa",
             },
             is_kaleido3: false,
@@ -466,6 +481,7 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
                 dpi: 300,
                 is_color: false,
                 has_page_buttons: true,
+                has_warmth: true,
                 model_label: "Kobo Libra H2O",
             },
             is_kaleido3: false,
@@ -494,6 +510,7 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
                 dpi: 300,
                 is_color: false,
                 has_page_buttons: true,
+                has_warmth: true,
                 model_label: "Kobo Forma",
             },
             is_kaleido3: false,
@@ -522,6 +539,7 @@ fn lookup_model(model_id: u32, codename: &str) -> KoboHardwareInfo {
                 dpi: 300,
                 is_color: false,
                 has_page_buttons: false,
+                has_warmth: true,
                 model_label: "Kobo Clara HD",
             },
             is_kaleido3: false,

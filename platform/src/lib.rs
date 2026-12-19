@@ -22,6 +22,9 @@ pub struct DisplaySpec {
     pub dpi: u16,
     pub is_color: bool,
     pub has_page_buttons: bool,
+    /// Whether the panel has a warm (amber) frontlight channel. Real Kobo
+    /// detection refines this from the detected frontlight driver.
+    pub has_warmth: bool,
     pub model_label: &'static str,
 }
 
@@ -53,6 +56,7 @@ impl DeviceProfile {
                 dpi: 300,
                 is_color: false,
                 has_page_buttons: false,
+                has_warmth: true,
                 model_label: "Kobo Clara BW",
             },
             Self::Libra2 => DisplaySpec {
@@ -61,6 +65,7 @@ impl DeviceProfile {
                 dpi: 300,
                 is_color: false,
                 has_page_buttons: true,
+                has_warmth: true,
                 model_label: "Kobo Libra 2",
             },
             Self::LibraColour => DisplaySpec {
@@ -69,6 +74,7 @@ impl DeviceProfile {
                 dpi: 300,
                 is_color: true,
                 has_page_buttons: true,
+                has_warmth: true,
                 model_label: "Kobo Libra Colour",
             },
             Self::Elipsa2e => DisplaySpec {
@@ -77,6 +83,7 @@ impl DeviceProfile {
                 dpi: 227,
                 is_color: false,
                 has_page_buttons: false,
+                has_warmth: true,
                 model_label: "Kobo Elipsa 2E",
             },
         }

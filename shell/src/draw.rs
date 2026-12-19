@@ -2,9 +2,44 @@
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use ruelle_protocol::HighlightColour;
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+thread_local! {
+    /// Current palette for this render thread. A thread-local keeps parallel
+    /// tests and multiple shells independent.
+    static DARK_THEME: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Set the colour palette used by every `ink::*` token on this thread.
+pub fn set_dark_mode(dark: bool) {
+    DARK_THEME.with(|theme| theme.set(dark));
+}
+
+pub fn dark_mode() -> bool {
+    DARK_THEME.with(|theme| theme.get())
+}
+
+/// Restores the previous palette when dropped. Used to draw real covers,
+/// typographic covers and the sleep screen with the light palette even in
+/// dark mode.
+pub struct LightPaletteGuard {
+    previous: bool,
+}
+
+pub fn force_light_palette() -> LightPaletteGuard {
+    let previous = dark_mode();
+    set_dark_mode(false);
+    LightPaletteGuard { previous }
+}
+
+impl Drop for LightPaletteGuard {
+    fn drop(&mut self) {
+        set_dark_mode(self.previous);
+    }
+}
 
 /// Bundled typefaces (SIL Open Font License, see `shell/fonts/`):
 /// Newsreader for titles, book text and navigation; Hanken Grotesk for
@@ -65,7 +100,10 @@ fn load_font_file(path: &str, role: &str) -> Result<FontArc, String> {
 
 /// Ruelle's ink-on-paper tokens. Every neutral uses equal RGB channels so
 /// Kaleido 3 colour panels never quantize grays into pink or lavender casts.
+/// The palette follows the thread-local theme set by the shell at the start
+/// of each render: light paper `#FFF` or dark e-ink paper `#000`.
 pub mod ink {
+    use super::dark_mode;
     use tiny_skia::Color;
 
     fn gray(v: u8) -> Color {
@@ -74,38 +112,38 @@ pub mod ink {
 
     /// Text, rules and the full stop.
     pub fn ink() -> Color {
-        gray(17)
+        gray(if dark_mode() { 238 } else { 17 })
     }
     /// Bookcloth: dark covers and the sleep screen.
     pub fn cloth() -> Color {
-        gray(43)
+        gray(if dark_mode() { 30 } else { 43 })
     }
-    /// Secondary text (7.5:1 on paper).
+    /// Secondary text (11.3:1 on dark paper, 7.5:1 on light paper).
     pub fn muted() -> Color {
-        gray(68)
+        gray(if dark_mode() { 190 } else { 68 })
     }
-    /// Tertiary text: inactive tabs, numerals (5.3:1 on paper).
+    /// Tertiary text: inactive tabs, numerals (7.1:1 on dark paper).
     pub fn faint() -> Color {
-        gray(107)
+        gray(if dark_mode() { 150 } else { 107 })
     }
     /// Linen: mid-gray covers and pending timeline rules.
     pub fn linen() -> Color {
-        gray(138)
+        gray(if dark_mode() { 128 } else { 138 })
     }
     /// Hairline rules between rows.
     pub fn rule() -> Color {
-        gray(153)
+        gray(if dark_mode() { 110 } else { 153 })
     }
     /// Light hairlines and the Amber pen wash.
     pub fn wash() -> Color {
-        gray(217)
+        gray(if dark_mode() { 60 } else { 217 })
     }
     /// Quiet fills: keyboard bed, note preview.
     pub fn quiet() -> Color {
-        gray(242)
+        gray(if dark_mode() { 24 } else { 242 })
     }
     pub fn paper() -> Color {
-        gray(255)
+        gray(if dark_mode() { 0 } else { 255 })
     }
 }
 
@@ -190,13 +228,24 @@ pub fn draw_ruelle_glyph(pixmap: &mut Pixmap, x: f32, y: f32, height: f32, color
     );
 }
 
-/// Soft paper-friendly pen tint used on Kaleido 3 colour panels.
+/// Soft paper-friendly pen tint used on Kaleido 3 colour panels. In dark
+/// mode the tints are deep and muted so the light ink stays readable over
+/// each pen and the four pens stay distinct.
 pub fn pen_tint(pen: HighlightColour) -> Color {
-    match pen {
-        HighlightColour::Amber => Color::from_rgba8(245, 224, 174, 255),
-        HighlightColour::Sage => Color::from_rgba8(206, 229, 209, 255),
-        HighlightColour::Blue => Color::from_rgba8(204, 223, 244, 255),
-        HighlightColour::Rose => Color::from_rgba8(242, 210, 216, 255),
+    if dark_mode() {
+        match pen {
+            HighlightColour::Amber => Color::from_rgba8(78, 62, 24, 255),
+            HighlightColour::Sage => Color::from_rgba8(34, 60, 42, 255),
+            HighlightColour::Blue => Color::from_rgba8(28, 50, 78, 255),
+            HighlightColour::Rose => Color::from_rgba8(74, 36, 46, 255),
+        }
+    } else {
+        match pen {
+            HighlightColour::Amber => Color::from_rgba8(245, 224, 174, 255),
+            HighlightColour::Sage => Color::from_rgba8(206, 229, 209, 255),
+            HighlightColour::Blue => Color::from_rgba8(204, 223, 244, 255),
+            HighlightColour::Rose => Color::from_rgba8(242, 210, 216, 255),
+        }
     }
 }
 
@@ -829,4 +878,77 @@ pub fn draw_pixmap_fit(
     let tf = Transform::from_scale(dw / sw, dh / sh).post_translate(dx, dy);
     dst.draw_pixmap(0, 0, to_draw.as_ref(), &paint, tf, None);
     (dx, dy, dw, dh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(color: Color) -> u8 {
+        let r = (color.red() * 255.0).round() as u8;
+        let g = (color.green() * 255.0).round() as u8;
+        let b = (color.blue() * 255.0).round() as u8;
+        assert_eq!((r, g, b), (r, r, r), "mono tokens must have equal RGB");
+        r
+    }
+
+    fn luminance(c: u8) -> f32 {
+        let s = c as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast(a: u8, b: u8) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn dark_palette_is_neutral_and_readable() {
+        let previous = dark_mode();
+        set_dark_mode(false);
+        assert_eq!(channel(ink::paper()), 255);
+        set_dark_mode(true);
+        assert_eq!(channel(ink::paper()), 0);
+        assert_eq!(channel(ink::ink()), 238);
+        assert_eq!(channel(ink::muted()), 190);
+        assert_eq!(channel(ink::faint()), 150);
+        assert_eq!(channel(ink::rule()), 110);
+        assert_eq!(channel(ink::wash()), 60);
+        assert_eq!(channel(ink::quiet()), 24);
+        set_dark_mode(previous);
+    }
+
+    #[test]
+    fn dark_muted_text_contrast_is_at_least_seven_to_one() {
+        let previous = dark_mode();
+        set_dark_mode(true);
+        let paper = channel(ink::paper());
+        let muted = channel(ink::muted());
+        let ratio = contrast(muted, paper);
+        set_dark_mode(previous);
+        assert!(ratio >= 7.0, "contrast {ratio}");
+    }
+
+    #[test]
+    fn dark_kaleido_pen_tints_stay_distinct_and_readable() {
+        let previous = dark_mode();
+        set_dark_mode(true);
+        let mut tints = Vec::new();
+        for pen in HighlightColour::ALL {
+            let tint = pen_tint(pen);
+            let luma = (0.2126 * tint.red() + 0.7152 * tint.green() + 0.0722 * tint.blue()) * 255.0;
+            assert!(luma < 90.0, "dark tint too bright: {luma}");
+            tints.push((tint.red(), tint.green(), tint.blue()));
+        }
+        set_dark_mode(previous);
+        for i in 0..tints.len() {
+            for j in (i + 1)..tints.len() {
+                assert_ne!(tints[i], tints[j], "pens {i} and {j} share a tint");
+            }
+        }
+    }
 }

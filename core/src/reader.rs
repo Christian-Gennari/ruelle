@@ -74,12 +74,48 @@ pub enum Typeface {
     Sans,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum FooterProgressMode {
-    #[default]
-    Book,
-    Chapter,
+/// Fixed stops for the Display sheet sliders and icon rows. Old saved values
+/// between stops are kept as they are until the reader changes that value.
+pub const FONT_SIZE_STOPS: [f32; 13] = [
+    36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0, 64.0, 68.0, 72.0, 76.0, 80.0, 84.0,
+];
+pub const LINE_HEIGHT_STOPS: [f32; 4] = [1.30, 1.40, 1.48, 1.68];
+pub const MARGIN_STOPS: [u32; 4] = [48, 64, 80, 96];
+
+/// Nearest stop index for a value, used when the reader moves a slider.
+pub fn nearest_stop_index(value: f32, stops: &[f32]) -> usize {
+    let mut best = 0usize;
+    let mut best_dist = f32::INFINITY;
+    for (i, &stop) in stops.iter().enumerate() {
+        let dist = (stop - value).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Index of a fixed stop if `value` is already on it.
+pub fn stop_index(value: f32, stops: &[f32]) -> Option<usize> {
+    stops.iter().position(|&stop| (stop - value).abs() < 1e-3)
+}
+
+fn next_stop_up(stops: &[f32], value: f32) -> f32 {
+    stops
+        .iter()
+        .copied()
+        .find(|&stop| stop > value + 1e-3)
+        .unwrap_or_else(|| *stops.last().unwrap_or(&value))
+}
+
+fn next_stop_down(stops: &[f32], value: f32) -> f32 {
+    stops
+        .iter()
+        .rev()
+        .copied()
+        .find(|&stop| stop < value - 1e-3)
+        .unwrap_or_else(|| *stops.first().unwrap_or(&value))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,10 +128,6 @@ pub struct TypographySettings {
     /// Pages between full e-ink flashes. `0` means only on chapter boundaries.
     pub full_refresh_interval: u32,
     pub night_mode: bool,
-    pub footer_progress: FooterProgressMode,
-    /// Running head and progress footer around the page. `false` gives the
-    /// text the whole screen; the reader menu still shows progress.
-    pub page_chrome: bool,
 }
 
 impl Default for TypographySettings {
@@ -108,8 +140,6 @@ impl Default for TypographySettings {
             typeface: Typeface::Serif,
             full_refresh_interval: 6,
             night_mode: false,
-            footer_progress: FooterProgressMode::Book,
-            page_chrome: true,
         }
     }
 }
@@ -127,42 +157,56 @@ impl TypographySettings {
             typeface: self.typeface,
             full_refresh_interval: self.full_refresh_interval,
             night_mode: self.night_mode,
-            footer_progress: self.footer_progress,
-            page_chrome: self.page_chrome,
         }
     }
 
     pub fn increase_font(&mut self) {
-        self.font_size_px = (self.font_size_px + 4.0).min(84.0);
+        self.font_size_px = next_stop_up(&FONT_SIZE_STOPS, self.font_size_px);
     }
 
     pub fn decrease_font(&mut self) {
-        self.font_size_px = (self.font_size_px - 4.0).max(36.0);
+        self.font_size_px = next_stop_down(&FONT_SIZE_STOPS, self.font_size_px);
     }
 
     pub fn cycle_margin(&mut self) {
-        self.margin_px = match self.margin_px {
-            0..=55 => 64,
-            56..=76 => 88,
-            _ => 48,
-        };
+        let current = self.margin_px as f32;
+        self.margin_px = MARGIN_STOPS
+            .iter()
+            .map(|&m| m as f32)
+            .find(|&m| m > current + 1e-3)
+            .unwrap_or(MARGIN_STOPS[0] as f32) as u32;
     }
 
     pub fn cycle_line_height(&mut self) {
-        self.line_height = if self.line_height < 1.38 {
-            1.48
-        } else if self.line_height < 1.60 {
-            1.68
-        } else {
-            1.30
-        };
+        self.line_height = LINE_HEIGHT_STOPS
+            .iter()
+            .copied()
+            .find(|&h| h > self.line_height + 1e-3)
+            .unwrap_or(LINE_HEIGHT_STOPS[0]);
     }
 
-    pub fn toggle_footer_progress(&mut self) {
-        self.footer_progress = match self.footer_progress {
-            FooterProgressMode::Book => FooterProgressMode::Chapter,
-            FooterProgressMode::Chapter => FooterProgressMode::Book,
-        };
+    pub fn font_size_stop_index(&self) -> Option<usize> {
+        stop_index(self.font_size_px, &FONT_SIZE_STOPS)
+    }
+
+    pub fn line_height_stop_index(&self) -> Option<usize> {
+        stop_index(self.line_height, &LINE_HEIGHT_STOPS)
+    }
+
+    pub fn margin_stop_index(&self) -> Option<usize> {
+        stop_index(self.margin_px as f32, &MARGIN_STOPS.map(|m| m as f32))
+    }
+
+    pub fn set_font_size_stop(&mut self, index: usize) {
+        self.font_size_px = FONT_SIZE_STOPS[index.min(FONT_SIZE_STOPS.len() - 1)];
+    }
+
+    pub fn set_line_height_stop(&mut self, index: usize) {
+        self.line_height = LINE_HEIGHT_STOPS[index.min(LINE_HEIGHT_STOPS.len() - 1)];
+    }
+
+    pub fn set_margin_stop(&mut self, index: usize) {
+        self.margin_px = MARGIN_STOPS[index.min(MARGIN_STOPS.len() - 1)];
     }
 
     pub fn set_full_refresh_interval(&mut self, pages: u32) {
@@ -614,10 +658,11 @@ impl Paginator {
             .max(200) as f32;
         let line_h = (typo.font_size_px * typo.line_height).max(1.0);
         let frame = layout.map(|l| l.frame).unwrap_or_else(|| {
-            let vertical_chrome = ((viewport_h as f32) * 0.18).clamp(180.0, 270.0);
+            // The reader text owns the whole screen, with only narrow paper
+            // margins above the first and below the last baseline.
             PageFrame {
-                first_baseline: vertical_chrome * 0.55,
-                last_baseline: viewport_h as f32 - vertical_chrome * 0.45,
+                first_baseline: 36.0 + typo.font_size_px,
+                last_baseline: viewport_h as f32 - 36.0,
                 paragraph_gap: typo.font_size_px * 0.52,
             }
         });

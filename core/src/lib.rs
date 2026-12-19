@@ -66,6 +66,30 @@ pub enum WifiEditField {
     Password,
 }
 
+/// Tab the reader's bottom Display sheet opens on; remembers the last used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayTab {
+    #[default]
+    Text,
+    Light,
+}
+
+impl DisplayTab {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "light" => Self::Light,
+            _ => Self::Text,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryFilter {
     #[default]
@@ -411,7 +435,17 @@ impl Book {
         };
         let last = self.total_pages.saturating_sub(1);
         let by_percent = (prog.percent as usize * last) / 100;
-        let page = if let Some(i) = self.pages.iter().position(|p| p.locator == prog.locator) {
+        let same_layout = prog.total_pages == self.total_pages
+            && prog.page_index < self.pages.len()
+            && self
+                .pages
+                .get(prog.page_index)
+                .is_some_and(|p| p.locator == prog.locator);
+        let page = if same_layout {
+            // The layout did not change, so the page index is exact even
+            // when several pages share a paragraph-level locator.
+            prog.page_index
+        } else if let Some(i) = self.pages.iter().position(|p| p.locator == prog.locator) {
             i
         } else if prog.total_pages == self.total_pages && prog.total_pages > 1 {
             prog.page_index
@@ -440,6 +474,49 @@ impl Book {
         if let Some(p) = self.pages.get(self.current_page) {
             self.chapter_title = p.chapter_title.clone();
         }
+    }
+
+    /// Restore an old saved position after the page frame changed (the
+    /// running head and footer moved to full-screen text). Re-paginate the
+    /// old frame, find the first words of the old page, and land on the new
+    /// page that holds those words instead of trusting the old page number.
+    pub fn place_at_legacy_progress(
+        &mut self,
+        prog: &StoredProgress,
+        old_pages: &[RenderedPage],
+    ) -> bool {
+        if old_pages.is_empty() || self.pages.is_empty() {
+            return false;
+        }
+        let old_idx = prog.page_index.min(old_pages.len() - 1);
+        let old = &old_pages[old_idx];
+        let Some(first) = old.paragraphs.first() else {
+            return false;
+        };
+        let (chapter, paragraph, start_char) =
+            (old.chapter_index, first.paragraph_index, first.start_char);
+        let mut found = None;
+        for (i, page) in self.pages.iter().enumerate() {
+            if page.chapter_index != chapter {
+                continue;
+            }
+            for pp in &page.paragraphs {
+                if pp.paragraph_index == paragraph && pp.start_char <= start_char {
+                    found = Some(i);
+                }
+            }
+        }
+        let Some(page) = found else {
+            return false;
+        };
+        self.current_page = page.min(self.total_pages.saturating_sub(1));
+        if let Some(p) = self.pages.get(self.current_page) {
+            self.chapter_title = p.chapter_title.clone();
+        }
+        if self.total_pages > 1 {
+            self.percent = ((self.current_page * 100) / (self.total_pages - 1)).min(100) as u8;
+        }
+        true
     }
 
     pub fn active_page(&self) -> Option<&RenderedPage> {
@@ -620,6 +697,11 @@ pub struct AppState {
     pub goto_page_open: bool,
     pub goto_page_draft: String,
     pub typography: TypographySettings,
+    /// Last Display sheet tab used (Text or Light).
+    pub display_tab: DisplayTab,
+    /// Saved settings came from the release with running head/footer
+    /// (`page_chrome`), so old reading positions are re-anchored by text.
+    pub legacy_page_chrome: bool,
 
     // Book search (#75)
     pub book_search_query: String,
@@ -692,10 +774,24 @@ impl AppState {
     }
 
     pub fn from_store(store: RuelleStore, viewport_w: u32, viewport_h: u32) -> store::Result<Self> {
-        let typography = store
-            .get_kv("typography")?
-            .and_then(|json| serde_json::from_str::<TypographySettings>(&json).ok())
+        let typography_raw = store.get_kv("typography")?;
+        let legacy_page_chrome = typography_raw.as_deref().is_some_and(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|v| v.get("page_chrome").and_then(|b| b.as_bool()))
+                == Some(true)
+        });
+        let typography = typography_raw
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<TypographySettings>(json).ok())
             .unwrap_or_default();
+        if legacy_page_chrome {
+            // Rewrite the saved settings in the new shape so the migration
+            // runs only once.
+            if let Ok(json) = serde_json::to_string(&typography) {
+                let _ = store.set_kv("typography", &json);
+            }
+        }
         let topic_kinds = store.list_topic_kinds()?;
         let stored_topics = store.list_topics(None)?;
         let topics: Vec<Topic> = stored_topics
@@ -787,6 +883,11 @@ impl AppState {
             .get_kv(EDITION_CHOICES_KEY)?
             .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
             .unwrap_or_default();
+        let display_tab = store
+            .get_kv("display_tab")?
+            .as_deref()
+            .map(DisplayTab::from_name)
+            .unwrap_or_default();
 
         let screen = if books.is_empty() && !nostos_connected {
             Screen::FirstRun
@@ -825,6 +926,8 @@ impl AppState {
             goto_page_open: false,
             goto_page_draft: String::new(),
             typography,
+            display_tab,
+            legacy_page_chrome,
             book_search_query: String::new(),
             book_search_results: BookSearchResults::default(),
             book_search_page: 0,
@@ -1214,6 +1317,8 @@ impl AppState {
             goto_page_open: false,
             goto_page_draft: String::new(),
             typography: typo,
+            display_tab: DisplayTab::Text,
+            legacy_page_chrome: false,
             book_search_query: String::new(),
             book_search_results: BookSearchResults::default(),
             book_search_page: 0,
@@ -1646,9 +1751,54 @@ impl AppState {
         book.loaded = true;
         book.current_page = 0;
         self.repaginate_book(idx);
+        let prog = self.books[idx].saved_progress.clone();
+        let legacy_pages = if self.legacy_page_chrome
+            && prog.as_ref().is_some_and(|p| p.total_pages > 1)
+        {
+            let scaled = self.scaled_typography();
+            let frame =
+                legacy_chrome_page_frame(self.viewport_h, self.viewport_dpi, scaled.font_size_px);
+            let doc = self.books[idx].document.clone();
+            let layout = self
+                .line_measure
+                .as_deref()
+                .map(|measure| Layout { measure, frame });
+            Some(Paginator::paginate_with(
+                &doc,
+                self.viewport_w,
+                self.viewport_h,
+                &scaled,
+                layout,
+            ))
+        } else {
+            None
+        };
         let book = &mut self.books[idx];
-        let prog = book.saved_progress.clone();
-        book.place_at_saved_progress(prog.as_ref());
+        let migrated = match (prog.as_ref(), legacy_pages.as_ref()) {
+            (Some(saved), Some(old_pages)) => book.place_at_legacy_progress(saved, old_pages),
+            _ => false,
+        };
+        if !migrated {
+            book.place_at_saved_progress(prog.as_ref());
+        } else if let (Some(saved), Some(page)) = (prog.as_ref(), book.active_page()) {
+            // Keep the new pagination on disk so the next launch does not
+            // migrate the same old position twice.
+            let now = Utc::now().to_rfc3339();
+            let _ = self.store.save_progress(&StoredProgress {
+                book_id: book.id.clone(),
+                locator: page.locator.clone(),
+                chapter_index: page.chapter_index,
+                page_index: book.current_page,
+                total_pages: book.total_pages,
+                percent: book.percent,
+                updated_at: now,
+                remote_locator: saved.remote_locator.clone(),
+                remote_percent: saved.remote_percent,
+                remote_updated_at: saved.remote_updated_at.clone(),
+                dirty: true,
+            });
+        }
+        let book = &mut self.books[idx];
         let book_id = book.id.clone();
         // Highlights could only be placed on paragraphs once the text exists.
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
@@ -2593,9 +2743,20 @@ impl AppState {
         self.repaginate_all();
     }
 
-    pub fn toggle_footer_progress(&mut self) {
-        self.typography.toggle_footer_progress();
-        self.persist_typography();
+    /// Light or dark page palette for the whole interface. Saved in the same
+    /// settings record as typography.
+    pub fn set_night_mode(&mut self, dark: bool) {
+        if self.typography.night_mode != dark {
+            self.typography.night_mode = dark;
+            self.persist_typography();
+        }
+    }
+
+    pub fn set_display_tab(&mut self, tab: DisplayTab) {
+        if self.display_tab != tab {
+            self.display_tab = tab;
+            let _ = self.store.set_kv("display_tab", tab.as_str());
+        }
     }
 
     /// Marks a book "unread" (Not started), "reading" or "finished" by hand.
@@ -2629,13 +2790,6 @@ impl AppState {
             }
         }
         book.saved_progress = self.store.get_progress(&book.id).ok().flatten();
-    }
-
-    /// Shows or hides the running head and progress footer. The page frame
-    /// changes with it, so the shell repaginates on the next render.
-    pub fn set_page_chrome(&mut self, shown: bool) {
-        self.typography.page_chrome = shown;
-        self.persist_typography();
     }
 
     pub fn set_full_refresh_interval(&mut self, pages: u32) {
@@ -2874,6 +3028,18 @@ pub fn friendly_time(raw: &str, now: chrono::DateTime<Utc>) -> String {
         t.format("%-d %b").to_string()
     } else {
         t.format("%-d %b %Y").to_string()
+    }
+}
+
+/// Page frame used by the release with the running head and progress footer.
+/// Kept for migrating old reading positions to the full-screen layout.
+fn legacy_chrome_page_frame(viewport_h: u32, dpi: u16, font_px: f32) -> PageFrame {
+    let scale = dpi.clamp(160, 400) as f32 / 300.0;
+    let px = |v: f32| (v * scale).round();
+    PageFrame {
+        first_baseline: px(150.0),
+        last_baseline: viewport_h as f32 - (px(112.0) + px(8.0)),
+        paragraph_gap: font_px * 0.52,
     }
 }
 
@@ -3519,6 +3685,163 @@ mod tests {
             .flat_map(|p| p.text.split_whitespace())
             .collect();
         assert!(shown.contains(&first_word.as_str()) || book.current_page == mid);
+    }
+
+    #[test]
+    fn old_typography_json_loads_and_rewrites_without_page_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        {
+            let store = RuelleStore::open(&db).unwrap();
+            store
+                .set_kv(
+                    "typography",
+                    r#"{"font_size_px":52.0,"line_height":1.6,"margin_px":88,"typeface":"sans","full_refresh_interval":12,"night_mode":true,"footer_progress":"chapter","page_chrome":true}"#,
+                )
+                .unwrap();
+        }
+        let state = AppState::open(&db, 1072, 1448).unwrap();
+        assert_eq!(state.typography.font_size_px, 52.0);
+        assert_eq!(state.typography.margin_px, 88);
+        assert_eq!(state.typography.full_refresh_interval, 12);
+        assert!(state.typography.night_mode);
+        assert!(state.legacy_page_chrome);
+        let store = RuelleStore::open(&db).unwrap();
+        let saved = store.get_kv("typography").unwrap().unwrap();
+        assert!(!saved.contains("page_chrome"));
+        assert!(!saved.contains("footer_progress"));
+    }
+
+    struct HalfWidthMeasure;
+    impl LineMeasure for HalfWidthMeasure {
+        fn wrap(
+            &self,
+            text: &str,
+            _typeface: reader::Typeface,
+            font_px: f32,
+            max_w: f32,
+        ) -> Vec<String> {
+            let mut lines = Vec::new();
+            let mut cur = String::new();
+            for word in text.split_whitespace() {
+                let candidate = if cur.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{cur} {word}")
+                };
+                if candidate.chars().count() as f32 * font_px * 0.4 <= max_w || cur.is_empty() {
+                    cur = candidate;
+                } else {
+                    lines.push(std::mem::take(&mut cur));
+                    cur = word.to_string();
+                }
+            }
+            if !cur.is_empty() {
+                lines.push(cur);
+            }
+            lines
+        }
+    }
+
+    #[test]
+    fn legacy_chrome_progress_lands_on_the_same_text_after_update() {
+        let para: String = (0..400).map(|i| format!("word{i} ")).collect::<String>() + "tail";
+        let doc = BookDocument::from_paragraphs("T", "A", "One", vec![para.clone(), para]);
+        let typo = TypographySettings::default();
+        let measure = HalfWidthMeasure;
+        let old_frame = legacy_chrome_page_frame(1448, 300, typo.font_size_px);
+        let old_pages = Paginator::paginate_with(
+            &doc,
+            1072,
+            1448,
+            &typo,
+            Some(Layout {
+                measure: &measure,
+                frame: old_frame,
+            }),
+        );
+        assert!(old_pages.len() >= 4);
+        let old_idx = old_pages.len() / 2;
+        let old_first = old_pages[old_idx].paragraphs[0].clone();
+        let old_words: Vec<&str> = old_first.text.split_whitespace().take(3).collect();
+
+        let new_frame = PageFrame {
+            first_baseline: 36.0 + typo.font_size_px,
+            last_baseline: 1448.0 - 36.0,
+            paragraph_gap: typo.font_size_px * 0.52,
+        };
+        let new_pages = Paginator::paginate_with(
+            &doc,
+            1072,
+            1448,
+            &typo,
+            Some(Layout {
+                measure: &measure,
+                frame: new_frame,
+            }),
+        );
+        let mut book = Book {
+            work_id: None,
+            has_file: true,
+            id: "b-old".into(),
+            title: "T".into(),
+            author: "A".into(),
+            format: BookFormat::Epub,
+            file_path: None,
+            file_size: 1,
+            reading_status: "reading".into(),
+            shelf_tags: vec![],
+            percent: 0,
+            current_page: 0,
+            total_pages: 1,
+            chapter_title: "One".into(),
+            remote_percent: None,
+            remote_locator: None,
+            last_opened_at: "2026-12-06T12:00:00Z".into(),
+            document: Arc::new(doc),
+            pages: Arc::new(Vec::new()),
+            chapter_page_ranges: Arc::new(Vec::new()),
+            jump_back_page: None,
+            loaded: true,
+            saved_progress: None,
+            reflow_anchor: None,
+            open_failed: false,
+            needs_download: false,
+        };
+        book.repaginate(1072, 1448, &typo);
+        book.pages = Arc::new(new_pages);
+        book.total_pages = book.pages.len();
+        let prog = StoredProgress {
+            book_id: book.id.clone(),
+            locator: old_pages[old_idx].locator.clone(),
+            chapter_index: old_pages[old_idx].chapter_index,
+            page_index: old_idx,
+            total_pages: old_pages.len(),
+            percent: (old_idx * 100 / (old_pages.len() - 1)) as u8,
+            updated_at: "2026-12-06T12:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+        };
+        assert!(book.place_at_legacy_progress(&prog, &old_pages));
+        let shown = book
+            .pages
+            .iter()
+            .flat_map(|p| p.paragraphs.iter())
+            .find(|p| p.text.contains(&old_words.join(" ")));
+        assert!(
+            book.active_page()
+                .unwrap()
+                .paragraphs
+                .iter()
+                .any(|p| p.text.contains(&old_words.join(" "))),
+            "new page {:?} should contain old first words {:?} (found anywhere: {:?})",
+            book.active_page().unwrap().paragraphs,
+            old_words,
+            shown.map(|p| &p.text)
+        );
+        let _ = old_first;
     }
 
     #[test]

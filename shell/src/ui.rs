@@ -25,8 +25,8 @@ pub(crate) const NAV_H: f32 = 112.0;
 pub(crate) const BANNER_H: f32 = 96.0;
 /// Standard button height (~9 mm).
 pub(crate) const BUTTON_H: f32 = 104.0;
-/// Minimum touch target (~7.5 mm) for text links and tabs.
-pub(crate) const TAP_H: f32 = 88.0;
+/// Minimum touch target (~9 mm) for text links and tabs.
+pub(crate) const TAP_H: f32 = 108.0;
 
 /// Left side of a running head.
 pub(crate) enum Head<'a> {
@@ -914,6 +914,33 @@ impl Shell {
         }
     }
 
+    /// Thin slider track, thick filled part and round knob, shared by the
+    /// reader scrubber and the Display sheet sliders.
+    pub(crate) fn slider_track(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        track_y: f32,
+        w: f32,
+        frac: f32,
+    ) {
+        let frac = frac.clamp(0.0, 1.0);
+        fill_rect(pixmap, x, track_y - m.px(2.0), w, m.px(4.0), ink::wash());
+        fill_rect(
+            pixmap,
+            x,
+            track_y - m.px(3.0),
+            w * frac,
+            m.px(6.0),
+            ink::ink(),
+        );
+        let knob_x = x + w * frac;
+        let knob_r = m.px(16.0);
+        fill_circle(pixmap, knob_x, track_y, knob_r, ink::paper());
+        stroke_circle(pixmap, knob_x, track_y, knob_r, ink::ink(), m.px(4.0));
+    }
+
     /// Hairline progress rule with a heavy read portion and a dot at your
     /// place.
     #[allow(clippy::too_many_arguments)]
@@ -976,7 +1003,7 @@ pub(crate) fn draw_gear(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
 
 /// One of five bookcloth cover styles, picked from the title so a book keeps
 /// its look. Used when a book has no cover image.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum CoverStyle {
     /// Dark cloth, white italic title, inner frame line.
     Cloth,
@@ -1229,6 +1256,8 @@ impl Shell {
         author: &str,
         style: CoverStyle,
     ) {
+        // Covers always use the light palette, never the dark page tokens.
+        let _light = crate::draw::force_light_palette();
         let spine = (w * 0.05).max(m.px(6.0));
         let pad_l = spine + w * 0.09;
         let pad_r = w * 0.08;

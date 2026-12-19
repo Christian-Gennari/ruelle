@@ -287,7 +287,17 @@ fn run() -> Result<(), String> {
     shell.apply_action(Action::OpenBook(0), &mut display);
     shell.apply_action(Action::ToggleReaderOverlay, &mut display);
     shell.apply_action(Action::ToggleTypography, &mut display);
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Text),
+        &mut display,
+    );
     display.save_png(&out_dir.join("16-reader-typography.png"))?;
+    display.save_png(&out_dir.join("25-display-text.png"))?;
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
+        &mut display,
+    );
+    display.save_png(&out_dir.join("26-display-light.png"))?;
     shell.apply_action(Action::ToggleTypography, &mut display);
     shell.apply_action(Action::ToggleToc, &mut display);
     display.save_png(&out_dir.join("17-reader-contents.png"))?;
@@ -299,6 +309,16 @@ fn run() -> Result<(), String> {
     }
     display.save_png(&out_dir.join("21-book-search.png"))?;
     shell.apply_action(Action::OpenLibrary, &mut display);
+
+    // 9e. Pure reading page without bars, then the reader menu open.
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    if shell.state.should_show_remote_progress_banner().is_some() {
+        shell.apply_action(Action::DismissRemoteProgress, &mut display);
+    }
+    display.save_png(&out_dir.join("23-reader-full-page.png"))?;
+    shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+    display.save_png(&out_dir.join("24-reader-menu.png"))?;
+    shell.apply_action(Action::CloseReaderOverlay, &mut display);
 
     // 10. Sleep screen (full refresh before suspend)
     shell.render_sleep_screen(&mut display);
@@ -314,8 +334,57 @@ fn run() -> Result<(), String> {
     empty_shell.render_usb_screen(&mut display);
     display.save_png(&out_dir.join("18-usb.png"))?;
 
+    // 13. Dark mode: whole interface in the neutral e-ink palette.
+    shell.apply_action(Action::SetNightMode(true), &mut display);
+    shell.apply_action(Action::OpenLibrary, &mut display);
+    display.save_png(&out_dir.join("27-dark-library.png"))?;
+
+    // Reader page with all four pens visible on one page.
+    let book_id = shell.state.books[0].id.clone();
+    {
+        let doc = std::sync::Arc::make_mut(&mut shell.state.books[0].document);
+        doc.chapters[0].paragraphs = vec![
+            "Men seek retreats for themselves, houses in the country, sea-shores, and mountains; and thou too art wont to desire such things very much.".into(),
+            "For nowhere either with more quiet or more freedom from trouble does a man retire than into his own soul, particularly when he has within him such thoughts.".into(),
+            "Constantly then give to thyself this retreat, and renew thyself; and let thy principles be brief and fundamental.".into(),
+            "Remember how long thou hast been putting off these things, and how often thou hast received an opportunity from the gods.".into(),
+        ];
+    }
+    shell.state.highlights.retain(|h| h.book_id != book_id);
+    for (i, pen) in HighlightColour::ALL.into_iter().enumerate() {
+        let text = shell.state.books[0].document.chapters[0].paragraphs[i].clone();
+        shell
+            .state
+            .add_highlight(book_id.clone(), (0, i), text, String::new(), pen, vec![]);
+    }
+    shell.state.repaginate_all();
+    shell.state.remote_progress_dismissed_books.push(book_id);
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    display.save_png(&out_dir.join("28-dark-reader-pens.png"))?;
+    shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+    display.save_png(&out_dir.join("29-dark-menu.png"))?;
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Text),
+        &mut display,
+    );
+    shell.apply_action(Action::ToggleTypography, &mut display);
+    display.save_png(&out_dir.join("30-dark-display-text.png"))?;
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
+        &mut display,
+    );
+    display.save_png(&out_dir.join("31-dark-display-light.png"))?;
+    shell.apply_action(Action::CloseReaderOverlay, &mut display);
+    shell.apply_action(Action::OpenSettings, &mut display);
+    display.save_png(&out_dir.join("32-dark-settings.png"))?;
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    shell.apply_action(Action::HighlightParagraph(0), &mut display);
+    shell.apply_action(Action::OpenNoteComposer, &mut display);
+    display.save_png(&out_dir.join("33-dark-keyboard.png"))?;
+
+    let screens = std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
     println!(
-        "ruelle-sim [{}] rendered 21 screens to {} (full={}, partial={}, fast={})",
+        "ruelle-sim [{}] rendered {screens} screens to {} (full={}, partial={}, fast={})",
         profile.slug(),
         out_dir.display(),
         display.metrics.full_count,
