@@ -3,13 +3,13 @@
 use crate::draw::{
     decode_image_to_pixmap, draw_chevron, draw_hline, draw_pen_mark, draw_pixmap_fit,
     draw_ruelle_glyph, draw_ruelle_mark, draw_search_icon, draw_text, draw_text_centered,
-    fill_circle, fill_rect, ink, measure_text, stroke_circle, stroke_rect, truncate_to_width,
-    wrap_clamped, wrap_text,
+    fill_circle, fill_rect, ink, measure_text, stroke_rect, truncate_to_width, wrap_clamped,
+    wrap_text,
 };
 use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
-use crate::{Action, Metrics, Shell};
+use crate::{Action, Metrics, Shell, SliderKind, SliderZone};
 use ruelle_core::reader::{BookFormat, Typeface};
-use ruelle_core::{LibraryFilter, NotesFilter, Screen, SleepScreenMode, WifiEditField};
+use ruelle_core::{DisplayTab, LibraryFilter, NotesFilter, Screen, SleepScreenMode, WifiEditField};
 use ruelle_platform::Rect;
 use ruelle_protocol::{normalize_topic_name, HighlightColour};
 use tiny_skia::{Color, Pixmap};
@@ -844,9 +844,9 @@ impl Shell {
         let natural_h = (cover_w * 1.36).round();
         let fit = |avail: f32| -> (usize, f32) {
             let rows = ((avail / (natural_h + below_cover)).floor() as usize).max(1);
-            let shorter = (avail / (rows + 1) as f32 - below_cover).floor();
-            if shorter >= natural_h * 0.85 {
-                (rows + 1, shorter.min(natural_h))
+            let shorter_raw = avail / (rows + 1) as f32 - below_cover;
+            if shorter_raw >= natural_h * 0.80 {
+                (rows + 1, shorter_raw.floor().min(natural_h))
             } else {
                 (rows, natural_h)
             }
@@ -2555,146 +2555,7 @@ impl Shell {
         }
 
         if self.state.typography_sheet_open {
-            let sh = m.px(556.0);
-            let sy = h - sh;
-            erase_lines_overlapping(pixmap, line_bands, sy, h, 0.0, w);
-            fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
-            draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
-            draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
-            self.register_hit(0.0, sy, w, sh, Action::Noop);
-            let mut y = sy + m.px(60.0);
-            self.caps(pixmap, "Type & light", m.sp(20.0), margin, y, ink::ink());
-            let done_w = measure_text(&self.fonts.sans_bold, "Done", m.sp(24.0));
-            let done_x = w - margin - done_w;
-            self.text_link(pixmap, m, "Done", done_x, y);
-            self.register_hit(
-                done_x - m.px(36.0),
-                sy,
-                done_w + margin + m.px(36.0),
-                m.px(88.0),
-                Action::CloseReaderOverlay,
-            );
-            y += m.px(28.0);
-            let typo = self.state.typography.clone();
-            let gap = m.px(32.0);
-            let col = (pw - gap) / 2.0;
-            self.stepper(
-                pixmap,
-                m,
-                margin,
-                y,
-                col,
-                &format!("{}", typo.font_size_px.round() as i32),
-                "Size",
-                Action::FontSmaller,
-                Action::FontLarger,
-            );
-            let face = match typo.typeface {
-                Typeface::Serif => "Newsreader",
-                Typeface::Sans => "Hanken",
-            };
-            self.button_secondary(
-                pixmap,
-                m,
-                margin + col + gap,
-                y,
-                col,
-                m.px(TAP_H),
-                face,
-                Some(Action::ToggleTypeface),
-            );
-            y += m.px(TAP_H) + m.px(24.0);
-            self.button_secondary(
-                pixmap,
-                m,
-                margin,
-                y,
-                col,
-                m.px(TAP_H),
-                "Margins",
-                Some(Action::CycleMargin),
-            );
-            self.button_secondary(
-                pixmap,
-                m,
-                margin + col + gap,
-                y,
-                col,
-                m.px(TAP_H),
-                "Line spacing",
-                Some(Action::CycleLineHeight),
-            );
-            y += m.px(TAP_H) + m.px(32.0);
-            let light = format!("{}%", self.state.frontlight_percent);
-            let warm = format!("{}%", self.state.warmth_percent);
-            self.stepper(
-                pixmap,
-                m,
-                margin,
-                y,
-                col,
-                &light,
-                "Light",
-                Action::FrontlightDelta(-10),
-                Action::FrontlightDelta(10),
-            );
-            self.stepper(
-                pixmap,
-                m,
-                margin + col + gap,
-                y,
-                col,
-                &warm,
-                "Warmth",
-                Action::WarmthDelta(-10),
-                Action::WarmthDelta(10),
-            );
-            y += m.px(TAP_H) + m.px(44.0);
-
-            // Full refresh frequency (#77)
-            self.caps(pixmap, "Full refresh", m.sp(18.0), margin, y, ink::muted());
-            y += m.px(18.0);
-            let choices: [(&str, u32); 4] = [
-                ("Every page", 1),
-                ("6 pages", 6),
-                ("12 pages", 12),
-                ("Chapters", 0),
-            ];
-            let opt_gap = m.px(12.0);
-            let opt_w = (pw - opt_gap * 3.0) / 4.0;
-            let opt_h = m.px(76.0);
-            let os = m.sp(22.0);
-            for (i, (label, pages)) in choices.into_iter().enumerate() {
-                let x = margin + i as f32 * (opt_w + opt_gap);
-                let selected = typo.full_refresh_interval == pages;
-                if selected {
-                    stroke_rect(pixmap, x, y, opt_w, opt_h, ink::ink(), m.px(4.0));
-                    fill_circle(
-                        pixmap,
-                        x + opt_w - m.px(14.0),
-                        y + m.px(14.0),
-                        m.px(5.0),
-                        ink::ink(),
-                    );
-                } else {
-                    stroke_rect(pixmap, x, y, opt_w, opt_h, ink::rule(), m.px(2.0));
-                }
-                let font = if selected {
-                    &self.fonts.sans_bold
-                } else {
-                    &self.fonts.sans
-                };
-                draw_text_centered(
-                    pixmap,
-                    font,
-                    label,
-                    os,
-                    x + opt_w / 2.0,
-                    y + opt_h / 2.0 + os * 0.34,
-                    if selected { ink::ink() } else { ink::muted() },
-                );
-                self.register_hit(x, y, opt_w, opt_h, Action::SetFullRefreshInterval(pages));
-            }
+            self.draw_display_sheet(pixmap, m, line_bands);
         } else if self.state.goto_page_open {
             // "Go to page" number keypad sheet (#73)
             let sh = m.px(576.0);
@@ -2963,28 +2824,9 @@ impl Shell {
             } else {
                 (preview_page as f32 / (book.total_pages - 1) as f32).clamp(0.0, 1.0)
             };
-            fill_rect(
-                pixmap,
-                margin,
-                track_y - m.px(2.0),
-                pw,
-                m.px(4.0),
-                ink::wash(),
-            );
-            fill_rect(
-                pixmap,
-                margin,
-                track_y - m.px(3.0),
-                pw * frac,
-                m.px(6.0),
-                ink::ink(),
-            );
-            let knob_x = margin + pw * frac;
-            let knob_r = m.px(16.0);
-            fill_circle(pixmap, knob_x, track_y, knob_r, ink::paper());
-            stroke_circle(pixmap, knob_x, track_y, knob_r, ink::ink(), m.px(4.0));
+            self.slider_track(pixmap, m, margin, track_y, pw, frac);
             if has_pending_jump {
-                fill_circle(pixmap, knob_x, track_y, m.px(6.0), ink::ink());
+                fill_circle(pixmap, margin + pw * frac, track_y, m.px(6.0), ink::ink());
             }
             self.scrubber_track = Some(Rect {
                 x: margin.max(0.0) as u32,
@@ -3001,6 +2843,517 @@ impl Shell {
             let ew = self.caps_width(&end_lbl, es);
             self.caps(pixmap, &end_lbl, es, w - margin - ew, eb, ink::faint());
         }
+    }
+
+    /// The reader's Display sheet: at most 40% of the screen high, two tabs
+    /// (Text / Light) in the head, label-left rows with sliders and drawn
+    /// icon choices, and no boxes around choices.
+    fn draw_display_sheet(&mut self, pixmap: &mut Pixmap, m: Metrics, line_bands: &[(f32, f32)]) {
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let tab = self.state.display_tab;
+        let row_h = m.px(TAP_H);
+        let head_h = m.px(TAP_H);
+        let top_rule = m.px(10.0);
+        let bottom_pad = m.px(14.0);
+        let row_count = match tab {
+            DisplayTab::Text => 4,
+            DisplayTab::Light => {
+                if self.has_warmth {
+                    3
+                } else {
+                    2
+                }
+            }
+        };
+        let desired = top_rule + head_h + row_h * row_count as f32 + bottom_pad;
+        let max_sh = (h * 0.40).floor();
+        let sh = desired.min(max_sh);
+        let sy = h - sh;
+        erase_lines_overlapping(pixmap, line_bands, sy, h, 0.0, w);
+        fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
+        draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+        draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+        self.register_hit(0.0, sy, w, sh, Action::Noop);
+
+        // Head: letter-spaced caps tabs, active ink with underline, Done right.
+        let ls = m.sp(22.0);
+        let head_base = sy + top_rule + head_h * 0.5 + ls * 0.36;
+        let head_hit_y = sy + m.px(2.0);
+        let head_hit_h = (top_rule + head_h - m.px(4.0)).max(m.px(TAP_H));
+        let tw_text = self.caps_width("Text", ls);
+        let tw_light = self.caps_width("Light", ls);
+        let slot0 = (tw_text + m.px(40.0)).max(m.px(TAP_H) + m.px(20.0));
+        let t0_x = margin;
+        let t1_x = margin + slot0;
+        let hit1_w = (tw_light + m.px(24.0)).max(m.px(TAP_H));
+        for (label, value, tw, tx, hit_x, hit_w) in [
+            (
+                "Text",
+                DisplayTab::Text,
+                tw_text,
+                t0_x,
+                t0_x - m.px(10.0),
+                slot0,
+            ),
+            (
+                "Light",
+                DisplayTab::Light,
+                tw_light,
+                t1_x,
+                t1_x - m.px(10.0),
+                hit1_w,
+            ),
+        ] {
+            let active = tab == value;
+            self.caps(
+                pixmap,
+                label,
+                ls,
+                tx,
+                head_base,
+                if active { ink::ink() } else { ink::muted() },
+            );
+            if active {
+                fill_rect(
+                    pixmap,
+                    tx,
+                    head_base + m.px(12.0),
+                    tw,
+                    m.px(4.0),
+                    ink::ink(),
+                );
+            }
+            self.register_hit(
+                hit_x,
+                head_hit_y,
+                hit_w,
+                head_hit_h,
+                Action::SetDisplayTab(value),
+            );
+        }
+        let done_s = m.sp(24.0);
+        let done_w = measure_text(&self.fonts.sans_bold, "Done", done_s);
+        let done_x = w - margin - done_w;
+        self.text_link(pixmap, m, "Done", done_x, head_base);
+        let done_hit_w = (done_w + m.px(40.0)).max(m.px(TAP_H));
+        let done_hit_x = (w - margin - done_hit_w + m.px(20.0)).max(0.0);
+        self.register_hit(
+            done_hit_x,
+            head_hit_y,
+            done_hit_w,
+            head_hit_h,
+            Action::CloseReaderOverlay,
+        );
+
+        let rows_top = sy + top_rule + head_h;
+        let label_s = m.sp(18.0);
+        let label_col = m.px(196.0);
+        let control_x = margin + label_col;
+        let control_w = (w - margin - control_x).max(m.px(160.0));
+        let typo = self.state.typography.clone();
+        let separator = |pixmap: &mut Pixmap, row_y: f32| {
+            draw_hline(
+                pixmap,
+                margin,
+                row_y + row_h - m.px(1.0),
+                w - margin,
+                ink::wash(),
+                m.px(2.0),
+            );
+        };
+
+        if tab == DisplayTab::Text {
+            // 1. Size: small A, fixed-stop slider, value, large A.
+            let row_y = rows_top;
+            let mid = row_y + row_h / 2.0;
+            self.caps(
+                pixmap,
+                "Size",
+                label_s,
+                margin,
+                mid + label_s * 0.36,
+                ink::faint(),
+            );
+            let btn_w = row_h;
+            let small_x = control_x;
+            let large_x = control_x + control_w - btn_w;
+            let small_s = m.sp(26.0);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif,
+                "A",
+                small_s,
+                small_x + btn_w / 2.0,
+                mid + small_s * 0.34,
+                ink::muted(),
+            );
+            let large_s = m.sp(42.0);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.serif,
+                "A",
+                large_s,
+                large_x + btn_w / 2.0,
+                mid + large_s * 0.34,
+                ink::muted(),
+            );
+            self.register_hit(small_x, row_y, btn_w, row_h, Action::FontSmaller);
+            self.register_hit(large_x, row_y, btn_w, row_h, Action::FontLarger);
+            let value = self.slider_display_value(SliderKind::FontSize);
+            let value_w = m.px(64.0);
+            let vs = m.sp(24.0);
+            let value_str = format!("{}", value.round() as i32);
+            let vw = measure_text(&self.fonts.sans, &value_str, vs);
+            let value_x = large_x - m.px(8.0) - value_w;
+            draw_text(
+                pixmap,
+                &self.fonts.sans,
+                &value_str,
+                vs,
+                value_x + value_w - vw,
+                mid + vs * 0.34,
+                ink::ink(),
+            );
+            let track_x = control_x + btn_w + m.px(16.0);
+            let track_w = (value_x - m.px(16.0) - track_x).max(m.px(80.0));
+            let first = ruelle_core::reader::FONT_SIZE_STOPS[0];
+            let last = *ruelle_core::reader::FONT_SIZE_STOPS
+                .last()
+                .unwrap_or(&first);
+            let frac = ((value - first) / (last - first)).clamp(0.0, 1.0);
+            self.slider_track(pixmap, m, track_x, mid, track_w, frac);
+            self.slider_zones.push(SliderZone {
+                kind: SliderKind::FontSize,
+                track_x,
+                track_w,
+                touch: hit_rect(track_x - m.px(8.0), row_y, track_w + m.px(16.0), row_h),
+                row: hit_rect(control_x, row_y, control_w, row_h),
+            });
+            separator(pixmap, row_y);
+
+            // 2. Typeface: both names set in their own face, active has `r.`.
+            let row_y = rows_top + row_h;
+            let mid = row_y + row_h / 2.0;
+            self.caps(
+                pixmap,
+                "Typeface",
+                label_s,
+                margin,
+                mid + label_s * 0.36,
+                ink::faint(),
+            );
+            let face_s = m.sp(31.0);
+            let face_base = mid + face_s * 0.34;
+            let serif_name = "Newsreader";
+            let sans_name = "Hanken Grotesk";
+            let w_serif = measure_text(&self.fonts.serif, serif_name, face_s);
+            let w_sans = measure_text(&self.fonts.sans, sans_name, face_s);
+            let h_serif = (w_serif + m.px(24.0)).max(m.px(TAP_H));
+            let h_sans = (w_sans + m.px(24.0)).max(m.px(TAP_H));
+            let hit_serif_x = control_x - m.px(12.0);
+            let serif_x = control_x;
+            let hit_sans_x = hit_serif_x + h_serif + m.px(8.0);
+            let sans_x = hit_sans_x + m.px(12.0);
+            let serif_active = typo.typeface == Typeface::Serif;
+            draw_text(
+                pixmap,
+                &self.fonts.serif,
+                serif_name,
+                face_s,
+                serif_x,
+                face_base,
+                if serif_active {
+                    ink::ink()
+                } else {
+                    ink::muted()
+                },
+            );
+            if serif_active {
+                fill_circle(
+                    pixmap,
+                    serif_x + w_serif + m.px(10.0),
+                    face_base - m.px(8.0),
+                    m.px(5.0),
+                    ink::ink(),
+                );
+            }
+            let sans_active = typo.typeface == Typeface::Sans;
+            draw_text(
+                pixmap,
+                &self.fonts.sans,
+                sans_name,
+                face_s,
+                sans_x,
+                face_base,
+                if sans_active {
+                    ink::ink()
+                } else {
+                    ink::muted()
+                },
+            );
+            if sans_active {
+                fill_circle(
+                    pixmap,
+                    sans_x + w_sans + m.px(10.0),
+                    face_base - m.px(8.0),
+                    m.px(5.0),
+                    ink::ink(),
+                );
+            }
+            self.register_hit(
+                hit_serif_x,
+                row_y,
+                h_serif,
+                row_h,
+                Action::SetTypeface(Typeface::Serif),
+            );
+            self.register_hit(
+                hit_sans_x,
+                row_y,
+                h_sans,
+                row_h,
+                Action::SetTypeface(Typeface::Sans),
+            );
+            separator(pixmap, row_y);
+
+            // 3. Line spacing: four drawn rows of lines, closer to wider.
+            let row_y = rows_top + row_h * 2.0;
+            let mid = row_y + row_h / 2.0;
+            self.caps(
+                pixmap,
+                "Line spacing",
+                label_s,
+                margin,
+                mid + label_s * 0.36,
+                ink::faint(),
+            );
+            let cell_w = control_w / 4.0;
+            for i in 0..4usize {
+                let cx = control_x + (i as f32 + 0.5) * cell_w;
+                let active = typo.line_height_stop_index() == Some(i);
+                let color = if active { ink::ink() } else { ink::faint() };
+                draw_spacing_icon(pixmap, m, cx, mid - m.px(2.0), i as f32 / 3.0, color);
+                if active {
+                    fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
+                }
+                let hit_w = cell_w.max(m.px(TAP_H));
+                self.register_hit(
+                    cx - hit_w / 2.0,
+                    row_y,
+                    hit_w,
+                    row_h,
+                    Action::SetLineHeightStop(i),
+                );
+            }
+            separator(pixmap, row_y);
+
+            // 4. Margins: four page outlines with narrower text blocks.
+            let row_y = rows_top + row_h * 3.0;
+            let mid = row_y + row_h / 2.0;
+            self.caps(
+                pixmap,
+                "Margins",
+                label_s,
+                margin,
+                mid + label_s * 0.36,
+                ink::faint(),
+            );
+            let cell_w = control_w / 4.0;
+            for i in 0..4usize {
+                let cx = control_x + (i as f32 + 0.5) * cell_w;
+                let active = typo.margin_stop_index() == Some(i);
+                let color = if active { ink::ink() } else { ink::faint() };
+                draw_margin_icon(pixmap, m, cx, mid - m.px(2.0), i, color);
+                if active {
+                    fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
+                }
+                let hit_w = cell_w.max(m.px(TAP_H));
+                self.register_hit(
+                    cx - hit_w / 2.0,
+                    row_y,
+                    hit_w,
+                    row_h,
+                    Action::SetMarginStop(i),
+                );
+            }
+        } else {
+            let mut row_y = rows_top;
+            let brightness = self.slider_display_value(SliderKind::Brightness);
+            self.draw_display_slider_row(
+                pixmap,
+                m,
+                row_y,
+                row_h,
+                "Brightness",
+                SliderKind::Brightness,
+                brightness,
+                Action::FrontlightDelta(-10),
+                Action::FrontlightDelta(10),
+                margin,
+                control_x,
+                control_w,
+            );
+            if row_count > 1 {
+                separator(pixmap, row_y);
+            }
+            row_y += row_h;
+            if self.has_warmth {
+                let warmth = self.slider_display_value(SliderKind::Warmth);
+                self.draw_display_slider_row(
+                    pixmap,
+                    m,
+                    row_y,
+                    row_h,
+                    "Warmth",
+                    SliderKind::Warmth,
+                    warmth,
+                    Action::WarmthDelta(-10),
+                    Action::WarmthDelta(10),
+                    margin,
+                    control_x,
+                    control_w,
+                );
+                if row_count > 2 {
+                    separator(pixmap, row_y);
+                }
+                row_y += row_h;
+            }
+            let mid = row_y + row_h / 2.0;
+            self.caps(
+                pixmap,
+                "Page",
+                label_s,
+                margin,
+                mid + label_s * 0.36,
+                ink::faint(),
+            );
+            let page_s = m.sp(30.0);
+            let page_base = mid + page_s * 0.34;
+            let sw = m.px(40.0);
+            let sw_gap = m.px(14.0);
+            let mut cx = control_x;
+            for (name, dark) in [("Light", false), ("Dark", true)] {
+                let active = self.state.typography.night_mode == dark;
+                draw_page_swatch(pixmap, m, cx, mid - sw / 2.0, sw, dark);
+                let tw = measure_text(&self.fonts.serif, name, page_s);
+                let text_x = cx + sw + sw_gap;
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif,
+                    name,
+                    page_s,
+                    text_x,
+                    page_base,
+                    if active { ink::ink() } else { ink::muted() },
+                );
+                if active {
+                    fill_circle(
+                        pixmap,
+                        text_x + tw + m.px(10.0),
+                        page_base - m.px(8.0),
+                        m.px(5.0),
+                        ink::ink(),
+                    );
+                }
+                let hit_w = (sw + sw_gap + tw + m.px(24.0)).max(m.px(TAP_H));
+                self.register_hit(
+                    cx - m.px(8.0),
+                    row_y,
+                    hit_w,
+                    row_h,
+                    Action::SetNightMode(dark),
+                );
+                cx += hit_w + m.px(28.0);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_display_slider_row(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        row_y: f32,
+        row_h: f32,
+        label: &str,
+        kind: SliderKind,
+        value: f32,
+        minus: Action,
+        plus: Action,
+        margin: f32,
+        control_x: f32,
+        control_w: f32,
+    ) {
+        let label_s = m.sp(18.0);
+        let mid = row_y + row_h / 2.0;
+        self.caps(
+            pixmap,
+            label,
+            label_s,
+            margin,
+            mid + label_s * 0.36,
+            ink::faint(),
+        );
+        let btn_w = row_h;
+        let minus_x = control_x;
+        let plus_x = control_x + control_w - btn_w;
+        let arm = m.px(12.0);
+        let thick = m.px(3.0);
+        let mcx = minus_x + btn_w / 2.0;
+        fill_rect(
+            pixmap,
+            mcx - arm,
+            mid - thick / 2.0,
+            arm * 2.0,
+            thick,
+            ink::ink(),
+        );
+        let pcx = plus_x + btn_w / 2.0;
+        fill_rect(
+            pixmap,
+            pcx - arm,
+            mid - thick / 2.0,
+            arm * 2.0,
+            thick,
+            ink::ink(),
+        );
+        fill_rect(
+            pixmap,
+            pcx - thick / 2.0,
+            mid - arm,
+            thick,
+            arm * 2.0,
+            ink::ink(),
+        );
+        self.register_hit(minus_x, row_y, btn_w, row_h, minus);
+        self.register_hit(plus_x, row_y, btn_w, row_h, plus);
+        let value_w = m.px(76.0);
+        let vs = m.sp(24.0);
+        let value_str = format!("{}%", value.round().clamp(0.0, 100.0) as i32);
+        let vw = measure_text(&self.fonts.sans, &value_str, vs);
+        let value_x = plus_x - m.px(12.0) - value_w;
+        draw_text(
+            pixmap,
+            &self.fonts.sans,
+            &value_str,
+            vs,
+            value_x + value_w - vw,
+            mid + vs * 0.34,
+            ink::ink(),
+        );
+        let track_x = control_x + btn_w + m.px(16.0);
+        let track_w = (value_x - m.px(16.0) - track_x).max(m.px(80.0));
+        let frac = (value / 100.0).clamp(0.0, 1.0);
+        self.slider_track(pixmap, m, track_x, mid, track_w, frac);
+        self.slider_zones.push(SliderZone {
+            kind,
+            track_x,
+            track_w,
+            touch: hit_rect(track_x - m.px(8.0), row_y, track_w + m.px(16.0), row_h),
+            row: hit_rect(control_x, row_y, control_w, row_h),
+        });
     }
 
     fn draw_annotation_sheet(
@@ -3052,7 +3405,7 @@ impl Shell {
         y += m.px(28.0);
         let gap = m.px(16.0);
         let pen_w = (max_w - gap * 3.0) / 4.0;
-        let pen_h = m.px(BUTTON_H);
+        let pen_h = m.px(TAP_H);
         for (i, pen) in HighlightColour::ALL.into_iter().enumerate() {
             let x = margin + i as f32 * (pen_w + gap);
             let selected = hl.colour == pen;
@@ -4145,8 +4498,8 @@ impl Shell {
             Head::Back("Library", Action::OpenLibrary),
             HeadRight::Battery,
         );
-        let mut y = top + m.px(12.0);
-        let ts = m.sp(64.0);
+        let mut y = top + m.px(4.0);
+        let ts = m.sp(56.0);
         y += ts * 0.78;
         draw_text(
             pixmap,
@@ -4157,13 +4510,12 @@ impl Shell {
             y,
             ink::ink(),
         );
-        y += m.px(12.0);
+        y += m.px(8.0);
         y = self.double_rule(pixmap, m, y);
 
         // i. Nostos
         y += m.px(18.0);
         self.section_label(pixmap, m, margin, y, Some("i."), "Nostos");
-        y += m.px(4.0);
         {
             let row_h = m.px(BUTTON_H);
             let x = margin + indent;
@@ -4262,9 +4614,8 @@ impl Shell {
 
         // iii. Display: brightness, warmth (when the panel has it), page
         // palette, full-refresh interval and sleep screen.
-        y += m.px(16.0);
+        y += m.px(18.0);
         self.section_label(pixmap, m, margin, y, Some("iii."), "Display");
-        y += m.px(8.0);
         {
             let gap = m.px(48.0);
             let col = (max_w - indent - gap) / 2.0;
@@ -4313,6 +4664,18 @@ impl Shell {
             Some(Action::ToggleNightMode),
             false,
         );
+        let refresh_label = full_refresh_label(self.state.typography.full_refresh_interval);
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Full refresh",
+            &refresh_label,
+            Some(Action::CycleFullRefreshInterval),
+            false,
+        );
         let sleep_label = self.state.sleep_screen_mode.label();
         y = self.leader_row(
             pixmap,
@@ -4328,9 +4691,8 @@ impl Shell {
         draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
 
         // iv. Books & USB
-        y += m.px(16.0);
+        y += m.px(18.0);
         self.section_label(pixmap, m, margin, y, Some("iv."), "Books & USB");
-        y += m.px(2.0);
         let storage_summary = {
             let used = ruelle_core::format_bytes(self.state.downloaded_bytes());
             if let Some((free, _)) = ruelle_core::disk_space_bytes(&self.state.storage_probe_path())
@@ -4413,8 +4775,8 @@ impl Shell {
         // (#89). It lives here, not in its own row, so Settings still fits
         // the Clara's shorter screen.
         let bottom = self.content_bottom(m, h, false);
-        let cy = bottom - m.px(20.0);
-        if cy > y + m.px(20.0) {
+        let cy = bottom - m.px(22.0);
+        if cy > y + m.px(16.0) {
             use ruelle_core::UpdateState;
             let (link, action) = match &self.state.update_state {
                 UpdateState::Idle => ("Check for update".to_string(), Some(Action::CheckForUpdate)),
@@ -5563,6 +5925,89 @@ fn advance_line_char_offset(para_chars: &[char], from: usize, line: &str) -> usi
         i += 1;
     }
     i
+}
+
+fn full_refresh_label(pages: u32) -> String {
+    match pages {
+        0 => "Chapters".into(),
+        1 => "Every page".into(),
+        6 => "6 pages".into(),
+        12 => "12 pages".into(),
+        n => format!("{n} pages"),
+    }
+}
+
+fn hit_rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect {
+        x: x.max(0.0) as u32,
+        y: y.max(0.0) as u32,
+        width: w.max(1.0) as u32,
+        height: h.max(1.0) as u32,
+    }
+}
+
+/// Four horizontal lines standing closer to wider.
+fn draw_spacing_icon(pixmap: &mut Pixmap, m: Metrics, cx: f32, cy: f32, spread: f32, color: Color) {
+    let line_w = m.px(54.0);
+    let thickness = m.px(3.0);
+    let spacing = m.px(6.0) + spread.clamp(0.0, 1.0) * m.px(8.0);
+    let span = spacing * 3.0;
+    for i in 0..4 {
+        let y = cy - span / 2.0 + i as f32 * spacing - thickness / 2.0;
+        fill_rect(pixmap, cx - line_w / 2.0, y, line_w, thickness, color);
+    }
+}
+
+/// Page outline with a text block: index 0 narrow margins to 3 wide margins.
+fn draw_margin_icon(pixmap: &mut Pixmap, m: Metrics, cx: f32, cy: f32, index: usize, color: Color) {
+    let page_w = m.px(38.0);
+    let page_h = m.px(50.0);
+    let x = cx - page_w / 2.0;
+    let y = cy - page_h / 2.0;
+    stroke_rect(pixmap, x, y, page_w, page_h, color, m.px(2.0));
+    let inset = m.px(5.0) + (index.min(3) as f32 / 3.0) * m.px(8.0);
+    let block_w = (page_w - inset * 2.0).max(m.px(6.0));
+    let block_h = m.px(26.0);
+    fill_rect(
+        pixmap,
+        x + inset,
+        cy - block_h / 2.0,
+        block_w,
+        block_h,
+        color,
+    );
+}
+
+/// Small page swatch for the Light and Dark choices. Uses fixed neutral grey
+/// values because it depicts the page colour in both themes.
+fn draw_page_swatch(pixmap: &mut Pixmap, m: Metrics, x: f32, y: f32, size: f32, dark: bool) {
+    let (paper, line) = if dark {
+        (
+            Color::from_rgba8(20, 20, 20, 255),
+            Color::from_rgba8(214, 214, 214, 255),
+        )
+    } else {
+        (
+            Color::from_rgba8(246, 246, 246, 255),
+            Color::from_rgba8(52, 52, 52, 255),
+        )
+    };
+    fill_rect(pixmap, x, y, size, size, paper);
+    stroke_rect(
+        pixmap,
+        x,
+        y,
+        size,
+        size,
+        Color::from_rgba8(128, 128, 128, 255),
+        m.px(2.0),
+    );
+    let line_w = size * 0.58;
+    let line_h = m.px(2.0).max(1.0);
+    for i in 0..3 {
+        let ly = y + size * (0.30 + i as f32 * 0.18);
+        fill_rect(pixmap, x + (size - line_w) / 2.0, ly, line_w, line_h, line);
+    }
 }
 
 /// Body text frame of the reader page; shared with the paginator so a page

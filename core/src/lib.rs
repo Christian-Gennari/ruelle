@@ -66,6 +66,30 @@ pub enum WifiEditField {
     Password,
 }
 
+/// Tab the reader's bottom Display sheet opens on; remembers the last used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayTab {
+    #[default]
+    Text,
+    Light,
+}
+
+impl DisplayTab {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "light" => Self::Light,
+            _ => Self::Text,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryFilter {
     #[default]
@@ -673,6 +697,8 @@ pub struct AppState {
     pub goto_page_open: bool,
     pub goto_page_draft: String,
     pub typography: TypographySettings,
+    /// Last Display sheet tab used (Text or Light).
+    pub display_tab: DisplayTab,
     /// Saved settings came from the release with running head/footer
     /// (`page_chrome`), so old reading positions are re-anchored by text.
     pub legacy_page_chrome: bool,
@@ -856,6 +882,10 @@ impl AppState {
         let edition_choices = store
             .get_kv(EDITION_CHOICES_KEY)?
             .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+        let display_tab = store
+            .get_kv("display_tab")?
+            .as_deref()
+            .map(DisplayTab::from_name)
             .unwrap_or_default();
 
         let screen = if books.is_empty() && !nostos_connected {
@@ -895,6 +925,7 @@ impl AppState {
             goto_page_open: false,
             goto_page_draft: String::new(),
             typography,
+            display_tab,
             legacy_page_chrome,
             book_search_query: String::new(),
             book_search_results: BookSearchResults::default(),
@@ -1285,6 +1316,7 @@ impl AppState {
             goto_page_open: false,
             goto_page_draft: String::new(),
             typography: typo,
+            display_tab: DisplayTab::Text,
             legacy_page_chrome: false,
             book_search_query: String::new(),
             book_search_results: BookSearchResults::default(),
@@ -2716,6 +2748,13 @@ impl AppState {
         if self.typography.night_mode != dark {
             self.typography.night_mode = dark;
             self.persist_typography();
+        }
+    }
+
+    pub fn set_display_tab(&mut self, tab: DisplayTab) {
+        if self.display_tab != tab {
+            self.display_tab = tab;
+            let _ = self.store.set_kv("display_tab", tab.as_str());
         }
     }
 
