@@ -4002,7 +4002,7 @@ impl AppState {
             hl.selected_text = anchor.selected_text.clone();
             hl.cfi_range = anchor.cfi_range.clone();
             hl.synced = false;
-            let _ = self.store.update_annotation_anchor(
+            if let Err(e) = self.store.update_annotation_anchor(
                 &hl.id,
                 &anchor.selected_text,
                 anchor.cfi_range.as_deref(),
@@ -4010,7 +4010,9 @@ impl AppState {
                 anchor.source_anchor_value.as_deref(),
                 anchor.context_before.as_deref(),
                 anchor.context_after.as_deref(),
-            );
+            ) {
+                self.status_banner = Some(format!("Highlight not saved: {e}"));
+            }
             return true;
         }
         false
@@ -4020,10 +4022,16 @@ impl AppState {
         self.active_pen = colour;
         let _ = self.store.set_kv("default_pen", colour.as_str());
         if let Some(idx) = self.active_highlight_index {
+            let mut failure = None;
             if let Some(h) = self.highlights.get_mut(idx) {
                 h.colour = colour;
                 h.synced = false;
-                let _ = self.store.update_annotation_colour(&h.id, colour);
+                if let Err(e) = self.store.update_annotation_colour(&h.id, colour) {
+                    failure = Some(format!("Highlight not saved: {e}"));
+                }
+            }
+            if let Some(message) = failure {
+                self.status_banner = Some(message);
             }
         }
     }
@@ -4040,14 +4048,18 @@ impl AppState {
             if let Some(count) = self.topic_highlight_counts.get_mut(topic_id) {
                 *count = count.saturating_sub(1);
             }
-            let _ = self.store.detach_topic(&h.id, topic_id);
+            if let Err(e) = self.store.detach_topic(&h.id, topic_id) {
+                self.status_banner = Some(format!("Topic not saved: {e}"));
+            }
         } else {
             h.topic_ids.push(topic_id.to_string());
             *self
                 .topic_highlight_counts
                 .entry(topic_id.to_string())
                 .or_insert(0) += 1;
-            let _ = self.store.attach_topic(&h.id, topic_id);
+            if let Err(e) = self.store.attach_topic(&h.id, topic_id) {
+                self.status_banner = Some(format!("Topic not saved: {e}"));
+            }
         }
         h.synced = false;
     }
@@ -4060,6 +4072,7 @@ impl AppState {
             new_tids.push(self.ensure_topic(&name, None));
         }
         let mut added_topics = Vec::new();
+        let mut failure = None;
         if let Some(idx) = self.active_highlight_index {
             if let Some(h) = self.highlights.get_mut(idx) {
                 h.note = draft.clone();
@@ -4070,8 +4083,13 @@ impl AppState {
                     }
                 }
                 h.synced = false;
-                let _ = self.store.update_annotation_note(&h.id, &draft);
+                if let Err(e) = self.store.update_annotation_note(&h.id, &draft) {
+                    failure = Some(format!("Highlight not saved: {e}"));
+                }
             }
+        }
+        if let Some(message) = failure {
+            self.status_banner = Some(message);
         }
         for tid in added_topics {
             *self.topic_highlight_counts.entry(tid).or_insert(0) += 1;
@@ -4092,7 +4110,9 @@ impl AppState {
                         *count = count.saturating_sub(1);
                     }
                 }
-                let _ = self.store.soft_delete_annotation(&removed.id);
+                if let Err(e) = self.store.soft_delete_annotation(&removed.id) {
+                    self.status_banner = Some(format!("Highlight not saved: {e}"));
+                }
             }
         }
         self.annotation_sheet_open = false;
