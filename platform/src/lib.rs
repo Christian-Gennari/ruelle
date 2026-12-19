@@ -150,6 +150,9 @@ pub trait Display {
     fn spec(&self) -> DisplaySpec;
     fn pixels_mut(&mut self) -> &mut [u8];
     fn flush(&mut self, rect: Rect, mode: RefreshMode);
+    /// The next frames are light text on black. Panels with waveforms for
+    /// black pages use them, so the background neither greys nor ghosts.
+    fn set_dark(&mut self, _dark: bool) {}
 }
 
 pub trait HardwareControls {

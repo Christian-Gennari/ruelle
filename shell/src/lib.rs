@@ -522,6 +522,7 @@ impl Shell {
         };
 
         draw::set_dark_mode(self.state.typography.night_mode);
+        display.set_dark(self.state.typography.night_mode);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
         pixmap.fill(draw::ink::paper());
         self.hit_zones.clear();
@@ -586,6 +587,7 @@ impl Shell {
         let m = Metrics::for_dpi(spec.dpi);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
         self.paint_sleep(&mut pixmap, m, spec.is_color);
+        display.set_dark(false);
         self.last_frame.clear();
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
@@ -597,6 +599,7 @@ impl Shell {
         let spec = display.spec();
         let m = Metrics::for_dpi(spec.dpi);
         draw::set_dark_mode(self.state.typography.night_mode);
+        display.set_dark(self.state.typography.night_mode);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
         self.paint_usb(&mut pixmap, m);
         self.last_frame.clear();
