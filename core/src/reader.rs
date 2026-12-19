@@ -1482,7 +1482,13 @@ fn text_of(t: &quick_xml::events::BytesText<'_>) -> Option<String> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let end = after.find(';').filter(|&e| e > 0 && e <= 32);
+        // Entity names are at most 32 bytes; do not scan the whole rest of a
+        // long text node for a semicolon on every stray '&'.
+        let end = after
+            .bytes()
+            .take(33)
+            .position(|b| b == b';')
+            .filter(|&e| e > 0 && e <= 32);
         let resolved = end.and_then(|e| {
             let name = &after[..e];
             let decoded = if let Some(num) = name.strip_prefix('#') {
