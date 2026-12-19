@@ -977,6 +977,27 @@ pub trait LineMeasure: Send + Sync {
     ) -> Option<Vec<crate::layout::LaidItem>> {
         None
     }
+    /// Width of a styled character range before line breaking, measured by
+    /// the same font code the renderer uses.
+    fn measure_rich(
+        &self,
+        request: &crate::layout::RichLayoutRequest<'_>,
+        byte_start: usize,
+        byte_end: usize,
+        _char_start: u32,
+        _char_end: u32,
+    ) -> f32 {
+        let base = request.font_size
+            * request.paragraph.block.font_scale.clamp(0.4, 4.0)
+            * crate::layout::style_size_factor(crate::layout::block_base_style(
+                &request.paragraph.block,
+            ));
+        request.text[byte_start..byte_end].chars().count() as f32 * base * 0.5
+    }
+    /// Width of plain text in a given face and size, for table labels.
+    fn measure_face(&self, text: &str, _face: crate::layout::FontFace, size_px: f32) -> f32 {
+        text.chars().count() as f32 * size_px * 0.5
+    }
 }
 
 /// Where body text goes on a reader page, in device pixels: the first

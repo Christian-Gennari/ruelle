@@ -3,7 +3,8 @@
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use ruelle_core::layout::{
     block_base_style, font_face, inline_style_at, is_nbsp, transform_text, FontFace, GlyphMeasure,
-    InlineStyle, LaidItem, RichImageBox, RichLayoutRequest, RichLineBox, RichParagraph,
+    InlineStyle, LaidItem, RichImageBox, RichInlineImageBox, RichLayoutRequest, RichLineBox,
+    RichParagraph,
 };
 use ruelle_core::reader::Typeface;
 use ruelle_protocol::HighlightColour;
@@ -50,7 +51,7 @@ impl Drop for LightPaletteGuard {
 
 /// Bundled typefaces (SIL Open Font License, see `shell/fonts/`):
 /// Newsreader for titles, book text and navigation; Hanken Grotesk for
-/// running heads, labels, numbers and buttons.
+/// running heads, labels, numbers and buttons; JetBrains Mono for code.
 pub struct FontPack {
     /// Newsreader Regular (text optical size): book text and body copy.
     pub serif: FontArc,
@@ -62,6 +63,8 @@ pub struct FontPack {
     pub sans: FontArc,
     /// Hanken Grotesk SemiBold: running heads, labels and buttons.
     pub sans_bold: FontArc,
+    /// JetBrains Mono Regular: code blocks and inline code.
+    pub mono: FontArc,
 }
 
 const NEWSREADER_REGULAR: &[u8] = include_bytes!("../fonts/Newsreader-Regular.ttf");
@@ -69,19 +72,23 @@ const NEWSREADER_ITALIC: &[u8] = include_bytes!("../fonts/Newsreader-Italic.ttf"
 const NEWSREADER_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-DisplayMedium.ttf");
 const HANKEN_REGULAR: &[u8] = include_bytes!("../fonts/HankenGrotesk-Regular.ttf");
 const HANKEN_SEMIBOLD: &[u8] = include_bytes!("../fonts/HankenGrotesk-SemiBold.ttf");
+const CODE_MONO: &[u8] = include_bytes!("../fonts/CodeMono-Regular.ttf");
 
-/// Greek-capable fallbacks used only for glyphs the bundled Latin subsets do
-/// not cover. EB Garamond (OFL) matches the serif book faces; DejaVu Sans
-/// (Bitstream Vera licence) covers the sans labels. The primary typefaces are
+/// Fallbacks used only for glyphs the bundled Latin subsets do not cover. EB
+/// Garamond (OFL) gives the serif book faces Greek; DejaVu Sans (Bitstream
+/// Vera licence) covers the sans labels, and arrows, mathematics, check marks
+/// and Cyrillic for every face. The primary typefaces are
 /// unchanged for every glyph they contain.
 const GREEK_SERIF: &[u8] = include_bytes!("../fonts/GreekFallback-Serif.otf");
 const GREEK_SERIF_ITALIC: &[u8] = include_bytes!("../fonts/GreekFallback-SerifItalic.otf");
-const GREEK_SANS: &[u8] = include_bytes!("../fonts/GreekFallback-Sans.otf");
+const WIDE_SANS: &[u8] = include_bytes!("../fonts/Fallback-Sans.ttf");
 
 static GREEK_SERIF_FONT: OnceLock<FontArc> = OnceLock::new();
 static GREEK_SERIF_ITALIC_FONT: OnceLock<FontArc> = OnceLock::new();
-static GREEK_SANS_FONT: OnceLock<FontArc> = OnceLock::new();
-static FALLBACKS: OnceLock<Mutex<HashMap<usize, &'static FontArc>>> = OnceLock::new();
+static WIDE_SANS_FONT: OnceLock<FontArc> = OnceLock::new();
+/// Fallback faces of a primary face, in the order they are tried.
+type FallbackFaces = [Option<&'static FontArc>; 2];
+static FALLBACKS: OnceLock<Mutex<HashMap<usize, FallbackFaces>>> = OnceLock::new();
 
 fn static_font(
     slot: &'static OnceLock<FontArc>,
@@ -91,16 +98,17 @@ fn static_font(
     slot.get_or_init(|| embedded(bytes, name).expect("bundled fallback font is valid"))
 }
 
-fn fallback_for(font: &FontArc) -> Option<&'static FontArc> {
+fn fallback_for(font: &FontArc) -> FallbackFaces {
     let key = font.font_data().as_ptr() as usize;
-    let guard = FALLBACKS
+    FALLBACKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .ok()?;
-    guard.get(&key).copied()
+        .ok()
+        .and_then(|guard| guard.get(&key).copied())
+        .unwrap_or_default()
 }
 
-fn register_fallback(primary: &FontArc, fallback: &'static FontArc) {
+fn register_fallback(primary: &FontArc, fallback: FallbackFaces) {
     let key = primary.font_data().as_ptr() as usize;
     if let Ok(mut guard) = FALLBACKS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
         guard.insert(key, fallback);
@@ -126,6 +134,7 @@ impl FontPack {
             display: embedded(NEWSREADER_DISPLAY, "Newsreader Display Medium")?,
             sans,
             sans_bold: embedded(HANKEN_SEMIBOLD, "Hanken Grotesk SemiBold")?,
+            mono: embedded(CODE_MONO, "JetBrains Mono Regular")?,
         };
         let greek_serif = static_font(&GREEK_SERIF_FONT, GREEK_SERIF, "Greek serif fallback");
         let greek_italic = static_font(
@@ -133,13 +142,14 @@ impl FontPack {
             GREEK_SERIF_ITALIC,
             "Greek italic fallback",
         );
-        let greek_sans = static_font(&GREEK_SANS_FONT, GREEK_SANS, "Greek sans fallback");
-        register_fallback(&pack.serif, greek_serif);
-        register_fallback(&pack.serif_italic, greek_italic);
-        register_fallback(&pack.display, greek_serif);
-        register_fallback(&pack.sans, greek_sans);
+        let wide_sans = static_font(&WIDE_SANS_FONT, WIDE_SANS, "Wide sans fallback");
+        register_fallback(&pack.serif, [Some(greek_serif), Some(wide_sans)]);
+        register_fallback(&pack.serif_italic, [Some(greek_italic), Some(wide_sans)]);
+        register_fallback(&pack.display, [Some(greek_serif), Some(wide_sans)]);
+        register_fallback(&pack.sans, [Some(wide_sans), None]);
         // DejaVu Sans Regular is already as dark as Hanken Grotesk SemiBold.
-        register_fallback(&pack.sans_bold, greek_sans);
+        register_fallback(&pack.sans_bold, [Some(wide_sans), None]);
+        register_fallback(&pack.mono, [Some(wide_sans), None]);
         Ok(pack)
     }
 }
@@ -552,8 +562,16 @@ pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
 
 const MAX_METRIC_ENTRIES: usize = 16;
 const KERN_SLOTS: usize = 2048;
-/// Marks a glyph id that came from the fallback face rather than the primary.
-const FALLBACK_GLYPH_BIT: u16 = 0x8000;
+/// Mark a glyph id that came from a fallback face rather than the primary.
+const FALLBACK_GLYPH_BITS: [u16; 2] = [0x8000, 0x4000];
+
+/// The fallback face (if any) a marked glyph id belongs to, and its plain id.
+#[inline]
+fn split_glyph(id: GlyphId) -> (Option<usize>, GlyphId) {
+    let face = FALLBACK_GLYPH_BITS.iter().position(|bit| id.0 & bit != 0);
+    let raw = face.map_or(id.0, |i| id.0 & !FALLBACK_GLYPH_BITS[i]);
+    (face, GlyphId(raw))
+}
 
 struct SizeMetrics {
     advances: Vec<f32>,
@@ -610,8 +628,10 @@ thread_local! {
 
 type ScaledFallback = (&'static FontArc, ab_glyph::PxScaleFont<&'static FontArc>);
 
-fn scaled_fallback(font: &FontArc, size: f32) -> Option<ScaledFallback> {
-    fallback_for(font).map(|f| (f, f.as_scaled(PxScale::from(size))))
+type ScaledFallbacks = [Option<ScaledFallback>; 2];
+
+fn scaled_fallback(font: &FontArc, size: f32) -> ScaledFallbacks {
+    fallback_for(font).map(|face| face.map(|f| (f, f.as_scaled(PxScale::from(size)))))
 }
 
 fn with_measurer<R>(
@@ -642,17 +662,16 @@ struct TextMeasurer<'a, 'b> {
     font: &'a FontArc,
     scaled: ab_glyph::PxScaleFont<&'a FontArc>,
     metrics: &'b mut SizeMetrics,
-    fallback: Option<ScaledFallback>,
+    fallback: ScaledFallbacks,
 }
 
 impl<'a, 'b> TextMeasurer<'a, 'b> {
     /// The face that holds glyph `id`, and its id in that face.
     fn face_for(&self, id: GlyphId) -> (&'a FontArc, GlyphId) {
-        match &self.fallback {
-            Some((font, _)) if id.0 & FALLBACK_GLYPH_BIT != 0 => {
-                (font, GlyphId(id.0 & !FALLBACK_GLYPH_BIT))
-            }
-            _ => (self.font, id),
+        let (face, raw) = split_glyph(id);
+        match face.and_then(|i| self.fallback[i].as_ref()) {
+            Some((font, _)) => (font, raw),
+            None => (self.font, raw),
         }
     }
 
@@ -699,10 +718,12 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
         let primary = self.font.glyph_id(ch);
         let id = if primary.0 == 0 && ch != '\0' {
             self.fallback
-                .as_ref()
-                .map(|(font, _)| font.glyph_id(ch))
-                .filter(|id| id.0 != 0)
-                .map(|id| GlyphId(id.0 | FALLBACK_GLYPH_BIT))
+                .iter()
+                .zip(FALLBACK_GLYPH_BITS)
+                .find_map(|(face, bit)| {
+                    let id = face.as_ref()?.0.glyph_id(ch);
+                    (id.0 != 0).then_some(GlyphId(id.0 | bit))
+                })
                 .unwrap_or(primary)
         } else {
             primary
@@ -714,10 +735,8 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
     }
 
     fn h_advance(&mut self, id: GlyphId) -> f32 {
-        if id.0 & FALLBACK_GLYPH_BIT != 0 {
-            let raw = GlyphId(id.0 & !FALLBACK_GLYPH_BIT);
-            return self
-                .fallback
+        if let (Some(face), raw) = split_glyph(id) {
+            return self.fallback[face]
                 .as_ref()
                 .map_or(0.0, |(_, scaled)| scaled.h_advance(raw));
         }
@@ -734,18 +753,13 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
     }
 
     fn kern(&mut self, first: GlyphId, second: GlyphId) -> f32 {
-        let first_fb = first.0 & FALLBACK_GLYPH_BIT != 0;
-        let second_fb = second.0 & FALLBACK_GLYPH_BIT != 0;
-        if first_fb || second_fb {
-            if first_fb && second_fb {
-                if let Some((_, scaled)) = &self.fallback {
-                    return scaled.kern(
-                        GlyphId(first.0 & !FALLBACK_GLYPH_BIT),
-                        GlyphId(second.0 & !FALLBACK_GLYPH_BIT),
-                    );
-                }
-            }
-            return 0.0;
+        let (first_face, first_raw) = split_glyph(first);
+        let (second_face, second_raw) = split_glyph(second);
+        if first_face.is_some() || second_face.is_some() {
+            let shared = first_face.filter(|_| first_face == second_face);
+            return shared
+                .and_then(|i| self.fallback[i].as_ref())
+                .map_or(0.0, |(_, scaled)| scaled.kern(first_raw, second_raw));
         }
         let key = ((first.0 as u32) << 16) | second.0 as u32;
         if key == u32::MAX {
@@ -1365,7 +1379,6 @@ pub fn draw_tracked(
     let data = pixmap.data_mut();
 
     with_measurer(font, size, |measurer| {
-        let fallback_font = measurer.fallback.as_ref().map(|(f, _)| *f);
         let mut cursor_x = start_x;
         let mut prev = None;
         for ch in text.chars() {
@@ -1373,16 +1386,10 @@ pub fn draw_tracked(
             if let Some(p) = prev {
                 cursor_x += measurer.kern(p, gid) + tracking;
             }
-            let from_fallback = gid.0 & FALLBACK_GLYPH_BIT != 0;
-            let raw_gid = GlyphId(gid.0 & !FALLBACK_GLYPH_BIT);
+            let (face, raw_gid) = measurer.face_for(gid);
             let glyph =
                 raw_gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
-            let face = if from_fallback {
-                fallback_font
-            } else {
-                Some(font)
-            };
-            if let Some(outlined) = face.and_then(|f| f.outline_glyph(glyph)) {
+            if let Some(outlined) = face.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 let min_x = bounds.min.x as i32;
                 let min_y = bounds.min.y as i32;
@@ -1590,6 +1597,7 @@ struct RichMeasurer<'a> {
     serif_bold: &'a FontArc,
     sans: &'a FontArc,
     sans_bold: &'a FontArc,
+    mono: &'a FontArc,
 }
 
 impl GlyphMeasure for RichMeasurer<'_> {
@@ -1600,6 +1608,7 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::SerifBold => self.serif_bold,
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
+            FontFace::Mono => self.mono,
         };
         let metrics = self.cache.get(font, size_px);
         if text.is_ascii() {
@@ -1656,6 +1665,7 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::SerifBold => self.serif_bold,
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
+            FontFace::Mono => self.mono,
         };
         let metrics = self.cache.get(font, size_px);
         (
@@ -1678,6 +1688,7 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::SerifBold => self.serif_bold,
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
+            FontFace::Mono => self.mono,
         };
         let metrics = self.cache.get(font, size_px);
         if metrics.ascii_kern.is_empty() {
@@ -1714,6 +1725,40 @@ impl GlyphMeasure for RichMeasurer<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn measure_rich_range(
+    request: &RichLayoutRequest<'_>,
+    byte_start: usize,
+    byte_end: usize,
+    char_start: u32,
+    serif: &FontArc,
+    serif_italic: &FontArc,
+    serif_bold: &FontArc,
+    sans: &FontArc,
+    sans_bold: &FontArc,
+    mono: &FontArc,
+) -> f32 {
+    FONT_METRICS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut measurer = RichMeasurer {
+            cache: &mut cache,
+            serif,
+            serif_italic,
+            serif_bold,
+            sans,
+            sans_bold,
+            mono,
+        };
+        ruelle_core::layout::measure_rich_range(
+            request,
+            byte_start,
+            byte_end,
+            char_start,
+            &mut measurer,
+        )
+    })
+}
+
 pub fn layout_rich(
     request: &RichLayoutRequest<'_>,
     serif: &FontArc,
@@ -1721,6 +1766,7 @@ pub fn layout_rich(
     serif_bold: &FontArc,
     sans: &FontArc,
     sans_bold: &FontArc,
+    mono: &FontArc,
 ) -> Vec<LaidItem> {
     FONT_METRICS.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -1731,6 +1777,7 @@ pub fn layout_rich(
             serif_bold,
             sans,
             sans_bold,
+            mono,
         };
         ruelle_core::layout::layout_paragraph(request, &mut measurer)
     })
@@ -1749,6 +1796,7 @@ fn font_for_face(fonts: &FontPack, face: FontFace) -> &FontArc {
         FontFace::SerifBold => &fonts.display,
         FontFace::Sans => &fonts.sans,
         FontFace::SansBold => &fonts.sans_bold,
+        FontFace::Mono => &fonts.mono,
     }
 }
 
@@ -1906,6 +1954,19 @@ pub fn draw_rich_line(
     text: &str,
     line: &RichLineBox,
 ) -> RichLineMetrics {
+    draw_rich_line_with_images(pixmap, fonts, typeface, paragraph, text, line, &[])
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn draw_rich_line_with_images(
+    pixmap: &mut Pixmap,
+    fonts: &FontPack,
+    typeface: Typeface,
+    paragraph: &RichParagraph,
+    text: &str,
+    line: &RichLineBox,
+    inline_images: &[RichInlineImageBox],
+) -> RichLineMetrics {
     let start_byte = (line.start_byte as usize).min(text.len());
     let end_byte = (line.end_byte as usize).min(text.len()).max(start_byte);
     let slice = &text[start_byte..end_byte];
@@ -1920,6 +1981,7 @@ pub fn draw_rich_line(
     let total_chars = line.end_char.saturating_sub(line.start_char) as usize;
     let mut char_x: Vec<f32> = Vec::with_capacity(total_chars + 1);
     let mut cursor_x = line.x;
+    let mut image_cursor = 0usize;
     let data = pixmap.data_mut();
 
     FONT_METRICS.with(|cell| {
@@ -1970,8 +2032,19 @@ pub fn draw_rich_line(
             };
             let mut prev: Option<GlyphId> = None;
             for (char_in_group, ch) in group.chars().enumerate() {
-                char_x.push(cursor_x);
                 let abs_char = rel_char + char_in_group as u32;
+                while image_cursor < inline_images.len()
+                    && inline_images[image_cursor].at_char <= abs_char
+                {
+                    let im = &inline_images[image_cursor];
+                    if im.x > cursor_x {
+                        cursor_x = im.x;
+                    }
+                    cursor_x += im.advance;
+                    prev = None;
+                    image_cursor += 1;
+                }
+                char_x.push(cursor_x);
                 if ch == '\u{ad}' || ch == '\u{200b}' {
                     continue;
                 }
@@ -2014,6 +2087,14 @@ pub fn draw_rich_line(
             byte_in_slice += run_bytes;
             rest = &rest[run_bytes..];
         }
+        while image_cursor < inline_images.len() {
+            let im = &inline_images[image_cursor];
+            if im.x > cursor_x {
+                cursor_x = im.x;
+            }
+            cursor_x += im.advance;
+            image_cursor += 1;
+        }
         // Synthetic hyphen at the end of a hyphenated line (not part of the
         // highlighted text or word boxes).
         char_x.push(cursor_x);
@@ -2027,7 +2108,7 @@ pub fn draw_rich_line(
                 font,
                 scaled: font.as_scaled(PxScale::from(size)),
                 metrics,
-                fallback: None,
+                fallback: [None, None],
             };
             let gid = measurer.glyph_id('-');
             let glyph = gid.with_scale_and_position(
@@ -2071,6 +2152,17 @@ pub fn rich_line_positions(
     text: &str,
     line: &RichLineBox,
 ) -> RichLineMetrics {
+    rich_line_positions_with_images(fonts, typeface, paragraph, text, line, &[])
+}
+
+pub fn rich_line_positions_with_images(
+    fonts: &FontPack,
+    typeface: Typeface,
+    paragraph: &RichParagraph,
+    text: &str,
+    line: &RichLineBox,
+    inline_images: &[RichInlineImageBox],
+) -> RichLineMetrics {
     let start_byte = (line.start_byte as usize).min(text.len());
     let end_byte = (line.end_byte as usize).min(text.len()).max(start_byte);
     let slice = &text[start_byte..end_byte];
@@ -2078,6 +2170,7 @@ pub fn rich_line_positions(
     let total_chars = line.end_char.saturating_sub(line.start_char) as usize;
     let mut char_x: Vec<f32> = Vec::with_capacity(total_chars + 1);
     let mut cursor_x = line.x;
+    let mut image_cursor = 0usize;
     FONT_METRICS.with(|cell| {
         let mut cache = cell.borrow_mut();
         let mut rel_char = line.start_char;
@@ -2113,8 +2206,19 @@ pub fn rich_line_positions(
             };
             let mut prev: Option<GlyphId> = None;
             for (char_in_group, ch) in group.chars().enumerate() {
-                char_x.push(cursor_x);
                 let abs_char = rel_char + char_in_group as u32;
+                while image_cursor < inline_images.len()
+                    && inline_images[image_cursor].at_char <= abs_char
+                {
+                    let im = &inline_images[image_cursor];
+                    if im.x > cursor_x {
+                        cursor_x = im.x;
+                    }
+                    cursor_x += im.advance;
+                    prev = None;
+                    image_cursor += 1;
+                }
+                char_x.push(cursor_x);
                 if ch == '\u{ad}' || ch == '\u{200b}' {
                     continue;
                 }
@@ -2135,6 +2239,14 @@ pub fn rich_line_positions(
             let _ = needs_transform;
             rel_char += run_len as u32;
             rest = &rest[run_bytes..];
+        }
+        while image_cursor < inline_images.len() {
+            let im = &inline_images[image_cursor];
+            if im.x > cursor_x {
+                cursor_x = im.x;
+            }
+            cursor_x += im.advance;
+            image_cursor += 1;
         }
     });
     char_x.push(cursor_x);
@@ -2158,7 +2270,25 @@ pub fn draw_epub_image(
     dark: bool,
     is_color: bool,
 ) {
-    let key = format!("{}\0{}\0{}", doc.file_sha256, img.href, dark);
+    draw_epub_image_at(
+        pixmap, doc, &img.href, img.x, img.y, img.width, img.height, fonts, dark, is_color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_epub_image_at(
+    pixmap: &mut Pixmap,
+    doc: &ruelle_core::reader::BookDocument,
+    href: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    fonts: &FontPack,
+    dark: bool,
+    is_color: bool,
+) {
+    let key = format!("{}\0{}\0{}", doc.file_sha256, href, dark);
     let cached = RICH_IMAGE_CACHE.with(|cell| {
         let cache = cell.borrow();
         cache
@@ -2169,7 +2299,7 @@ pub fn draw_epub_image(
     let source = match cached {
         Some(pm) => pm,
         None => {
-            let Some(bytes) = ruelle_core::layout::load_image_bytes(doc, &img.href) else {
+            let Some(bytes) = ruelle_core::layout::load_image_bytes(doc, href) else {
                 return;
             };
             let Some(mut pm) = decode_image_to_pixmap_with_fonts(&bytes, Some(fonts)) else {
@@ -2193,9 +2323,7 @@ pub fn draw_epub_image(
             pm
         }
     };
-    draw_pixmap_fit(
-        pixmap, &source, img.x, img.y, img.width, img.height, !is_color,
-    );
+    draw_pixmap_fit(pixmap, &source, x, y, width, height, !is_color);
 }
 
 // ---------------------------------------------------------------------------
@@ -2705,7 +2833,7 @@ mod fallback_tests {
             &fonts.sans,
             &fonts.sans_bold,
         ] {
-            assert!(fallback_for(font).is_some(), "missing fallback face");
+            assert!(fallback_for(font)[0].is_some(), "missing fallback face");
         }
         let mut pixmap = Pixmap::new(400, 100).expect("pixmap");
         pixmap.fill(Color::WHITE);
@@ -2727,5 +2855,24 @@ mod fallback_tests {
             .count();
         assert!(ink_pixels > 500, "greek text drew {ink_pixels} ink pixels");
         assert!(measure_text(&fonts.serif, "Ελληνικά", 36.0) > 120.0);
+    }
+
+    #[test]
+    fn symbols_and_cyrillic_have_glyphs_in_every_face() {
+        let fonts = FontPack::load_default().expect("fonts");
+        for font in [
+            &fonts.serif,
+            &fonts.serif_italic,
+            &fonts.display,
+            &fonts.sans,
+            &fonts.sans_bold,
+            &fonts.mono,
+        ] {
+            with_measurer(font, 36.0, |m| {
+                for ch in "←↩→⇒✓✗∑≈∞⅓⅔☐■Жюṣ".chars() {
+                    assert_ne!(m.glyph_id(ch).0, 0, "no glyph for {ch}");
+                }
+            });
+        }
     }
 }

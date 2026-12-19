@@ -28,6 +28,8 @@ struct Config {
     render_epub: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     pages: usize,
+    render_night: bool,
+    render_font_size: Option<f32>,
 }
 
 fn parse_args(args: &[String]) -> Result<Config, String> {
@@ -38,6 +40,8 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
         render_epub: None,
         out_dir: None,
         pages: 4,
+        render_night: false,
+        render_font_size: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -71,6 +75,19 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                     .parse()
                     .map_err(|_| "--pages must be a number")?;
             }
+            "--night" => cfg.render_night = true,
+            "--font-size" => {
+                i += 1;
+                let px: f32 = args
+                    .get(i)
+                    .ok_or("--font-size requires a value")?
+                    .parse()
+                    .map_err(|_| "--font-size must be a number")?;
+                if !(12.0..=200.0).contains(&px) {
+                    return Err("--font-size must be between 12 and 200".into());
+                }
+                cfg.render_font_size = Some(px);
+            }
             other => return Err(format!("unknown measure argument '{other}'")),
         }
         i += 1;
@@ -85,7 +102,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .out_dir
             .as_ref()
             .ok_or("--render-epub needs --out <dir>")?;
-        return render_epub_pages(&cfg.profile, epub, out, cfg.pages);
+        return render_epub_pages(
+            &cfg.profile,
+            epub,
+            out,
+            cfg.pages,
+            cfg.render_night,
+            cfg.render_font_size,
+        );
     }
     fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| format!("create {}: {e}", cfg.data_dir.display()))?;
@@ -685,6 +709,8 @@ fn render_epub_pages(
     epub: &Path,
     out_dir: &Path,
     pages: usize,
+    night: bool,
+    font_size: Option<f32>,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let db = out_dir.join(".render.db");
@@ -715,7 +741,13 @@ fn render_epub_pages(
             .map_err(|e| e.to_string())?;
     }
     let spec = profile.spec();
-    let state = AppState::open(&db, spec.width, spec.height).map_err(|e| e.to_string())?;
+    let mut state = AppState::open(&db, spec.width, spec.height).map_err(|e| e.to_string())?;
+    if night {
+        state.typography.night_mode = true;
+    }
+    if let Some(px) = font_size {
+        state.typography.font_size_px = px;
+    }
     let fonts = FontPack::load_default()?;
     let mut shell = Shell::new(state, fonts);
     let mut display = crate::SimDisplay::new(*profile);
