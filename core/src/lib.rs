@@ -2074,7 +2074,8 @@ impl AppState {
                 });
                 id
             }
-            Err(_) => {
+            Err(e) => {
+                self.status_banner = Some(format!("Topic not saved: {e}"));
                 // The store could not be written (locked, read-only or full).
                 // Keep the reader usable with an in-memory topic.
                 let id = Uuid::now_v7().to_string();
@@ -2180,11 +2181,14 @@ impl AppState {
         });
         let (id, cfi_range, stored_topic_ids) = match stored {
             Ok(stored) => (stored.note_id, stored.cfi_range, stored.topic_ids),
-            Err(_) => (
-                Uuid::now_v7().to_string(),
-                anchor.as_ref().and_then(|a| a.cfi_range.clone()),
-                topic_ids,
-            ),
+            Err(e) => {
+                self.status_banner = Some(format!("Highlight not saved: {e}"));
+                (
+                    Uuid::now_v7().to_string(),
+                    anchor.as_ref().and_then(|a| a.cfi_range.clone()),
+                    topic_ids,
+                )
+            }
         };
 
         self.highlights.push(Highlight {

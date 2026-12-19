@@ -188,8 +188,20 @@ impl RuelleStore {
         match Self::open_at(&path_buf) {
             Ok(store) => Ok(store),
             Err(err) if is_database_corruption(&err) => {
-                preserve_damaged_database(&path_buf)?;
-                Self::open_at(&path_buf)
+                // ruelle-shell and ruelled open the database at the same time.
+                // Only one may move the damaged file; the other must then use
+                // the new one, not move it away too.
+                let mut lock_path = path_buf.as_os_str().to_os_string();
+                lock_path.push(".recovery-lock");
+                let lock = std::fs::File::create(lock_path)?;
+                lock.lock()?;
+                match Self::open_at(&path_buf) {
+                    Err(err) if is_database_corruption(&err) => {
+                        preserve_damaged_database(&path_buf)?;
+                        Self::open_at(&path_buf)
+                    }
+                    result => result,
+                }
             }
             Err(err) => Err(err),
         }

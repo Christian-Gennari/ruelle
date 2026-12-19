@@ -51,6 +51,8 @@ fn highlight_write_failure_does_not_panic_or_break_the_reader() {
     );
     assert_eq!(state.active_highlight_index, Some(idx));
     assert!(state.annotation_sheet_open);
+    let banner = state.status_banner.clone().unwrap_or_default();
+    assert!(banner.starts_with("Highlight not saved"), "{banner}");
 
     // A second highlight and a note commit still work in memory.
     let idx2 = state.add_highlight(
