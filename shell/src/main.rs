@@ -772,6 +772,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
             // Handling an event can take long (a USB session, for example).
             last_input = std::time::Instant::now();
         }
+        shell.poll_background(&mut display);
         if let Some(rx) = &manual_sync {
             match rx.try_recv() {
                 Ok(result) => {

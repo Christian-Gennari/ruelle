@@ -12,7 +12,8 @@ pub use draw::{draw_ruelle_mark, FontPack};
 
 use ruelle_core::reader::Typeface;
 use ruelle_core::{
-    AppState, DisplayTab, LibraryFilter, LibrarySort, NotesFilter, Screen, WifiEditField,
+    AppState, DisplayTab, LibraryFilter, LibrarySort, NotesFilter, PdfViewMode, PdfZoom, Screen,
+    WifiEditField,
 };
 use ruelle_platform::{Display, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
@@ -83,6 +84,8 @@ pub enum Action {
     SetNightMode(bool),
     ToggleNightMode,
     SetDisplayTab(DisplayTab),
+    SetPdfViewMode(PdfViewMode),
+    SetPdfZoom(PdfZoom),
     SetFontSizeStop(usize),
     SetLineHeightStop(usize),
     SetMarginStop(usize),
@@ -432,6 +435,17 @@ impl Shell {
         std::mem::take(&mut self.pending_signals)
     }
 
+    /// Poll background PDF rendering/text extraction without blocking and
+    /// repaint when the visible state changed. Call from the event loop.
+    pub fn poll_background<D: Display>(&mut self, display: &mut D) -> bool {
+        if self.state.poll_background() {
+            self.render(display, RefreshMode::Partial);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn render<D: Display>(&mut self, display: &mut D, requested_mode: RefreshMode) {
         self.render_with(display, requested_mode, true);
     }
@@ -493,6 +507,7 @@ impl Shell {
             spec.height as f32,
             typo.font_size_px,
         ));
+        self.state.poll_background();
 
         let mode = if let Some((_, forced_mode)) = forced {
             forced_mode
@@ -1583,6 +1598,18 @@ impl Shell {
                 self.slider_draft = None;
                 self.active_slider = None;
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::SetPdfViewMode(mode) => {
+                if self.state.set_pdf_view_mode(mode) {
+                    self.slider_draft = None;
+                    self.active_slider = None;
+                    self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::SetPdfZoom(zoom) => {
+                if self.state.set_pdf_zoom(zoom) {
+                    self.render(display, RefreshMode::Partial);
+                }
             }
             Action::FontLarger => {
                 self.state.adjust_typography(|t| t.increase_font());
@@ -2966,6 +2993,12 @@ mod tests {
             reflow_anchor: None,
             open_failed: false,
             needs_download: false,
+            pdf: None,
+            pdf_view_mode: PdfViewMode::Text,
+            pdf_zoom: PdfZoom::FitPage,
+            pdf_part: 0,
+            pdf_text_loaded: true,
+            pdf_anchor: None,
         };
         book.repaginate(1072, 1448, &state.typography);
         state.books.push(book);

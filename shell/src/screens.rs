@@ -9,7 +9,10 @@ use crate::draw::{
 use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
 use crate::{Action, Metrics, Shell, SliderKind, SliderZone};
 use ruelle_core::reader::{BookFormat, Typeface};
-use ruelle_core::{DisplayTab, LibraryFilter, NotesFilter, Screen, SleepScreenMode, WifiEditField};
+use ruelle_core::{
+    DisplayTab, LibraryFilter, NotesFilter, PdfViewMode, PdfZoom, Screen, SleepScreenMode,
+    WifiEditField,
+};
 use ruelle_platform::Rect;
 use ruelle_protocol::{normalize_topic_name, HighlightColour};
 use tiny_skia::{Color, Pixmap};
@@ -1812,6 +1815,16 @@ impl Shell {
             self.register_hit(third * 2.0, 0.0, w - third * 2.0, h, Action::NextPage);
         }
 
+        if book.is_pdf_page_view()
+            || (book.is_pdf() && book.pdf.is_some() && !book.pdf_text_ready())
+        {
+            self.draw_pdf_page(pixmap, m, &book);
+            if self.state.reader_overlay_open {
+                self.draw_reader_overlay(pixmap, m, &book, is_color, &[]);
+            }
+            return;
+        }
+
         let body_font = match scaled_typo.typeface {
             Typeface::Serif => self.fonts.serif.clone(),
             Typeface::Sans => self.fonts.sans.clone(),
@@ -2185,6 +2198,55 @@ impl Shell {
         }
     }
 
+    fn draw_pdf_page(&mut self, pixmap: &mut Pixmap, m: Metrics, book: &ruelle_core::Book) {
+        let w = pixmap.width();
+        let h = pixmap.height();
+        let Some(pdf) = book.pdf.as_ref() else {
+            return;
+        };
+        let parts = pdf.parts_for_page(book.current_page, w, h, book.pdf_zoom);
+        let part = book.pdf_part.min(parts.saturating_sub(1));
+        let key = pdf.key_for(book.current_page, part, w, h, book.pdf_zoom);
+        let failed = pdf.failed_for(&key);
+        let displayed = if failed {
+            None
+        } else {
+            pdf.displayed_page().map(|(_, page)| page)
+        };
+        if let Some(page) = displayed {
+            let dark = self.state.typography.night_mode;
+            let dst = pixmap.data_mut();
+            let pw = page.width.min(w) as usize;
+            let ph = page.height.min(h) as usize;
+            let dst_w = w as usize;
+            for y in 0..ph {
+                for x in 0..pw {
+                    let src = page.pixels[y * page.width as usize + x];
+                    let v = if dark { 255u8.saturating_sub(src) } else { src };
+                    let i = (y * dst_w + x) * 4;
+                    dst[i] = v;
+                    dst[i + 1] = v;
+                    dst[i + 2] = v;
+                    dst[i + 3] = 255;
+                }
+            }
+        } else {
+            // Blank page with its page number (first frame, empty page, or
+            // broken/refused page).
+            let label = format!("{}", book.current_page + 1);
+            let size = m.sp(34.0);
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans,
+                &label,
+                size,
+                w as f32 / 2.0,
+                h as f32 / 2.0 + size * 0.34,
+                ink::muted(),
+            );
+        }
+    }
+
     fn draw_reader_overlay(
         &mut self,
         pixmap: &mut Pixmap,
@@ -2417,11 +2479,18 @@ impl Shell {
             let toc = &book.document.toc;
             // Entry of the chapter on screen: the last one starting at or
             // before it (untitled continuation files have no entry).
-            let here = book
-                .pages
-                .get(book.current_page)
-                .map(|p| p.chapter_index)
-                .unwrap_or(0);
+            let here = if book.is_pdf_page_view() {
+                book.document
+                    .chapters
+                    .iter()
+                    .rposition(|c| c.spine_index <= book.current_page)
+                    .unwrap_or(0)
+            } else {
+                book.pages
+                    .get(book.current_page)
+                    .map(|p| p.chapter_index)
+                    .unwrap_or(0)
+            };
             let current_entry = toc.iter().rposition(|e| e.chapter_index <= here);
             let max_ph = (h * 0.62).round();
             let fits = ((max_ph - m.px(156.0)) / row_h).floor().max(1.0) as usize;
@@ -2614,12 +2683,14 @@ impl Shell {
                 );
                 let dw = measure_text(&self.fonts.sans_bold, &shown, fs);
                 let preview = if let Some(n) = valid_page {
-                    book.pages
-                        .get(n - 1)
-                        .map(|p| p.chapter_title.as_str())
-                        .unwrap_or("")
+                    let title = book.page_title_at(n - 1);
+                    if title.is_empty() {
+                        String::new()
+                    } else {
+                        title
+                    }
                 } else {
-                    "Out of range"
+                    "Out of range".to_string()
                 };
                 if !preview.is_empty() {
                     let px_start = margin + m.px(44.0) + dw;
@@ -2628,7 +2699,7 @@ impl Shell {
                         self.text_fit(
                             pixmap,
                             &self.fonts.serif_italic.clone(),
-                            preview,
+                            &preview,
                             m.sp(26.0),
                             px_start,
                             y + field_h / 2.0 + m.sp(26.0) * 0.32,
@@ -2733,11 +2804,7 @@ impl Shell {
                 .state
                 .scrubber_preview_page
                 .is_some_and(|p| p != book.current_page);
-            let preview_chapter = book
-                .pages
-                .get(preview_page)
-                .map(|p| p.chapter_title.as_str())
-                .unwrap_or(&book.chapter_title);
+            let preview_chapter = book.page_title_at(preview_page);
 
             // Running metadata row: book title left, chapter right (both the
             // information the old header and footer carried).
@@ -2857,15 +2924,35 @@ impl Shell {
         let head_h = m.px(TAP_H);
         let top_rule = m.px(10.0);
         let bottom_pad = m.px(14.0);
+        let active_book = self.state.active_book().cloned();
+        let is_pdf = active_book
+            .as_ref()
+            .is_some_and(|b| b.is_pdf() && b.pdf.is_some() && !b.open_failed);
+        let pdf_has_text = active_book.as_ref().is_some_and(|b| b.pdf_has_text());
+        let pdf_page_view = active_book.as_ref().is_some_and(|b| b.is_pdf_page_view());
+        let pdf_text_ready = active_book.as_ref().is_some_and(|b| b.pdf_text_ready());
+        let show_pdf_rows_on_text = is_pdf && (pdf_page_view || !pdf_text_ready);
+        let show_view_on_light = is_pdf && !pdf_page_view && pdf_text_ready && pdf_has_text;
+        let light_base = if self.has_warmth { 3 } else { 2 };
         let row_count = match tab {
-            DisplayTab::Text => 4,
-            DisplayTab::Light => {
-                if self.has_warmth {
-                    3
+            DisplayTab::Text => {
+                if show_pdf_rows_on_text {
+                    let mut rows = 0;
+                    if pdf_page_view && pdf_has_text {
+                        rows += 1;
+                    }
+                    if !pdf_text_ready && pdf_has_text && !pdf_page_view {
+                        rows += 1;
+                    }
+                    if pdf_page_view {
+                        rows += 1;
+                    }
+                    rows.max(1)
                 } else {
-                    2
+                    4
                 }
             }
+            DisplayTab::Light => light_base + if show_view_on_light { 1 } else { 0 },
         };
         let desired = top_rule + head_h + row_h * row_count as f32 + bottom_pad;
         let max_sh = (h * 0.40).floor();
@@ -2946,6 +3033,20 @@ impl Shell {
             head_hit_h,
             Action::CloseReaderOverlay,
         );
+        if is_pdf && !pdf_page_view && pdf_text_ready && pdf_has_text {
+            let page_s = m.sp(24.0);
+            let page_w = measure_text(&self.fonts.sans_bold, "Page", page_s);
+            let page_x = done_x - m.px(32.0) - page_w;
+            self.text_link(pixmap, m, "Page", page_x, head_base);
+            let hit_w = (page_w + m.px(32.0)).max(m.px(TAP_H));
+            self.register_hit(
+                page_x - m.px(16.0),
+                head_hit_y,
+                hit_w,
+                head_hit_h,
+                Action::SetPdfViewMode(PdfViewMode::Page),
+            );
+        }
 
         let rows_top = sy + top_rule + head_h;
         let label_s = m.sp(18.0);
@@ -2964,7 +3065,71 @@ impl Shell {
             );
         };
 
-        if tab == DisplayTab::Text {
+        if tab == DisplayTab::Text && show_pdf_rows_on_text {
+            let mut row_y = rows_top;
+            if pdf_has_text {
+                self.draw_display_choice_row(
+                    pixmap,
+                    m,
+                    row_y,
+                    row_h,
+                    "View",
+                    &[
+                        (
+                            "Page",
+                            active_book
+                                .as_ref()
+                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Page),
+                            Action::SetPdfViewMode(PdfViewMode::Page),
+                        ),
+                        (
+                            "Text",
+                            active_book
+                                .as_ref()
+                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Text),
+                            Action::SetPdfViewMode(PdfViewMode::Text),
+                        ),
+                    ],
+                    margin,
+                    label_s,
+                    control_x,
+                    control_w,
+                );
+                if pdf_page_view {
+                    separator(pixmap, row_y);
+                }
+                row_y += row_h;
+            }
+            if pdf_page_view {
+                self.draw_display_choice_row(
+                    pixmap,
+                    m,
+                    row_y,
+                    row_h,
+                    "Zoom",
+                    &[
+                        (
+                            "Fit page",
+                            active_book
+                                .as_ref()
+                                .is_some_and(|b| b.pdf_zoom == PdfZoom::FitPage),
+                            Action::SetPdfZoom(PdfZoom::FitPage),
+                        ),
+                        (
+                            "Fit width",
+                            active_book
+                                .as_ref()
+                                .is_some_and(|b| b.pdf_zoom == PdfZoom::FitWidth),
+                            Action::SetPdfZoom(PdfZoom::FitWidth),
+                        ),
+                    ],
+                    margin,
+                    label_s,
+                    control_x,
+                    control_w,
+                );
+            }
+        } else if tab == DisplayTab::Text {
             // 1. Size: small A, fixed-stop slider, value, large A.
             let row_y = rows_top;
             let mid = row_y + row_h / 2.0;
@@ -3266,6 +3431,94 @@ impl Shell {
                     Action::SetNightMode(dark),
                 );
                 cx += hit_w + m.px(28.0);
+            }
+            if show_view_on_light {
+                separator(pixmap, row_y);
+                row_y += row_h;
+                self.draw_display_choice_row(
+                    pixmap,
+                    m,
+                    row_y,
+                    row_h,
+                    "View",
+                    &[
+                        (
+                            "Page",
+                            active_book
+                                .as_ref()
+                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Page),
+                            Action::SetPdfViewMode(PdfViewMode::Page),
+                        ),
+                        (
+                            "Text",
+                            active_book
+                                .as_ref()
+                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Text),
+                            Action::SetPdfViewMode(PdfViewMode::Text),
+                        ),
+                    ],
+                    margin,
+                    label_s,
+                    control_x,
+                    control_w,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_display_choice_row(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        row_y: f32,
+        row_h: f32,
+        label: &str,
+        choices: &[(&str, bool, Action)],
+        margin: f32,
+        label_s: f32,
+        control_x: f32,
+        control_w: f32,
+    ) {
+        let mid = row_y + row_h / 2.0;
+        self.caps(
+            pixmap,
+            label,
+            label_s,
+            margin,
+            mid + label_s * 0.36,
+            ink::faint(),
+        );
+        let opt_s = m.sp(31.0);
+        let base = mid + opt_s * 0.34;
+        let mut x = control_x;
+        for (name, active, action) in choices {
+            let tw = measure_text(&self.fonts.serif, name, opt_s);
+            draw_text(
+                pixmap,
+                &self.fonts.serif,
+                name,
+                opt_s,
+                x,
+                base,
+                if *active { ink::ink() } else { ink::muted() },
+            );
+            if *active {
+                fill_circle(
+                    pixmap,
+                    x + tw + m.px(10.0),
+                    base - m.px(8.0),
+                    m.px(5.0),
+                    ink::ink(),
+                );
+            }
+            let hit_w = (tw + m.px(24.0) + if *active { m.px(24.0) } else { 0.0 })
+                .max(m.px(TAP_H))
+                .min(control_w);
+            self.register_hit(x - m.px(8.0), row_y, hit_w, row_h, action.clone());
+            x += hit_w + m.px(20.0);
+            if x > control_x + control_w {
+                break;
             }
         }
     }
