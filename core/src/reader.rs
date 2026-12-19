@@ -18,6 +18,7 @@ pub enum ReaderError {
     Xml(String),
     Pdf(String),
     UnsupportedFormat(String),
+    Limit(String),
 }
 
 impl std::fmt::Display for ReaderError {
@@ -28,6 +29,7 @@ impl std::fmt::Display for ReaderError {
             Self::Xml(e) => write!(f, "epub xml error: {e}"),
             Self::Pdf(e) => write!(f, "pdf error: {e}"),
             Self::UnsupportedFormat(ext) => write!(f, "unsupported format: {ext}"),
+            Self::Limit(msg) => write!(f, "epub entry too large: {msg}"),
         }
     }
 }
@@ -286,8 +288,10 @@ impl BookDocument {
         let (file_sha256, file_size) = hash_file(&path)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
+        let mut text_budget = MAX_EPUB_TEXT_BYTES;
 
-        let container_xml = read_zip_string(&mut archive, "META-INF/container.xml")?;
+        let container_xml =
+            read_zip_string_with_budget(&mut archive, "META-INF/container.xml", &mut text_budget)?;
         let opf_path = parse_container_rootfile(&container_xml)
             .ok_or_else(|| ReaderError::Xml("missing rootfile in container.xml".into()))?;
         let opf_dir = Path::new(&opf_path)
@@ -295,13 +299,15 @@ impl BookDocument {
             .map(Path::to_path_buf)
             .unwrap_or_default();
 
-        let opf_xml = read_zip_string(&mut archive, &opf_path)?;
+        let opf_xml = read_zip_string_with_budget(&mut archive, &opf_path, &mut text_budget)?;
         let opf = parse_opf(&opf_xml)?;
 
         let mut toc_labels: HashMap<String, String> = HashMap::new();
         if let Some(ncx_href) = opf.ncx_href.as_ref() {
             let ncx_full = join_zip_path(&opf_dir, ncx_href);
-            if let Ok(ncx_xml) = read_zip_string(&mut archive, &ncx_full) {
+            if let Ok(ncx_xml) =
+                read_zip_string_with_budget(&mut archive, &ncx_full, &mut text_budget)
+            {
                 for (src, label) in parse_ncx_nav_points(&ncx_xml) {
                     let clean_src = src.split('#').next().unwrap_or(&src).to_string();
                     toc_labels.entry(clean_src).or_insert(label);
@@ -316,9 +322,12 @@ impl BookDocument {
                 continue;
             };
             let full_href = join_zip_path(&opf_dir, href);
-            let Ok(xhtml) = read_zip_string(&mut archive, &full_href) else {
-                continue;
-            };
+            let xhtml =
+                match read_zip_string_with_budget(&mut archive, &full_href, &mut text_budget) {
+                    Ok(xhtml) => xhtml,
+                    Err(ReaderError::Limit(msg)) => return Err(ReaderError::Limit(msg)),
+                    Err(_) => continue,
+                };
             let (heading, paragraphs) = extract_xhtml_paragraphs(&xhtml);
             if paragraphs.is_empty() {
                 continue;
@@ -1031,11 +1040,36 @@ pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<(String, u64)> {
     Ok((hex, total))
 }
 
+const MAX_EPUB_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_zip_string<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Result<String> {
+    let mut budget = MAX_ZIP_TEXT_BYTES;
+    read_zip_string_with_budget(archive, name, &mut budget)
+}
+
+fn read_zip_string_with_budget<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+    budget: &mut u64,
+) -> Result<String> {
     let normalized = name.trim_start_matches('/');
     let mut entry = archive.by_name(normalized)?;
+    let limit = (*budget).min(MAX_ZIP_TEXT_BYTES);
+    if entry.size() > limit {
+        return Err(ReaderError::Limit(format!(
+            "'{name}' is {} bytes, over the {limit} byte limit",
+            entry.size()
+        )));
+    }
     let mut out = String::new();
-    entry.read_to_string(&mut out)?;
+    let read = entry.by_ref().take(limit + 1).read_to_string(&mut out)?;
+    if read as u64 > limit {
+        return Err(ReaderError::Limit(format!(
+            "'{name}' exceeds the {limit} byte limit"
+        )));
+    }
+    *budget = budget.saturating_sub(read as u64);
     Ok(out)
 }
 
