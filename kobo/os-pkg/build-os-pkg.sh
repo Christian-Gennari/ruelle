@@ -112,7 +112,7 @@ printf '1
 ' > "$STAGE_DIR/mnt/onboard/.adds/ruelle/enabled"
 chmod 0644 "$STAGE_DIR/mnt/onboard/.adds/ruelle/enabled"
 
-# 4. Fonts (Newsreader + Hanken Grotesk, OFL) are compiled into ruelle-shell.
+# 4. Fonts (Newsreader + Hanken Grotesk + JetBrains Mono, OFL) are compiled into ruelle-shell.
 
 TARBALL="$OUT_DIR/KoboRoot.tgz"
 tar --owner=0 --group=0 --numeric-owner -czf "$TARBALL" -C "$STAGE_DIR" etc mnt

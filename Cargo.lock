@@ -1353,6 +1353,7 @@ dependencies = [
  "ruelle-core",
  "ruelle-platform",
  "ruelle-protocol",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tiny-skia",

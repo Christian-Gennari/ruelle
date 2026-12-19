@@ -1747,11 +1747,9 @@ impl RuelleStore {
         }
         drop(stmt);
         let mut links = self.conn.prepare(
-            "SELECT at.note_id, at.topic_id
-             FROM annotation_topics at
-             JOIN annotations a ON a.note_id = at.note_id
-             WHERE a.deleted_at IS NULL
-             ORDER BY at.note_id ASC, at.topic_id ASC",
+            // Links of deleted notes are never picked up below, so no join.
+            "SELECT note_id, topic_id FROM annotation_topics
+             ORDER BY note_id ASC, topic_id ASC",
         )?;
         let mut topics: HashMap<String, Vec<String>> = HashMap::new();
         let rows = links.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
