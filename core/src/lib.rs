@@ -2429,8 +2429,7 @@ impl AppState {
         self.books
             .iter()
             .filter(|b| b.is_downloaded())
-            .map(|b| b.file_size)
-            .sum()
+            .fold(0u64, |total, b| total.saturating_add(b.file_size))
     }
 
     pub fn storage_probe_path(&self) -> std::path::PathBuf {
