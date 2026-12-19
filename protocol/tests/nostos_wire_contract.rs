@@ -3,8 +3,9 @@
 //! Christian-Gennari/Nostos#1865) against `ruelle-protocol` deserializers.
 
 use ruelle_protocol::{
-    AnnotationsSyncResponse, HighlightColour, LibrarySyncResponse, NoteKind, PairPollResponse,
-    PairStartResponse, ProgressSyncResponse, SourceAnchorKind, TopicKindSource, TopicsSyncResponse,
+    AnnotationsSyncResponse, HighlightColour, LibraryBookDto, LibrarySyncResponse, NoteKind,
+    PairPollResponse, PairStartResponse, ProgressSyncResponse, SourceAnchorKind, TopicKindSource,
+    TopicsSyncResponse,
 };
 
 #[test]
@@ -30,6 +31,41 @@ fn deserializes_nostos_pair_start_and_poll_payloads() {
 }
 
 #[test]
+fn library_book_work_and_has_file_round_trip_with_old_server_defaults() {
+    let old_json = r#"{
+        "_comment": "old server: neither work_id nor has_file",
+        "book_id": "b-old",
+        "title": "Old",
+        "author": "Server",
+        "format": "epub",
+        "updated_at": "2026-12-07T06:00:00Z"
+    }"#;
+    let old: LibraryBookDto = serde_json::from_str(old_json).unwrap();
+    assert_eq!(old.work_id, None);
+    assert!(old.has_file);
+
+    let new_json = r#"{
+        "book_id": "b-pdf",
+        "title": "Postmodern Ethics",
+        "author": "Zygmunt Bauman",
+        "format": "pdf",
+        "updated_at": "2026-12-07T06:00:00Z",
+        "work_id": "11111111-1111-7111-8111-111111111111",
+        "has_file": false
+    }"#;
+    let parsed: LibraryBookDto = serde_json::from_str(new_json).unwrap();
+    assert_eq!(
+        parsed.work_id.as_deref(),
+        Some("11111111-1111-7111-8111-111111111111")
+    );
+    assert!(!parsed.has_file);
+
+    let round_tripped_json = serde_json::to_string(&parsed).unwrap();
+    let round_tripped: LibraryBookDto = serde_json::from_str(&round_tripped_json).unwrap();
+    assert_eq!(round_tripped, parsed);
+}
+
+#[test]
 fn deserializes_nostos_library_topics_annotations_and_progress_payloads() {
     let library_json = r#"{
         "books": [{
@@ -50,6 +86,8 @@ fn deserializes_nostos_library_topics_annotations_and_progress_payloads() {
     let lib: LibrarySyncResponse = serde_json::from_str(library_json).unwrap();
     assert_eq!(lib.books.len(), 1);
     assert_eq!(lib.books[0].shelf_tags, vec!["Philosophy", "Stoicism"]);
+    assert_eq!(lib.books[0].work_id, None);
+    assert!(lib.books[0].has_file);
 
     let topics_json = r#"{
         "topic_kinds": [{

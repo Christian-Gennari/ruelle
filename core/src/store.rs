@@ -62,6 +62,14 @@ pub struct StoredBook {
     pub reading_status: String,
     pub updated_at: String,
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default = "stored_book_has_file_default")]
+    pub has_file: bool,
+}
+
+fn stored_book_has_file_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,7 +296,9 @@ impl RuelleStore {
                 shelf_tags_json TEXT NOT NULL DEFAULT '[]',
                 reading_status TEXT NOT NULL DEFAULT 'unread',
                 updated_at TEXT NOT NULL,
-                deleted INTEGER NOT NULL DEFAULT 0
+                deleted INTEGER NOT NULL DEFAULT 0,
+                work_id TEXT,
+                has_file INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE INDEX IF NOT EXISTS idx_books_sha256 ON books(file_sha256);
@@ -370,9 +380,29 @@ impl RuelleStore {
                 value TEXT NOT NULL
             );
 
-            PRAGMA user_version = 1;
+            PRAGMA user_version = 2;
             ",
         )?;
+
+        // Databases made before editions existed lack these columns. Adding
+        // them keeps every existing row as its own book with a file.
+        let mut columns = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(books)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for row in rows {
+                columns.push(row?);
+            }
+        }
+        if !columns.iter().any(|c| c == "work_id") {
+            self.conn
+                .execute_batch("ALTER TABLE books ADD COLUMN work_id TEXT;")?;
+        }
+        if !columns.iter().any(|c| c == "has_file") {
+            self.conn.execute_batch(
+                "ALTER TABLE books ADD COLUMN has_file INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
 
         // Seed Nostos's 6 built-in TopicKinds if the table is empty.
         let kind_count: i64 = self
@@ -430,8 +460,9 @@ impl RuelleStore {
         self.conn.execute(
             "INSERT INTO books(
                 id, title, author, format, file_path, file_sha256, file_size,
-                cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                work_id, has_file
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 author = excluded.author,
@@ -443,7 +474,9 @@ impl RuelleStore {
                 shelf_tags_json = excluded.shelf_tags_json,
                 reading_status = excluded.reading_status,
                 updated_at = excluded.updated_at,
-                deleted = excluded.deleted",
+                deleted = excluded.deleted,
+                work_id = COALESCE(excluded.work_id, books.work_id),
+                has_file = excluded.has_file",
             params![
                 book.id,
                 book.title,
@@ -457,6 +490,8 @@ impl RuelleStore {
                 book.reading_status,
                 book.updated_at,
                 if book.deleted { 1 } else { 0 },
+                book.work_id,
+                if book.has_file { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -466,7 +501,8 @@ impl RuelleStore {
         self.conn
             .query_row(
                 "SELECT id, title, author, format, file_path, file_sha256, file_size,
-                        cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+                        cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                        work_id, has_file
                  FROM books WHERE id = ?1",
                 params![id],
                 row_to_book,
@@ -482,7 +518,8 @@ impl RuelleStore {
         self.conn
             .query_row(
                 "SELECT id, title, author, format, file_path, file_sha256, file_size,
-                        cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+                        cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                        work_id, has_file
                  FROM books WHERE file_sha256 = ?1 AND deleted = 0 LIMIT 1",
                 params![sha256],
                 row_to_book,
@@ -504,7 +541,8 @@ impl RuelleStore {
     pub fn list_book_files(&self) -> Result<Vec<StoredBook>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, author, format, file_path, file_sha256, file_size,
-                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                    work_id, has_file
              FROM books WHERE file_path IS NOT NULL",
         )?;
         let rows = stmt.query_map([], row_to_book)?;
@@ -518,7 +556,8 @@ impl RuelleStore {
     pub fn list_books(&self) -> Result<Vec<StoredBook>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, author, format, file_path, file_sha256, file_size,
-                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                    work_id, has_file
              FROM books WHERE deleted = 0
              ORDER BY updated_at DESC, title ASC",
         )?;
@@ -1628,6 +1667,8 @@ fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBook> {
         reading_status: r.get(9)?,
         updated_at: r.get(10)?,
         deleted: r.get::<_, i64>(11)? != 0,
+        work_id: r.get(12)?,
+        has_file: r.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -1764,6 +1805,8 @@ mod tests {
             reading_status: "reading".into(),
             updated_at: "2026-12-06T12:00:00Z".into(),
             deleted: false,
+            work_id: None,
+            has_file: true,
         }
     }
 
@@ -1878,5 +1921,52 @@ mod tests {
         assert_eq!(jumped.percent, 42);
         assert_eq!(jumped.locator, "epubcfi(/6/8!/4/10)");
         assert!(jumped.remote_locator.is_none());
+    }
+
+    #[test]
+    fn old_database_without_work_columns_migrates_and_keeps_books() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    file_path TEXT,
+                    file_sha256 TEXT NOT NULL DEFAULT '',
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    cover_sha256 TEXT,
+                    shelf_tags_json TEXT NOT NULL DEFAULT '[]',
+                    reading_status TEXT NOT NULL DEFAULT 'unread',
+                    updated_at TEXT NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO books(id, title, author, format, file_path, updated_at)
+                VALUES ('old-book', 'Old Book', 'An Author', 'epub', NULL, '2026-12-01T00:00:00Z');
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let store = RuelleStore::open(&db).unwrap();
+        let old = store.get_book("old-book").unwrap().unwrap();
+        assert_eq!(old.work_id, None);
+        assert!(old.has_file);
+
+        let mut updated = old;
+        updated.work_id = Some("work-42".into());
+        updated.has_file = false;
+        store.upsert_book(&updated).unwrap();
+        let reloaded = store.get_book("old-book").unwrap().unwrap();
+        assert_eq!(reloaded.work_id.as_deref(), Some("work-42"));
+        assert!(!reloaded.has_file);
+        // Re-opening an already migrated database keeps working.
+        let reopened = RuelleStore::open(&db).unwrap();
+        let again = reopened.get_book("old-book").unwrap().unwrap();
+        assert_eq!(again.work_id.as_deref(), Some("work-42"));
+        assert!(!again.has_file);
     }
 }

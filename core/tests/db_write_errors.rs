@@ -17,6 +17,8 @@ fn book(id: &str) -> StoredBook {
         reading_status: "reading".into(),
         updated_at: "2026-12-09T00:00:00Z".into(),
         deleted: false,
+        work_id: None,
+        has_file: true,
     }
 }
 

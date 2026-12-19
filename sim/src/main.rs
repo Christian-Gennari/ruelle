@@ -2,6 +2,7 @@
 //! profiles (`clara-bw`, `libra-2`, `libra-colour`, `elipsa-2e`) for fast
 //! headless verification & screenshot inspection.
 
+use ruelle_core::reader::BookFormat;
 use ruelle_core::AppState;
 use ruelle_platform::{DeviceProfile, InputEvent, RefreshMode};
 use ruelle_protocol::HighlightColour;
@@ -40,19 +41,26 @@ fn library_fixture_state() -> AppState {
     ];
     for (id, title, author, percent, opened_at) in seed {
         let mut book = template.clone();
+        let is_pdf = id == "b-postmodern-ethics";
+        let work_id = is_pdf.then(|| "w-postmodern-ethics".to_string());
         book.id = id.into();
         book.title = title.into();
         book.author = author.into();
         book.percent = percent;
         book.last_opened_at = opened_at.into();
-        book.file_path = Some(format!("/mnt/onboard/books/{id}.epub"));
+        book.work_id = work_id.clone();
+        if is_pdf {
+            book.format = BookFormat::Pdf;
+        }
+        let ext = if is_pdf { "pdf" } else { "epub" };
+        book.file_path = Some(format!("/mnt/onboard/books/{id}.{ext}"));
         state
             .store
             .upsert_book(&ruelle_core::store::StoredBook {
                 id: id.into(),
                 title: title.into(),
                 author: author.into(),
-                format: "epub".into(),
+                format: ext.into(),
                 file_path: book.file_path.clone(),
                 file_sha256: format!("sha-{id}"),
                 file_size: book.file_size,
@@ -61,10 +69,48 @@ fn library_fixture_state() -> AppState {
                 reading_status: "unread".into(),
                 updated_at: opened_at.into(),
                 deleted: false,
+                work_id: work_id.clone(),
+                has_file: true,
             })
             .expect("seed fixture book");
         state.books.push(book);
     }
+
+    // Same work as the local PDF above, but only in Nostos until downloaded.
+    let mut remote_edition = template.clone();
+    remote_edition.id = "b-postmodern-ethics-epub".into();
+    remote_edition.title = "Postmodern Ethics".into();
+    remote_edition.author = "Zygmunt Bauman".into();
+    remote_edition.format = BookFormat::Epub;
+    remote_edition.work_id = Some("w-postmodern-ethics".into());
+    remote_edition.file_path = None;
+    remote_edition.needs_download = true;
+    remote_edition.loaded = false;
+    remote_edition.percent = 0;
+    remote_edition.remote_percent = None;
+    remote_edition.reading_status = "unread".into();
+    remote_edition.last_opened_at = "2026-12-06T12:08:00Z".into();
+    remote_edition.chapter_title = "In Nostos".into();
+    state
+        .store
+        .upsert_book(&ruelle_core::store::StoredBook {
+            id: "b-postmodern-ethics-epub".into(),
+            title: "Postmodern Ethics".into(),
+            author: "Zygmunt Bauman".into(),
+            format: "epub".into(),
+            file_path: None,
+            file_sha256: "sha-b-postmodern-ethics-epub".into(),
+            file_size: remote_edition.file_size,
+            cover_sha256: None,
+            shelf_tags: vec![],
+            reading_status: "unread".into(),
+            updated_at: "2026-12-06T12:08:00Z".into(),
+            deleted: false,
+            work_id: Some("w-postmodern-ethics".into()),
+            has_file: true,
+        })
+        .expect("seed remote edition");
+    state.books.push(remote_edition);
 
     // A Nostos-only book that is not on the Kobo yet, so the shelf shows
     // the cloud status label instead of a progress rule.
@@ -95,6 +141,8 @@ fn library_fixture_state() -> AppState {
             reading_status: "reading".into(),
             updated_at: "2026-12-06T12:06:00Z".into(),
             deleted: false,
+            work_id: None,
+            has_file: true,
         })
         .expect("seed Nostos-only book");
     state.books.push(remote_only);
@@ -155,6 +203,16 @@ fn run() -> Result<(), String> {
     // 2. Library
     shell.apply_action(Action::OpenLibrary, &mut display);
     display.save_png(&out_dir.join("03-library.png"))?;
+    if let Some(idx) = shell
+        .state
+        .books
+        .iter()
+        .position(|b| b.title == "Postmodern Ethics")
+    {
+        shell.apply_action(Action::OpenStatusMenu(idx), &mut display);
+        display.save_png(&out_dir.join("03b-book-menu.png"))?;
+        shell.apply_action(Action::CloseStatusMenu, &mut display);
+    }
 
     // 3. Topics Index
     let (x, y) = shell

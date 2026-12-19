@@ -21,6 +21,8 @@ fn absurd_stored_margins_do_not_overflow_pagination() {
                 reading_status: "reading".into(),
                 updated_at: "2026-12-09T00:00:00Z".into(),
                 deleted: false,
+                work_id: None,
+                has_file: true,
             })
             .unwrap();
         store

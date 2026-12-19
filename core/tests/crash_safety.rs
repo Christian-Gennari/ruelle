@@ -28,6 +28,8 @@ fn sigkill_crash_preserves_all_committed_highlights_notes_topics_and_progress() 
                 reading_status: "reading".into(),
                 updated_at: "2026-12-06T12:00:00Z".into(),
                 deleted: false,
+                work_id: None,
+                has_file: true,
             })
             .expect("upsert book");
 

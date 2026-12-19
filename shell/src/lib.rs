@@ -81,6 +81,8 @@ pub enum Action {
     OpenStatusMenu(usize),
     CloseStatusMenu,
     SetReadingStatus(usize, &'static str),
+    /// Choose which edition of a work is shown and remembered.
+    SelectEdition(String),
     ToggleHighlightsPanel,
     OpenHighlight(usize),
     HighlightParagraph(usize),
@@ -1399,6 +1401,23 @@ impl Shell {
                 self.state.status_menu_book = None;
                 self.render(display, RefreshMode::Partial);
             }
+            Action::SelectEdition(book_id) => {
+                if self.state.select_edition(&book_id) {
+                    self.state.status_menu_book = None;
+                    let download = self
+                        .state
+                        .books
+                        .iter()
+                        .find(|b| b.id == book_id && b.needs_download)
+                        .map(|b| (b.id.clone(), b.title.clone()));
+                    if let Some((id, title)) = download {
+                        self.state.set_status(format!("Downloading {title}…"));
+                        self.pending_signals
+                            .push(ShellSignal::RequestDownloadBook { book_id: id });
+                    }
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
             Action::SetPageChrome(shown) => {
                 self.state.set_page_chrome(shown);
                 self.render(display, RefreshMode::Full);
@@ -2489,6 +2508,8 @@ mod tests {
         });
         let mut book = ruelle_core::Book {
             id: "b-footer".into(),
+            work_id: None,
+            has_file: true,
             title: doc.title.clone(),
             author: doc.author.clone(),
             format: ruelle_core::reader::BookFormat::Epub,
@@ -2582,6 +2603,8 @@ mod tests {
         });
         let mut book = ruelle_core::Book {
             id: "b-refresh".into(),
+            work_id: None,
+            has_file: true,
             title: doc.title.clone(),
             author: doc.author.clone(),
             format: ruelle_core::reader::BookFormat::Epub,
@@ -2960,6 +2983,95 @@ mod tests {
     }
 
     #[test]
+    fn book_menu_lists_editions_and_selecting_a_remote_one_starts_download() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        state.books[0].work_id = Some("w-shared".into());
+        state.books[0].has_file = true;
+        state.books[0].format = ruelle_core::reader::BookFormat::Pdf;
+        state.books[0].title = "Postmodern Ethics".into();
+        state.books[0].file_path = Some("/non/local.pdf".into());
+        state.books[0].needs_download = false;
+        let mut remote = state.books[0].clone();
+        remote.id = "b-remote-epub".into();
+        remote.format = ruelle_core::reader::BookFormat::Epub;
+        remote.file_path = None;
+        remote.needs_download = true;
+        remote.loaded = false;
+        state.books.push(remote);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+
+        shell.apply_action(Action::OpenStatusMenu(0), &mut display);
+        assert!(
+            shell
+                .hit_center(&Action::SelectEdition("b-remote-epub".into()))
+                .is_some(),
+            "edition row shown for a two-edition work"
+        );
+        assert!(shell
+            .hit_center(&Action::SelectEdition("b-meditations".into()))
+            .is_some());
+
+        let (x, y) = shell
+            .hit_center(&Action::SelectEdition("b-remote-epub".into()))
+            .unwrap();
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.status_menu_book, None);
+        assert_eq!(
+            shell.state.books[shell
+                .state
+                .preferred_edition_of_book("b-meditations")
+                .unwrap()]
+            .id,
+            "b-remote-epub"
+        );
+        assert!(shell
+            .take_signals()
+            .iter()
+            .any(|s| matches!(s, ShellSignal::RequestDownloadBook { book_id } if book_id == "b-remote-epub")));
+        assert!(shell
+            .state
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.starts_with("Downloading")));
+        assert!(shell
+            .state
+            .store
+            .get_kv("edition_choices")
+            .unwrap()
+            .unwrap_or_default()
+            .contains("b-remote-epub"));
+
+        // Choosing the local edition switches the shown entry without downloading.
+        shell.apply_action(Action::OpenStatusMenu(0), &mut display);
+        let (x, y) = shell
+            .hit_center(&Action::SelectEdition("b-meditations".into()))
+            .unwrap();
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(
+            shell.state.books[shell
+                .state
+                .preferred_edition_of_book("b-meditations")
+                .unwrap()]
+            .id,
+            "b-meditations"
+        );
+        assert!(!shell
+            .take_signals()
+            .iter()
+            .any(|s| matches!(s, ShellSignal::RequestDownloadBook { .. })));
+
+        // A single-edition work shows no edition row.
+        shell.apply_action(Action::OpenStatusMenu(1), &mut display);
+        assert!(shell
+            .hit_center(&Action::SelectEdition("b-meditations".into()))
+            .is_none());
+    }
+
+    #[test]
     fn library_sort_persists_and_recent_follows_opened_books() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("ruelle.db");
@@ -2997,6 +3109,8 @@ mod tests {
                     reading_status: "unread".into(),
                     updated_at: ts.into(),
                     deleted: false,
+                    work_id: None,
+                    has_file: true,
                 })
                 .expect("upsert");
         }
@@ -3231,6 +3345,8 @@ mod tests {
                         reading_status: status.into(),
                         updated_at: "2026-12-06T12:00:00Z".into(),
                         deleted: false,
+                        work_id: None,
+                        has_file: true,
                     })
                     .expect("upsert book");
             };

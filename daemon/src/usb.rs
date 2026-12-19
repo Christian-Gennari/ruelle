@@ -172,6 +172,8 @@ pub fn reindex_books_dir(store: &RuelleStore, books_dir: &Path) -> Result<Reinde
             reading_status: "unread".into(),
             updated_at: now.clone(),
             deleted: false,
+            work_id: None,
+            has_file: true,
         };
         store.upsert_book(&book).map_err(|e| e.to_string())?;
         report.new_books += 1;
