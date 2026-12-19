@@ -1,4 +1,6 @@
+#!/usr/bin/env bash
 # Shared by the scripts in this folder. Source it; do not run it.
+# shellcheck shell=bash
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENV_FILE="$REPO_ROOT/.ruelle-device.env"
 # shellcheck source=/dev/null

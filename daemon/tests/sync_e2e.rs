@@ -9,17 +9,102 @@ use ruelle_protocol::{
     ProgressEntryDto, ProgressSyncRequest, ProgressSyncResponse, SourceAnchorKind, SyncReason,
     TopicDto, TopicKindDto, TopicKindSource, TopicsSyncRequest, TopicsSyncResponse,
 };
-use ruelled::ipc::{send_request, serve_one};
-use ruelled::sync::{DaemonPaths, RadioGate, SyncClient};
+use ruelled::ipc::{send_request, serve_loop, serve_one};
+use ruelled::sync::{DaemonPaths, RadioGate, SyncClient, SyncConfig};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
-use std::sync::{Arc, Mutex};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
+
+#[derive(Clone, Debug)]
+enum Fault {
+    Status(u16),
+    StatusRetryAfter(u16, String),
+    Garbage,
+}
+
+#[derive(Default)]
+struct GateState {
+    block_at: Option<String>,
+    reached: Option<String>,
+    released: bool,
+    aborted: bool,
+}
+
+struct BlockGate {
+    inner: Arc<(Mutex<GateState>, Condvar)>,
+}
+
+impl BlockGate {
+    fn new(block_at: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new((
+                Mutex::new(GateState {
+                    block_at: Some(block_at.to_string()),
+                    reached: None,
+                    released: false,
+                    aborted: false,
+                }),
+                Condvar::new(),
+            )),
+        })
+    }
+
+    fn enter(&self, key: &str) -> bool {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap();
+        if state.block_at.as_deref() == Some(key) {
+            state.reached = Some(key.to_string());
+            cv.notify_all();
+            while !state.released {
+                state = cv.wait(state).unwrap();
+            }
+            return !state.aborted;
+        }
+        true
+    }
+
+    fn blocks_at(&self, key: &str) -> bool {
+        self.inner.0.lock().unwrap().block_at.as_deref() == Some(key)
+    }
+
+    fn wait_reached(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.inner;
+        let deadline = Instant::now() + timeout;
+        let mut state = lock.lock().unwrap();
+        while state.reached.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, _) = cv.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+        true
+    }
+
+    #[allow(dead_code)]
+    fn release(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap();
+        state.released = true;
+        cv.notify_all();
+    }
+
+    fn abort(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap();
+        state.aborted = true;
+        state.released = true;
+        cv.notify_all();
+    }
+}
 
 #[derive(Default)]
 struct CountingRadio {
@@ -64,6 +149,17 @@ struct MockNostosState {
     download_order: Vec<String>,
     progress_probe: Option<Arc<Mutex<Option<String>>>>,
     observed_progress: Vec<(String, Option<String>)>,
+    faults: HashMap<String, VecDeque<Fault>>,
+    html_responses: bool,
+    unknown_fields: bool,
+    gate: Option<Arc<BlockGate>>,
+    cancel_at: Option<(String, Arc<AtomicBool>)>,
+    cancel_file_half: Option<Arc<AtomicBool>>,
+    stall_download_once: Option<Duration>,
+    oversized_download: bool,
+    corrupt_download_once: bool,
+    annotation_pushes: HashMap<String, usize>,
+    progress_pushes: HashMap<String, usize>,
 }
 
 impl MockNostosState {
@@ -129,7 +225,25 @@ impl MockNostosState {
             download_order: Vec::new(),
             progress_probe: None,
             observed_progress: Vec::new(),
+            faults: HashMap::new(),
+            html_responses: false,
+            unknown_fields: false,
+            gate: None,
+            cancel_at: None,
+            cancel_file_half: None,
+            stall_download_once: None,
+            oversized_download: false,
+            corrupt_download_once: false,
+            annotation_pushes: HashMap::new(),
+            progress_pushes: HashMap::new(),
         }
+    }
+
+    fn push_fault(&mut self, endpoint: &str, fault: Fault) {
+        self.faults
+            .entry(endpoint.into())
+            .or_default()
+            .push_back(fault);
     }
 }
 
@@ -139,10 +253,21 @@ fn spawn_mock_nostos(state: Arc<Mutex<MockNostosState>>) -> String {
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let st = Arc::clone(&state);
-            handle_http(stream, st);
+            thread::spawn(move || handle_http(stream, st));
         }
     });
     format!("http://{addr}")
+}
+
+fn endpoint_name(method: &str, path: &str) -> &'static str {
+    match (method, path) {
+        ("POST", "/ruelle/v1/topics/sync") => "topics",
+        ("POST", "/ruelle/v1/annotations/sync") => "annotations",
+        ("POST", "/ruelle/v1/progress/sync") => "progress",
+        ("GET", "/ruelle/v1/library") => "library",
+        ("GET", p) if p.starts_with("/ruelle/v1/books/") && p.ends_with("/file") => "file",
+        _ => "other",
+    }
 }
 
 fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
@@ -158,6 +283,7 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
     let method = parts[0];
     let target = parts[1];
     let path = target.split('?').next().unwrap_or(target);
+    let endpoint = endpoint_name(method, path);
 
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut content_length = 0usize;
@@ -193,7 +319,7 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
             code: "R4K-9MT".into(),
             expires_at: "2026-12-07T09:00:00Z".into(),
         };
-        send_json(&mut stream, 200, &resp);
+        send_json_resp(&mut stream, 200, &resp, st.unknown_fields);
         return;
     }
 
@@ -205,7 +331,17 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
             token: approved.then(|| st.expected_token.clone()),
             server_cert_sha256: approved.then(|| "sha256:mock-cert".into()),
         };
-        send_json(&mut stream, 200, &resp);
+        send_json_resp(&mut stream, 200, &resp, st.unknown_fields);
+        return;
+    }
+
+    if st.html_responses {
+        send_raw(
+            &mut stream,
+            200,
+            "text/html",
+            b"<html><body>Sign in to Kobo Wi-Fi</body></html>",
+        );
         return;
     }
 
@@ -223,6 +359,47 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
     if let Some(probe) = st.progress_probe.clone() {
         let label = probe.lock().unwrap().clone();
         st.observed_progress.push((path.to_string(), label));
+    }
+
+    if let Some((key, flag)) = st.cancel_at.clone() {
+        if key == endpoint {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    let gate = st.gate.clone();
+    if let Some(gate) = &gate {
+        if !gate.enter(endpoint) {
+            return;
+        }
+    }
+
+    let fault = st.faults.get_mut(endpoint).and_then(VecDeque::pop_front);
+    if let Some(fault) = fault {
+        match fault {
+            Fault::Status(code) => {
+                send_raw(
+                    &mut stream,
+                    code,
+                    "application/json",
+                    b"{\"error\":\"fault\"}",
+                );
+                return;
+            }
+            Fault::StatusRetryAfter(code, value) => {
+                send_raw_headers(
+                    &mut stream,
+                    code,
+                    "application/json",
+                    b"{\"error\":\"slow down\"}",
+                    &[("Retry-After", &value)],
+                );
+                return;
+            }
+            Fault::Garbage => {
+                send_raw(&mut stream, 200, "application/json", b"{not valid json");
+                return;
+            }
+        }
     }
 
     if method == "POST" && path == "/ruelle/v1/topics/sync" {
@@ -250,13 +427,16 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
             cursor: "topics-c2".into(),
             kinds_cursor: Some("kinds-c1".into()),
         };
-        send_json(&mut stream, 200, &resp);
+        send_json_resp(&mut stream, 200, &resp, st.unknown_fields);
         return;
     }
 
     if method == "POST" && path == "/ruelle/v1/annotations/sync" {
         let req: AnnotationsSyncRequest = serde_json::from_slice(&body).unwrap();
         for incoming in req.annotations {
+            *st.annotation_pushes
+                .entry(incoming.note_id.clone())
+                .or_default() += 1;
             if let Some(existing) = st.annotations.get(&incoming.note_id).cloned() {
                 // Concurrent edit conflict if server changed since base_updated_at!
                 let base = incoming.base_updated_at.as_deref();
@@ -279,13 +459,14 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
             annotations: st.annotations.values().cloned().collect(),
             cursor: "anns-c2".into(),
         };
-        send_json(&mut stream, 200, &resp);
+        send_json_resp(&mut stream, 200, &resp, st.unknown_fields);
         return;
     }
 
     if method == "POST" && path == "/ruelle/v1/progress/sync" {
         let req: ProgressSyncRequest = serde_json::from_slice(&body).unwrap();
         for entry in req.entries {
+            *st.progress_pushes.entry(entry.book_id.clone()).or_default() += 1;
             let replace = match st.progress.get(&entry.book_id) {
                 Some(existing) => entry.updated_at > existing.updated_at,
                 None => true,
@@ -298,7 +479,7 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
             entries: st.progress.values().cloned().collect(),
             cursor: "prog-c2".into(),
         };
-        send_json(&mut stream, 200, &resp);
+        send_json_resp(&mut stream, 200, &resp, st.unknown_fields);
         return;
     }
 
@@ -307,35 +488,118 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
             books: st.books.clone(),
             cursor: "lib-c2".into(),
         };
-        send_json(&mut stream, 200, &resp);
+        send_json_resp(&mut stream, 200, &resp, st.unknown_fields);
         return;
     }
 
     if method == "GET" && path.starts_with("/ruelle/v1/books/") && path.ends_with("/file") {
         let book_id = path
             .trim_start_matches("/ruelle/v1/books/")
-            .trim_end_matches("/file");
-        if let Some(bytes) = st.book_bytes.get(book_id).cloned() {
-            st.download_order.push(book_id.to_string());
-            if let Some(range) = headers.get("range") {
-                let start: usize = range
-                    .trim_start_matches("bytes=")
-                    .trim_end_matches('-')
-                    .parse()
-                    .unwrap_or(0);
-                let slice = &bytes[start.min(bytes.len())..];
-                send_raw(&mut stream, 206, "application/epub+zip", slice);
-                return;
+            .trim_end_matches("/file")
+            .to_string();
+        let Some(mut bytes) = st.book_bytes.get(&book_id).cloned() else {
+            send_raw(
+                &mut stream,
+                404,
+                "application/json",
+                b"{\"error\":\"not_found\"}",
+            );
+            return;
+        };
+        st.download_order.push(book_id.clone());
+        if st.corrupt_download_once {
+            st.corrupt_download_once = false;
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 0xFF;
             }
-            if st.truncate_first_download {
-                st.truncate_first_download = false;
-                let half = bytes.len() / 2;
-                send_raw(&mut stream, 200, "application/epub+zip", &bytes[..half]);
-                return;
-            }
-            send_raw(&mut stream, 200, "application/epub+zip", &bytes);
+        }
+        if st.oversized_download {
+            let mut bigger = bytes.clone();
+            bigger.extend_from_slice(&[b'X'; 128]);
+            send_raw(&mut stream, 200, "application/epub+zip", &bigger);
             return;
         }
+        if let Some(range) = headers.get("range") {
+            let start: usize = range
+                .trim_start_matches("bytes=")
+                .trim_end_matches('-')
+                .parse()
+                .unwrap_or(0);
+            if start >= bytes.len() {
+                send_raw_headers(
+                    &mut stream,
+                    416,
+                    "application/json",
+                    b"{\"error\":\"range\"}",
+                    &[("Content-Range", &format!("bytes */{}", bytes.len()))],
+                );
+                return;
+            }
+            let slice = &bytes[start..];
+            send_raw_headers(
+                &mut stream,
+                206,
+                "application/epub+zip",
+                slice,
+                &[(
+                    "Content-Range",
+                    &format!("bytes {start}-{}/{}", bytes.len() - 1, bytes.len()),
+                )],
+            );
+            return;
+        }
+        if let Some(stall) = st.stall_download_once.take() {
+            drop(st);
+            let half = bytes.len() / 2;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/epub+zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&bytes[..half]);
+            let _ = stream.flush();
+            thread::sleep(stall);
+            return;
+        }
+        if let Some(flag) = st.cancel_file_half.clone() {
+            st.cancel_file_half = None;
+            drop(st);
+            let half = bytes.len() / 2;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/epub+zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&bytes[..half]);
+            let _ = stream.flush();
+            flag.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(80));
+            let _ = stream.write_all(&bytes[half..]);
+            let _ = stream.flush();
+            return;
+        }
+        if let Some(gate) = &gate {
+            if gate.blocks_at("file_body") {
+                let half = bytes.len() / 2;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/epub+zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&bytes[..half]);
+                let _ = stream.flush();
+                let _ = gate.enter("file_body");
+                return;
+            }
+        }
+        if st.truncate_first_download {
+            st.truncate_first_download = false;
+            let half = bytes.len() / 2;
+            send_raw(&mut stream, 200, "application/epub+zip", &bytes[..half]);
+            return;
+        }
+        send_raw(&mut stream, 200, "application/epub+zip", &bytes);
+        return;
     }
 
     send_raw(
@@ -346,22 +610,67 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
     );
 }
 
-fn send_json<T: serde::Serialize>(stream: &mut TcpStream, status: u16, payload: &T) {
-    let bytes = serde_json::to_vec(payload).unwrap();
+fn send_json_resp<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    status: u16,
+    payload: &T,
+    unknown_fields: bool,
+) {
+    let bytes = if unknown_fields {
+        let mut value = serde_json::to_value(payload).unwrap();
+        if let serde_json::Value::Object(map) = &mut value {
+            map.insert(
+                "future_top_level".into(),
+                serde_json::json!({"nested": [1, 2, 3]}),
+            );
+            for key in ["books", "topics", "annotations", "entries", "topic_kinds"] {
+                if let Some(serde_json::Value::Array(items)) = map.get_mut(key) {
+                    for item in items {
+                        if let serde_json::Value::Object(obj) = item {
+                            obj.insert("future_item_field".into(), serde_json::json!("v2"));
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::to_vec(&value).unwrap()
+    } else {
+        serde_json::to_vec(payload).unwrap()
+    };
     send_raw(stream, status, "application/json", &bytes);
 }
 
 fn send_raw(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    send_raw_headers(stream, status, content_type, body, &[]);
+}
+
+fn send_raw_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra: &[(&str, &str)],
+) {
     let reason = match status {
         200 => "OK",
         206 => "Partial Content",
         401 => "Unauthorized",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Not Found",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
@@ -1602,4 +1911,1113 @@ fn automatic_downloads_use_one_preferred_edition_per_work_and_keep_existing_file
     let paper = store.get_book("w-c-paper").unwrap().unwrap();
     assert!(!paper.has_file);
     assert!(paper.file_path.is_none());
+}
+
+// ---- Failure resilience suite ----
+
+const MOCK_TOKEN: &str = "nostos-secret-bearer-token";
+
+fn fast_config() -> SyncConfig {
+    SyncConfig {
+        connect_timeout: Duration::from_millis(800),
+        read_timeout: Duration::from_millis(800),
+        write_timeout: Duration::from_millis(800),
+        retry_pauses: vec![Duration::from_millis(20), Duration::from_millis(20)],
+    }
+}
+
+fn fast_client(paths: &DaemonPaths) -> SyncClient {
+    SyncClient::with_config(paths.clone(), fast_config())
+}
+
+fn env_paths(dir: &tempfile::TempDir) -> DaemonPaths {
+    DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    }
+}
+
+fn pair_fast(
+    client: &SyncClient,
+    radio: &mut CountingRadio,
+    store: &RuelleStore,
+    server_url: &str,
+) {
+    let start = client
+        .start_pair(radio, server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(radio, store, server_url, "Kobo Clara", &start.pair_id)
+        .unwrap();
+    radio.on_calls = 0;
+    radio.off_calls = 0;
+}
+
+fn seed_offline_work(store: &RuelleStore, book_id: &str) -> String {
+    if store.get_book(book_id).unwrap().is_none() {
+        store
+            .upsert_book(&StoredBook {
+                id: book_id.into(),
+                title: "Meditations".into(),
+                author: "Marcus Aurelius".into(),
+                format: "epub".into(),
+                file_path: None,
+                file_sha256: String::new(),
+                file_size: 0,
+                cover_sha256: None,
+                shelf_tags: vec!["kobo".into()],
+                reading_status: "reading".into(),
+                updated_at: "2026-12-18T10:00:00Z".into(),
+                deleted: false,
+                work_id: None,
+                has_file: true,
+            })
+            .unwrap();
+    }
+    store
+        .save_progress(&StoredProgress {
+            book_id: book_id.into(),
+            locator: "epubcfi(/6/8!/4/2)".into(),
+            chapter_index: 1,
+            page_index: 4,
+            total_pages: 40,
+            percent: 37,
+            updated_at: "2026-12-18T12:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: true,
+        })
+        .unwrap();
+    store
+        .create_annotation(NewAnnotation {
+            book_id: book_id.into(),
+            kind: NoteKind::Note,
+            selected_text: Some("retire into his own soul".into()),
+            content: "Offline note written on Kobo.".into(),
+            highlight_colour: HighlightColour::Sage,
+            cfi_range: Some("epubcfi(/6/2!/4/4,/1:0,/1:24)".into()),
+            source_anchor_kind: SourceAnchorKind::EpubCfi,
+            source_anchor_value: Some("epubcfi(/6/2!/4/4,/1:0)".into()),
+            context_before: None,
+            context_after: None,
+            passage_title: None,
+            passage_end: None,
+            topic_ids: vec![],
+        })
+        .unwrap()
+        .note_id
+}
+
+fn assert_offline_work_kept(store: &RuelleStore, note_id: &str, book_id: &str) {
+    let ann = store
+        .get_annotation(note_id)
+        .unwrap()
+        .expect("offline highlight must survive");
+    assert_eq!(ann.content, "Offline note written on Kobo.");
+    let prog = store
+        .get_progress(book_id)
+        .unwrap()
+        .expect("offline reading place must survive");
+    assert_eq!(prog.percent, 37);
+    assert_eq!(prog.locator, "epubcfi(/6/8!/4/2)");
+}
+
+fn assert_radio_off(radio: &CountingRadio) {
+    assert!(!radio.is_on, "radio must be off after every sync");
+    assert_eq!(radio.on_calls, radio.off_calls);
+}
+
+fn assert_short_error(message: &str) {
+    assert!(!message.trim().is_empty(), "error must say something");
+    assert!(
+        message.len() <= 96 && !message.contains('\n'),
+        "error must be short and true: {message:?}"
+    );
+}
+
+fn assert_no_half_book(paths: &DaemonPaths, store: &RuelleStore, book_id: &str) {
+    let final_path = paths.books_dir.join(format!("{book_id}.epub"));
+    assert!(!final_path.exists(), "no finished book may exist yet");
+    let row = store.get_book(book_id).unwrap().unwrap();
+    assert!(
+        row.file_path.is_none(),
+        "a half download must never be stored as a book: {:?}",
+        row.file_path
+    );
+    ruelled::usb::reindex_books_dir(store, &paths.books_dir).unwrap();
+    assert!(store.list_book_files().unwrap().iter().all(|b| !b
+        .file_path
+        .as_deref()
+        .unwrap_or("")
+        .ends_with(".part")));
+}
+
+fn assert_synced_once(state: &Arc<Mutex<MockNostosState>>, note_id: &str, book_id: &str) {
+    let st = state.lock().unwrap();
+    let ann = st
+        .annotations
+        .get(note_id)
+        .expect("highlight reached Nostos");
+    assert_eq!(ann.content, "Offline note written on Kobo.");
+    assert_eq!(
+        st.annotation_pushes.get(note_id).copied().unwrap_or(0),
+        1,
+        "highlight must be sent once"
+    );
+    assert!(
+        st.progress_pushes.get(book_id).copied().unwrap_or(0) <= 1,
+        "reading place must be sent once"
+    );
+}
+
+#[test]
+fn connection_refused_and_dns_failure_report_short_errors_keep_work_and_recover() {
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    let note_id = seed_offline_work(&store, "book-meditations");
+    client.save_token(MOCK_TOKEN).unwrap();
+    store.set_kv("paired", "1").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refused_url = format!("http://{addr}");
+    drop(listener);
+    store.set_kv("server_url", &refused_url).unwrap();
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("connection refused must fail the sync");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(
+        msg.contains("refused") || msg.contains("reach") || msg.contains("connect"),
+        "{msg}"
+    );
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+    assert_eq!(store.dirty_annotations().unwrap().len(), 1);
+    assert_eq!(store.dirty_progress().unwrap().len(), 1);
+
+    store
+        .set_kv("server_url", "http://ruelle-no-such-host.invalid")
+        .unwrap();
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("DNS failure must fail the sync");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(
+        msg.contains("find") || msg.contains("Nostos") || msg.contains("reach"),
+        "{msg}"
+    );
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+
+    let payload = vec![b'E'; 4096];
+    let state = Arc::new(Mutex::new(MockNostosState::new(payload.clone())));
+    state.lock().unwrap().truncate_first_download = false;
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    store.set_kv("server_url", &server_url).unwrap();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(summary.annotations_pushed, 1);
+    assert_eq!(summary.progress_pushed, 1);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        state.lock().unwrap().annotation_pushes.get(&note_id),
+        Some(&1)
+    );
+    let again = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(again.annotations_pushed, 0);
+    assert_eq!(again.progress_pushed, 0);
+    assert_eq!(
+        state.lock().unwrap().annotation_pushes.get(&note_id),
+        Some(&1)
+    );
+}
+
+#[test]
+fn captive_portal_garbage_and_tls_errors_are_short_and_never_lose_work() {
+    let payload = vec![b'C'; 2048];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    state.lock().unwrap().html_responses = true;
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("HTML instead of JSON must fail");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(msg.contains("unexpected answer"), "{msg}");
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+
+    state.lock().unwrap().html_responses = false;
+    state.lock().unwrap().push_fault("library", Fault::Garbage);
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("garbage JSON must fail");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert_eq!(msg, "Nostos sent an unexpected answer");
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+
+    // A plain TCP server that closes during the TLS handshake proves a TLS
+    // failure is reported briefly and leaves everything untouched.
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_thread = thread::spawn(move || {
+        if let Ok((stream, _)) = tls_listener.accept() {
+            drop(stream);
+        }
+    });
+    store
+        .set_kv("server_url", &format!("https://{tls_addr}"))
+        .unwrap();
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("TLS failure must fail the sync");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(
+        msg.contains("secure")
+            || msg.contains("connect")
+            || msg.contains("timed out")
+            || msg.contains("failed"),
+        "{msg}"
+    );
+    let _ = tls_thread.join();
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+
+    store.set_kv("server_url", &server_url).unwrap();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 1);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_synced_once(&state, &note_id, "book-meditations");
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+        payload
+    );
+}
+
+#[test]
+fn timeout_mid_download_keeps_partial_file_and_resumes_on_next_sync() {
+    let payload = vec![b'T'; 4096];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    initial.stall_download_once = Some(Duration::from_millis(300));
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let mut config = fast_config();
+    config.read_timeout = Duration::from_millis(120);
+    let client = SyncClient::with_config(paths.clone(), config);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 0);
+    assert_eq!(summary.books_failed, 1);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+    let part = paths.books_dir.join("book-meditations.epub.part");
+    let part_len = std::fs::metadata(&part).unwrap().len();
+    assert!(
+        part_len > 0 && part_len < payload.len() as u64,
+        "partial download should stay for resume, got {part_len}"
+    );
+    assert_eq!(
+        state.lock().unwrap().annotation_pushes.get(&note_id),
+        Some(&1)
+    );
+
+    let next = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(next.books_downloaded, 1);
+    assert!(!part.exists());
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+        payload
+    );
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_synced_once(&state, &note_id, "book-meditations");
+}
+
+#[test]
+fn truncated_oversized_checksum_and_size_failures_never_install_and_recover() {
+    let payload = vec![b'R'; 4096];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = true;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    // Truncated body: partial file stays for resume, no book is shown.
+    let first = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(first.books_downloaded, 0);
+    assert_eq!(first.books_failed, 1);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+    assert_eq!(
+        std::fs::metadata(paths.books_dir.join("book-meditations.epub.part"))
+            .unwrap()
+            .len(),
+        2048
+    );
+    let second = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(second.books_downloaded, 1);
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+        payload
+    );
+    assert_synced_once(&state, &note_id, "book-meditations");
+
+    // Oversized body: rejected and removed, then a clean download succeeds.
+    let file_path = paths.books_dir.join("book-meditations.epub");
+    std::fs::remove_file(&file_path).unwrap();
+    store.clear_book_file("book-meditations").unwrap();
+    state.lock().unwrap().oversized_download = true;
+    let err = client
+        .download_book(&mut radio, &store, "book-meditations")
+        .expect_err("oversized download must be refused");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(msg.contains("larger than expected"), "{msg}");
+    assert_radio_off(&radio);
+    assert_no_half_book(&paths, &store, "book-meditations");
+    state.lock().unwrap().oversized_download = false;
+    client
+        .download_book(&mut radio, &store, "book-meditations")
+        .unwrap();
+    assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+
+    // Wrong checksum: removed, then the next sync repairs the book.
+    std::fs::remove_file(&file_path).unwrap();
+    store.clear_book_file("book-meditations").unwrap();
+    state.lock().unwrap().corrupt_download_once = true;
+    let err = client
+        .download_book(&mut radio, &store, "book-meditations")
+        .expect_err("bad checksum must be refused");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(msg.contains("sha256 mismatch"), "{msg}");
+    assert_radio_off(&radio);
+    assert!(!file_path.exists());
+    assert!(!paths.books_dir.join("book-meditations.epub.part").exists());
+    client
+        .download_book(&mut radio, &store, "book-meditations")
+        .unwrap();
+    assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+
+    // Metadata size larger than the real body: truncated, then fixed and the
+    // kept partial file is verified and renamed without another download.
+    std::fs::remove_file(&file_path).unwrap();
+    store.clear_book_file("book-meditations").unwrap();
+    let mut wrong = store.get_book("book-meditations").unwrap().unwrap();
+    wrong.file_size = payload.len() as u64 + 10;
+    store.upsert_book(&wrong).unwrap();
+    let err = client
+        .download_book(&mut radio, &store, "book-meditations")
+        .expect_err("wrong metadata size must be refused");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(msg.contains("truncated"), "{msg}");
+    assert_radio_off(&radio);
+    assert!(!file_path.exists());
+    wrong.file_size = payload.len() as u64;
+    store.upsert_book(&wrong).unwrap();
+    client
+        .download_book(&mut radio, &store, "book-meditations")
+        .unwrap();
+    assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+    assert_eq!(
+        state.lock().unwrap().annotation_pushes.get(&note_id),
+        Some(&1)
+    );
+}
+
+#[test]
+fn retry_after_429_500_and_persistent_errors_report_short_and_recover() {
+    let payload = vec![b'5'; 1024];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    state
+        .lock()
+        .unwrap()
+        .push_fault("library", Fault::StatusRetryAfter(429, "1".into()));
+    let started = Instant::now();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(850),
+        "Retry-After: 1 must be honoured"
+    );
+    assert_eq!(summary.books_downloaded, 1);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_synced_once(&state, &note_id, "book-meditations");
+
+    // One transient 500 is retried and succeeds.
+    state
+        .lock()
+        .unwrap()
+        .push_fault("library", Fault::Status(500));
+    client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_radio_off(&radio);
+
+    // A new offline note written while sync is down must survive and be sent once.
+    let second_note = store
+        .create_annotation(NewAnnotation {
+            book_id: "book-meditations".into(),
+            kind: NoteKind::Note,
+            selected_text: Some("the obstacle is the way".into()),
+            content: "Second offline note.".into(),
+            highlight_colour: HighlightColour::Amber,
+            cfi_range: None,
+            source_anchor_kind: SourceAnchorKind::EpubCfi,
+            source_anchor_value: None,
+            context_before: None,
+            context_after: None,
+            passage_title: None,
+            passage_end: None,
+            topic_ids: vec![],
+        })
+        .unwrap()
+        .note_id;
+
+    for _ in 0..3 {
+        state
+            .lock()
+            .unwrap()
+            .push_fault("library", Fault::Status(500));
+    }
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("persistent 500 must fail");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert_eq!(msg, "Nostos answered with error 500");
+    assert_radio_off(&radio);
+    assert!(store.get_annotation(&second_note).unwrap().is_some());
+    assert!(store.get_annotation(&second_note).unwrap().unwrap().dirty);
+
+    let recovered = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(recovered.annotations_pushed, 1);
+    assert_radio_off(&radio);
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .annotation_pushes
+            .get(&second_note)
+            .copied(),
+        Some(1)
+    );
+    assert!(!store.get_annotation(&second_note).unwrap().unwrap().dirty);
+
+    // Persistent 429 also ends with a short, true error and radio off.
+    for _ in 0..3 {
+        state
+            .lock()
+            .unwrap()
+            .push_fault("library", Fault::StatusRetryAfter(429, "0".into()));
+    }
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("persistent 429 must fail");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(msg.contains("slow down"), "{msg}");
+    assert_radio_off(&radio);
+    client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_radio_off(&radio);
+}
+
+#[test]
+fn unknown_schema_fields_and_a_far_off_server_clock_do_not_lose_local_work() {
+    let payload = vec![b'S'; 2048];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    initial.unknown_fields = true;
+    initial.progress.insert(
+        "book-meditations".into(),
+        ProgressEntryDto {
+            book_id: "book-meditations".into(),
+            locator: "epubcfi(/6/99!/4/1)".into(),
+            percent: 58.0,
+            reading_status: Some("reading".into()),
+            updated_at: "2099-01-01T00:00:00Z".into(),
+        },
+    );
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(summary.annotations_pushed, 1);
+    assert_eq!(summary.progress_pushed, 1);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    let prog = store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(prog.percent, 37, "local reading place must stay");
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        state.lock().unwrap().annotation_pushes.get(&note_id),
+        Some(&1)
+    );
+    let again = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(again.annotations_pushed, 0);
+    assert_eq!(again.progress_pushed, 0);
+    assert_eq!(
+        state.lock().unwrap().annotation_pushes.get(&note_id),
+        Some(&1)
+    );
+    assert_radio_off(&radio);
+}
+
+#[test]
+fn cancel_at_each_sync_step_keeps_offline_work_radio_off_and_next_sync_succeeds() {
+    let payload = vec![b'X'; 4096];
+    for step in ["library", "topics", "annotations", "progress"] {
+        let mut initial = MockNostosState::new(payload.clone());
+        initial.truncate_first_download = false;
+        let state = Arc::new(Mutex::new(initial));
+        let server_url = spawn_mock_nostos(Arc::clone(&state));
+        let dir = tempdir().unwrap();
+        let paths = env_paths(&dir);
+        let store = RuelleStore::open(paths.db_path()).unwrap();
+        let client = fast_client(&paths);
+        let mut radio = CountingRadio::default();
+        pair_fast(&client, &mut radio, &store, &server_url);
+        let note_id = seed_offline_work(&store, "book-meditations");
+        state.lock().unwrap().cancel_at = Some((step.into(), client.cancel_handle()));
+
+        let result = client.sync_all(&mut radio, &store, SyncReason::Manual);
+        assert!(
+            matches!(result, Err(ruelled::sync::SyncError::Cancelled)),
+            "{step}: expected cancellation, got {result:?}"
+        );
+        assert_radio_off(&radio);
+        assert_offline_work_kept(&store, &note_id, "book-meditations");
+        assert_no_half_book(&paths, &store, "book-meditations");
+        state.lock().unwrap().cancel_at = None;
+
+        let summary = client
+            .sync_all(&mut radio, &store, SyncReason::Manual)
+            .unwrap();
+        assert_eq!(summary.books_downloaded, 1, "{step}: next sync must finish");
+        assert_radio_off(&radio);
+        assert_offline_work_kept(&store, &note_id, "book-meditations");
+        assert_eq!(
+            std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+            payload
+        );
+        assert_synced_once(&state, &note_id, "book-meditations");
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .progress_pushes
+                .get("book-meditations")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "{step}: progress must be sent exactly once"
+        );
+    }
+
+    // Cancel halfway through a book body: partial file stays, no book shows.
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+    state.lock().unwrap().cancel_file_half = Some(client.cancel_handle());
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert!(summary.cancelled);
+    assert_eq!(summary.books_downloaded, 0);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+        payload
+    );
+    assert_radio_off(&radio);
+    assert_synced_once(&state, &note_id, "book-meditations");
+}
+
+#[test]
+fn power_loss_kill_9_at_each_sync_step_recovers_without_losing_work() {
+    use std::process::{Command, Stdio};
+    let payload = vec![b'K'; 4096];
+    for step in [
+        "library",
+        "topics",
+        "annotations",
+        "progress",
+        "file",
+        "file_body",
+    ] {
+        let mut initial = MockNostosState::new(payload.clone());
+        initial.truncate_first_download = false;
+        initial.gate = Some(BlockGate::new(step));
+        let state = Arc::new(Mutex::new(initial));
+        let server_url = spawn_mock_nostos(Arc::clone(&state));
+        let dir = tempdir().unwrap();
+        let paths = env_paths(&dir);
+        let store = RuelleStore::open(paths.db_path()).unwrap();
+        let client = fast_client(&paths);
+        let mut radio = CountingRadio::default();
+        pair_fast(&client, &mut radio, &store, &server_url);
+        let note_id = seed_offline_work(&store, "book-meditations");
+        drop(store);
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ruelled"))
+            .arg("--sync-once")
+            .arg("--no-wifi-gate")
+            .arg("--data-dir")
+            .arg(&paths.data_dir)
+            .arg("--books-dir")
+            .arg(&paths.books_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ruelled --sync-once");
+        let gate = state.lock().unwrap().gate.clone().unwrap();
+        if !gate.wait_reached(Duration::from_secs(10)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ruelled never reached sync step {step}");
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        gate.abort();
+        state.lock().unwrap().gate = None;
+
+        let store = RuelleStore::open(paths.db_path()).unwrap();
+        assert_offline_work_kept(&store, &note_id, "book-meditations");
+        assert_no_half_book(&paths, &store, "book-meditations");
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .annotation_pushes
+                .get(&note_id)
+                .copied()
+                .unwrap_or(0)
+                <= 1,
+            "{step}: annotation was pushed more than once before recovery"
+        );
+
+        let mut radio = CountingRadio::default();
+        let summary = client
+            .sync_all(&mut radio, &store, SyncReason::Manual)
+            .expect("sync after power loss must succeed");
+        assert_eq!(summary.books_downloaded, 1, "{step}: book must download");
+        assert_radio_off(&radio);
+        assert_offline_work_kept(&store, &note_id, "book-meditations");
+        assert_eq!(
+            std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+            payload
+        );
+        assert!(!paths.books_dir.join("book-meditations.epub.part").exists());
+        assert_synced_once(&state, &note_id, "book-meditations");
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .progress_pushes
+                .get("book-meditations")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "{step}: progress must be sent once"
+        );
+    }
+}
+
+#[test]
+fn disk_full_and_read_only_storage_fail_short_and_next_sync_recovers() {
+    let payload = vec![b'D'; 1024];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+    // Populate the catalog without downloading books yet.
+    client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_radio_off(&radio);
+    assert_eq!(
+        state.lock().unwrap().annotation_pushes.get(&note_id),
+        Some(&1)
+    );
+    let final_path = paths.books_dir.join("book-meditations.epub");
+    let part_path = paths.books_dir.join("book-meditations.epub.part");
+
+    // Disk full: /dev/full turns every write into ENOSPC.
+    std::fs::create_dir_all(&paths.books_dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/dev/full", &part_path).unwrap();
+    let err = client
+        .download_book(&mut radio, &store, "book-meditations")
+        .expect_err("disk full must fail the download");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert_eq!(msg, "not enough space on the Kobo");
+    assert_radio_off(&radio);
+    assert!(!final_path.exists());
+    let _ = std::fs::remove_file(&part_path);
+
+    // Read-only books folder: writes fail with EACCES.
+    let mode_before = std::fs::metadata(&paths.books_dir)
+        .unwrap()
+        .permissions()
+        .mode();
+    std::fs::set_permissions(&paths.books_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let err = client
+        .download_book(&mut radio, &store, "book-meditations")
+        .expect_err("read-only storage must fail the download");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert_eq!(msg, "Kobo storage is read-only");
+    assert_radio_off(&radio);
+    assert!(!final_path.exists());
+    std::fs::set_permissions(
+        &paths.books_dir,
+        std::fs::Permissions::from_mode(mode_before & 0o777),
+    )
+    .unwrap();
+
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_synced_once(&state, &note_id, "book-meditations");
+}
+
+#[test]
+fn two_syncs_started_together_serialize_without_corrupting_or_losing_work() {
+    let payload: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = Arc::new(fast_client(&paths));
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let client = Arc::clone(&client);
+        let paths = paths.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let store = RuelleStore::open(paths.db_path()).unwrap();
+            let mut radio = CountingRadio::default();
+            barrier.wait();
+            let summary = client
+                .sync_all(&mut radio, &store, SyncReason::Manual)
+                .expect("both syncs must finish");
+            assert_radio_off(&radio);
+            summary
+        }));
+    }
+    let summaries: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        summaries.iter().map(|s| s.books_downloaded).sum::<usize>(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        state.lock().unwrap().download_order.len(),
+        1,
+        "the second sync reuses the verified file"
+    );
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_synced_once(&state, &note_id, "book-meditations");
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .progress_pushes
+            .get("book-meditations")
+            .copied()
+            .unwrap_or(0),
+        1
+    );
+}
+
+#[test]
+fn two_thousand_books_sync_in_one_batch_without_partial_files() {
+    let payload = vec![b'L'; 512];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    let mut books = Vec::new();
+    let mut book_bytes = HashMap::new();
+    for i in 0..2000u32 {
+        let id = format!("book-{i:04}");
+        let has_file = i == 1999;
+        let mut book = make_library_book(
+            &id,
+            &format!("Volume {i}"),
+            &payload,
+            "unread",
+            vec![],
+            "2026-12-01T00:00:00Z",
+        );
+        book.has_file = has_file;
+        if has_file {
+            book_bytes.insert(id.clone(), payload.clone());
+        }
+        books.push(book);
+    }
+    initial.books = books;
+    initial.book_bytes = book_bytes;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+
+    let started = Instant::now();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(store.list_books().unwrap().len(), 2000);
+    assert_eq!(summary.books_downloaded, 1);
+    assert_radio_off(&radio);
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "2000-book catalog took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-1999.epub")).unwrap(),
+        payload
+    );
+    let rows = store.list_books().unwrap();
+    assert!(rows
+        .iter()
+        .all(|b| b.file_path.as_deref().is_none_or(|p| !p.ends_with(".part"))));
+    let again = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(again.books_updated, 0);
+    assert_radio_off(&radio);
+}
+
+#[test]
+fn revoked_401_keeps_offline_work_and_recovers_after_pairing_again() {
+    let payload = vec![b'A'; 1024];
+    let mut initial = MockNostosState::new(payload.clone());
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    let note_id = seed_offline_work(&store, "book-meditations");
+
+    state.lock().unwrap().expected_token = "the-revoked-token".into();
+    let err = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .expect_err("401 must fail the sync");
+    let msg = err.to_string();
+    assert_short_error(&msg);
+    assert!(msg.contains("pair it again"), "{msg}");
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_no_half_book(&paths, &store, "book-meditations");
+    assert_eq!(store.dirty_annotations().unwrap().len(), 1);
+    assert_eq!(store.dirty_progress().unwrap().len(), 1);
+
+    // The user pairs again in Settings, and the kept offline work goes up once.
+    state.lock().unwrap().expected_token = MOCK_TOKEN.into();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(
+            &mut radio,
+            &store,
+            &server_url,
+            "Kobo Clara",
+            &start.pair_id,
+        )
+        .unwrap();
+    radio.on_calls = 0;
+    radio.off_calls = 0;
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 1);
+    assert_radio_off(&radio);
+    assert_offline_work_kept(&store, &note_id, "book-meditations");
+    assert_synced_once(&state, &note_id, "book-meditations");
+    assert_eq!(
+        std::fs::read(paths.books_dir.join("book-meditations.epub")).unwrap(),
+        payload
+    );
+}
+
+#[test]
+fn daemon_ipc_survives_slow_garbage_and_disconnected_clients() {
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let sock = dir.path().join("ruelled.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let client = Arc::new(fast_client(&paths));
+    thread::spawn(move || {
+        serve_loop(listener, client, CountingRadio::default(), store, paths);
+    });
+
+    // A client that opens the socket and never finishes its line must not
+    // block another client.
+    let mut slow = UnixStream::connect(&sock).unwrap();
+    slow.write_all(b"{\"cmd\":").unwrap();
+    slow.flush().unwrap();
+    let started = Instant::now();
+    let resp = send_request(&sock, &DaemonRequest::Status).unwrap();
+    assert!(matches!(resp, DaemonResponse::Ok { .. }));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // Garbage gets an error, and the daemon keeps serving.
+    let mut garbage = UnixStream::connect(&sock).unwrap();
+    garbage.write_all(b"this is not json\n").unwrap();
+    garbage.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(garbage).read_line(&mut line).unwrap();
+    let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(resp, DaemonResponse::Error { .. }));
+
+    // A client that disconnects at once is harmless.
+    drop(UnixStream::connect(&sock).unwrap());
+
+    let resp = send_request(&sock, &DaemonRequest::ReindexBooks).unwrap();
+    assert!(matches!(resp, DaemonResponse::Ok { .. }));
+    drop(slow);
+    let resp = send_request(&sock, &DaemonRequest::Status).unwrap();
+    assert!(matches!(resp, DaemonResponse::Ok { .. }));
 }
