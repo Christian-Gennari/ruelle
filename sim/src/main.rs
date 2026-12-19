@@ -5,7 +5,7 @@
 use ruelle_core::reader::BookFormat;
 use ruelle_core::AppState;
 use ruelle_platform::{DeviceProfile, InputEvent, RefreshMode};
-use ruelle_protocol::HighlightColour;
+use ruelle_protocol::{HighlightColour, SyncSummaryDto};
 use ruelle_shell::{Action, FontPack, Shell};
 use ruelle_sim::SimDisplay;
 use std::path::PathBuf;
@@ -148,6 +148,333 @@ fn library_fixture_state() -> AppState {
     state.books.push(remote_only);
 
     state
+}
+
+/// Supplemental named screenshots: every screen in light and dark mode,
+/// confirmation and Sync states, and the changed error/USB/menu screens.
+fn extra_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
+    let mut d = SimDisplay::new(profile);
+    let shot = |d: &SimDisplay, name: &str| {
+        d.save_png(&out_dir.join(name)).expect("save screenshot");
+    };
+    let fresh = |dark: bool| -> Shell {
+        let mut state = library_fixture_state();
+        if dark {
+            state.typography.night_mode = true;
+        }
+        Shell::new(state, FontPack::load_default().expect("fonts"))
+    };
+
+    // Light: every screen.
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        shot(&d, "library.png");
+        s.state.set_status("Opening Meditations…");
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "library-message.png");
+        s.state.clear_status();
+        s.apply_action(Action::ToggleLibrarySearch, &mut d);
+        for ch in "med".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "library-search.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        s.apply_action(
+            Action::SetLibraryFilter(ruelle_core::LibraryFilter::Reading),
+            &mut d,
+        );
+        shot(&d, "library-filter.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        s.apply_action(Action::OpenTopics, &mut d);
+        shot(&d, "topics.png");
+        s.apply_action(Action::OpenTopicDetail("t-solitude".into()), &mut d);
+        shot(&d, "topic-detail.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        s.apply_action(Action::OpenNotes, &mut d);
+        shot(&d, "notes.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::OpenBookSearch, &mut d);
+        for ch in "retire".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "book-search.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::ToggleReaderOverlay, &mut d);
+        s.apply_action(Action::ToggleHighlightsPanel, &mut d);
+        shot(&d, "highlights.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        let idx = s
+            .state
+            .books
+            .iter()
+            .position(|b| b.title == "Hyperion")
+            .expect("Hyperion fixture");
+        s.apply_action(Action::OpenStatusMenu(idx), &mut d);
+        shot(&d, "book-menu.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenStorage, &mut d);
+        shot(&d, "storage.png");
+        let ids: Vec<String> = s
+            .state
+            .downloaded_books()
+            .into_iter()
+            .take(3)
+            .map(|(_, b)| b.id.clone())
+            .collect();
+        let bytes = s.state.removal_bytes(&ids);
+        s.state.pending_removal = Some(ruelle_core::PendingRemoval {
+            book_ids: ids,
+            bytes_freed: bytes,
+        });
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "confirmation.png");
+    }
+    {
+        let mut s = fresh(false);
+        for b in &mut s.state.books {
+            b.needs_download = true;
+        }
+        s.apply_action(Action::OpenStorage, &mut d);
+        shot(&d, "storage-empty.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenSync, &mut d);
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "sync-idle.png");
+        s.state.begin_sync();
+        s.state.set_sync_progress(Some("books 2 of 10"));
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "sync-running.png");
+        s.state.finish_sync(&SyncSummaryDto {
+            topics_pushed: 0,
+            topics_pulled: 6,
+            topics_remapped: 0,
+            annotations_pushed: 3,
+            annotations_pulled: 12,
+            progress_pushed: 1,
+            progress_pulled: 2,
+            books_updated: 0,
+            books_downloaded: 1,
+            books_skipped_space: 0,
+            books_failed: 0,
+            cancelled: false,
+            low_space_notice: None,
+            steps: Vec::new(),
+        });
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "sync-done.png");
+        s.state.fail_sync("Nostos answered with error 503");
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "sync-failed.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenSettings, &mut d);
+        shot(&d, "settings.png");
+        s.state.update_state = ruelle_core::UpdateState::Available {
+            version: "0.3.3".into(),
+            size_bytes: 9_400_000,
+        };
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "settings-update.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::ToggleReaderOverlay, &mut d);
+        s.apply_action(Action::ToggleTypography, &mut d);
+        s.apply_action(Action::SetDisplayTab(ruelle_core::DisplayTab::Text), &mut d);
+        shot(&d, "display-text.png");
+        s.apply_action(
+            Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
+            &mut d,
+        );
+        shot(&d, "display-light.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenWifi, &mut d);
+        s.state.wifi_status = None;
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "wifi.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        state.books[0].loaded = false;
+        state.books[0].file_path = Some("/mnt/onboard/books/missing.epub".into());
+        state.books[0].needs_download = false;
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenBook(0), &mut d);
+        shot(&d, "error-page.png");
+    }
+    {
+        let mut s = Shell::new(
+            AppState::empty_offline(),
+            FontPack::load_default().expect("fonts"),
+        );
+        s.render_usb_screen(&mut d);
+        shot(&d, "usb.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.render_sleep_screen(&mut d);
+        shot(&d, "sleep.png");
+    }
+
+    // Dark: every screen from the review list, plus the changed sheets.
+    {
+        let mut s = fresh(true);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        shot(&d, "dark-library.png");
+        s.state.set_status("Opening Meditations…");
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "dark-library-message.png");
+        s.state.clear_status();
+        s.apply_action(Action::ToggleLibrarySearch, &mut d);
+        for ch in "med".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "dark-library-search.png");
+    }
+    {
+        let mut s = fresh(true);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        let idx = s
+            .state
+            .books
+            .iter()
+            .position(|b| b.title == "Hyperion")
+            .expect("Hyperion fixture");
+        s.apply_action(Action::OpenStatusMenu(idx), &mut d);
+        shot(&d, "dark-book-menu.png");
+        s.apply_action(Action::CloseStatusMenu, &mut d);
+        s.apply_action(Action::OpenTopics, &mut d);
+        shot(&d, "dark-topics.png");
+        s.apply_action(Action::OpenTopicDetail("t-solitude".into()), &mut d);
+        shot(&d, "dark-topic-detail.png");
+        s.apply_action(Action::OpenNotes, &mut d);
+        shot(&d, "dark-notes.png");
+        s.apply_action(Action::OpenStorage, &mut d);
+        shot(&d, "dark-storage.png");
+        let ids: Vec<String> = s
+            .state
+            .downloaded_books()
+            .into_iter()
+            .take(3)
+            .map(|(_, b)| b.id.clone())
+            .collect();
+        let bytes = s.state.removal_bytes(&ids);
+        s.state.pending_removal = Some(ruelle_core::PendingRemoval {
+            book_ids: ids,
+            bytes_freed: bytes,
+        });
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "dark-confirmation.png");
+    }
+    {
+        let mut s = fresh(true);
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::OpenBookSearch, &mut d);
+        for ch in "retire".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "dark-book-search.png");
+        s.apply_action(Action::CloseBookSearch, &mut d);
+        s.apply_action(Action::ToggleReaderOverlay, &mut d);
+        s.apply_action(Action::ToggleHighlightsPanel, &mut d);
+        shot(&d, "dark-highlights.png");
+        s.apply_action(Action::ToggleHighlightsPanel, &mut d);
+        s.apply_action(Action::ToggleTypography, &mut d);
+        s.apply_action(Action::SetDisplayTab(ruelle_core::DisplayTab::Text), &mut d);
+        shot(&d, "dark-display-text.png");
+        s.apply_action(
+            Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
+            &mut d,
+        );
+        shot(&d, "dark-display-light.png");
+    }
+    {
+        let mut s = fresh(true);
+        s.apply_action(Action::OpenSettings, &mut d);
+        shot(&d, "dark-settings.png");
+        s.state.update_state = ruelle_core::UpdateState::Available {
+            version: "0.3.3".into(),
+            size_bytes: 9_400_000,
+        };
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "dark-settings-update.png");
+        s.apply_action(Action::OpenWifi, &mut d);
+        s.state.wifi_status = None;
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "dark-wifi.png");
+    }
+    {
+        let mut s = fresh(true);
+        s.apply_action(Action::OpenSync, &mut d);
+        shot(&d, "dark-sync-idle.png");
+        s.state.begin_sync();
+        s.state.set_sync_progress(Some("notes"));
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "dark-sync-running.png");
+        s.state.finish_sync(&SyncSummaryDto {
+            topics_pushed: 0,
+            topics_pulled: 6,
+            topics_remapped: 0,
+            annotations_pushed: 3,
+            annotations_pulled: 12,
+            progress_pushed: 1,
+            progress_pulled: 2,
+            books_updated: 0,
+            books_downloaded: 1,
+            books_skipped_space: 0,
+            books_failed: 0,
+            cancelled: false,
+            low_space_notice: None,
+            steps: Vec::new(),
+        });
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "dark-sync-done.png");
+        s.state.fail_sync("Nostos answered with error 503");
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "dark-sync-failed.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        state.typography.night_mode = true;
+        state.books[0].loaded = false;
+        state.books[0].file_path = Some("/mnt/onboard/books/missing.epub".into());
+        state.books[0].needs_download = false;
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenBook(0), &mut d);
+        shot(&d, "dark-error-page.png");
+    }
+    {
+        let mut s = fresh(true);
+        s.render_sleep_screen(&mut d);
+        shot(&d, "dark-sleep.png");
+    }
 }
 
 fn main() {
@@ -384,6 +711,8 @@ fn run() -> Result<(), String> {
     shell.apply_action(Action::HighlightParagraph(0), &mut display);
     shell.apply_action(Action::OpenNoteComposer, &mut display);
     display.save_png(&out_dir.join("33-dark-keyboard.png"))?;
+
+    extra_tour(&out_dir, profile);
 
     let screens = std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
     println!(

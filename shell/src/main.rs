@@ -461,14 +461,14 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                                 shell.state.pair_id = None;
                                                 shell.state.pair_status = None;
                                                 shell.state.screen = Screen::Sync;
-                                                shell.state.set_status(
-                                                    "Paired with Nostos! Tap Sync Now to download your books & Topics.",
-                                                );
+                                                shell.state.set_status("Paired with Nostos");
                                             } else {
-                                                shell.state.pair_status = Some(format!(
-                                                    "Status: {} — tap Check Approval once approved",
-                                                    poll.status
-                                                ));
+                                                shell.state.pair_status =
+                                                    Some(if poll.status == "pending" {
+                                                        "Waiting for approval".into()
+                                                    } else {
+                                                        format!("Pairing: {}", poll.status)
+                                                    });
                                                 shell.state.clear_status();
                                             }
                                         }
@@ -524,9 +524,9 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                                     );
                                                     continue;
                                                 }
-                                                _ => shell.state.set_status(
-                                                    "Download finished, but the book is missing. Tap Sync and try again.",
-                                                ),
+                                                _ => shell
+                                                    .state
+                                                    .set_status("Download finished; book missing"),
                                             }
                                         }
                                         Ok(DaemonResponse::Error { message }) => {
@@ -777,29 +777,27 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
             match rx.try_recv() {
                 Ok(result) => {
                     manual_sync = None;
-                    shell.state.sync_in_progress = false;
-                    shell.state.sync_progress_label = None;
                     match result {
                         Ok(DaemonResponse::Ok {
                             sync: Some(summary),
-                            message,
                             ..
                         }) => {
-                            shell.state.sync_steps = summary.steps;
-                            shell.state.sync_low_space_message = summary.low_space_notice;
+                            shell.state.finish_sync(&summary);
                             let _ = shell.state.reload_from_store();
                             shell.state.last_sync_label = chrono::Utc::now().to_rfc3339();
-                            shell.state.set_status(message);
                         }
-                        Ok(DaemonResponse::Ok { message, .. }) => {
+                        Ok(DaemonResponse::Ok { .. }) => {
+                            shell.state.sync_in_progress = false;
+                            shell.state.sync_progress_label = None;
                             let _ = shell.state.reload_from_store();
-                            shell.state.set_status(message);
                         }
                         Ok(DaemonResponse::Error { message }) => {
-                            shell.state.set_status(format!("Sync failed: {message}"));
+                            shell.state.fail_sync(message);
                         }
                         Err(e) => {
-                            shell.state.set_status(format!("Sync error: {e}"));
+                            shell
+                                .state
+                                .fail_sync(format!("No answer from ruelled: {e}"));
                         }
                     }
                     shell.render(&mut display, RefreshMode::Partial);
@@ -812,19 +810,17 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                             ..
                         }) = send_daemon_ipc(&socket_path, &DaemonRequest::Status)
                         {
-                            if shell.state.sync_progress_label.as_deref() != Some(label.as_str()) {
-                                shell.state.sync_progress_label = Some(label);
-                                if shell.state.screen == Screen::Sync {
-                                    shell.render(&mut display, RefreshMode::Partial);
-                                }
+                            if shell.state.set_sync_progress(Some(label.as_str()))
+                                && shell.state.screen == Screen::Sync
+                            {
+                                shell.render(&mut display, RefreshMode::Partial);
                             }
                         }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     manual_sync = None;
-                    shell.state.sync_in_progress = false;
-                    shell.state.sync_progress_label = None;
+                    shell.state.fail_sync("No answer from ruelled");
                 }
             }
         }
@@ -834,7 +830,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                     background_sync = None;
                     if let Ok(DaemonResponse::Ok { sync, .. }) = result {
                         if let Some(summary) = sync {
-                            shell.state.sync_steps = summary.steps;
+                            shell.state.record_sync_summary(&summary);
                             shell.state.last_sync_label = chrono::Utc::now().to_rfc3339();
                         }
                         // Reloading re-opens the current book: never do it

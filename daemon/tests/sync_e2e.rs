@@ -26,18 +26,28 @@ struct CountingRadio {
     on_calls: usize,
     off_calls: usize,
     is_on: bool,
+    progress: Option<Arc<Mutex<Option<String>>>>,
+    power_progress: Vec<(bool, Option<String>)>,
 }
 
 impl RadioGate for CountingRadio {
     fn power_on(&mut self) -> Result<(), String> {
         self.on_calls += 1;
         self.is_on = true;
+        if let Some(p) = self.progress.clone() {
+            let label = p.lock().unwrap().clone();
+            self.power_progress.push((true, label));
+        }
         Ok(())
     }
 
     fn power_off(&mut self) -> Result<(), String> {
         self.off_calls += 1;
         self.is_on = false;
+        if let Some(p) = self.progress.clone() {
+            let label = p.lock().unwrap().clone();
+            self.power_progress.push((false, label));
+        }
         Ok(())
     }
 }
@@ -52,6 +62,8 @@ struct MockNostosState {
     annotations: HashMap<String, AnnotationDto>,
     progress: HashMap<String, ProgressEntryDto>,
     download_order: Vec<String>,
+    progress_probe: Option<Arc<Mutex<Option<String>>>>,
+    observed_progress: Vec<(String, Option<String>)>,
 }
 
 impl MockNostosState {
@@ -115,6 +127,8 @@ impl MockNostosState {
             annotations: HashMap::new(),
             progress,
             download_order: Vec::new(),
+            progress_probe: None,
+            observed_progress: Vec::new(),
         }
     }
 }
@@ -205,6 +219,10 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<MockNostosState>>) {
             b"{\"error\":\"unauthorized\"}",
         );
         return;
+    }
+    if let Some(probe) = st.progress_probe.clone() {
+        let label = probe.lock().unwrap().clone();
+        st.observed_progress.push((path.to_string(), label));
     }
 
     if method == "POST" && path == "/ruelle/v1/topics/sync" {
@@ -755,6 +773,193 @@ fn book_deleted_in_nostos_removes_its_download() {
     assert!(mine.exists());
 }
 
+#[test]
+fn sync_reports_each_fixed_step_through_progress_ipc() {
+    let book_payload = vec![b'E'; 2048];
+    let mut state = MockNostosState::new(book_payload.clone());
+    state.truncate_first_download = false;
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    mock_state.lock().unwrap().progress_probe = Some(client.progress_handle());
+    let mut radio = CountingRadio {
+        progress: Some(client.progress_handle()),
+        ..Default::default()
+    };
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(
+            &mut radio,
+            &store,
+            &server_url,
+            "Kobo Clara",
+            &start.pair_id,
+        )
+        .unwrap();
+
+    radio.power_progress.clear();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.steps.len(), 7);
+    let observed = mock_state.lock().unwrap().observed_progress.clone();
+    let progress_at = |path: &str| {
+        observed
+            .iter()
+            .find(|(p, _)| p == path)
+            .unwrap_or_else(|| panic!("missing request {path}: {observed:?}"))
+            .1
+            .clone()
+    };
+    assert_eq!(progress_at("/ruelle/v1/library"), Some("library".into()));
+    assert_eq!(progress_at("/ruelle/v1/topics/sync"), Some("topics".into()));
+    assert_eq!(
+        progress_at("/ruelle/v1/annotations/sync"),
+        Some("notes".into())
+    );
+    assert_eq!(
+        progress_at("/ruelle/v1/progress/sync"),
+        Some("progress".into())
+    );
+    assert_eq!(
+        progress_at("/ruelle/v1/books/book-meditations/file"),
+        Some("books 1 of 1".into())
+    );
+    assert_eq!(
+        radio.power_progress,
+        vec![
+            (true, Some("wifi".to_string())),
+            (false, Some("wifi_off".to_string())),
+        ]
+    );
+
+    // Nostos sends the same list again; nothing in it is new.
+    assert_eq!(summary.books_updated, 1);
+    let again = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!((again.books_updated, again.topics_pulled), (0, 0));
+}
+
+#[test]
+fn removed_books_stay_off_after_all_books_sync_until_downloaded_again() {
+    let p_epub = vec![b'E'; 512];
+    let p_pdf = vec![b'P'; 512];
+    let p_other = vec![b'O'; 512];
+    let mut state = MockNostosState::new(p_epub.clone());
+    state.truncate_first_download = false;
+    state.books = vec![
+        make_library_book_in_work(
+            "w-a-epub",
+            "Work A",
+            "epub",
+            &p_epub,
+            "unread",
+            vec![],
+            "2026-12-05T10:00:00Z",
+            Some("w-a"),
+            true,
+        ),
+        make_library_book_in_work(
+            "w-a-pdf",
+            "Work A",
+            "pdf",
+            &p_pdf,
+            "unread",
+            vec![],
+            "2026-12-04T10:00:00Z",
+            Some("w-a"),
+            true,
+        ),
+        make_library_book_in_work(
+            "w-b-epub",
+            "Work B",
+            "epub",
+            &p_other,
+            "unread",
+            vec![],
+            "2026-12-03T10:00:00Z",
+            Some("w-b"),
+            true,
+        ),
+    ];
+    state.book_bytes.clear();
+    state.book_bytes.insert("w-a-epub".into(), p_epub);
+    state.book_bytes.insert("w-a-pdf".into(), p_pdf);
+    state.book_bytes.insert("w-b-epub".into(), p_other);
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(
+            &mut radio,
+            &store,
+            &server_url,
+            "Kobo Clara",
+            &start.pair_id,
+        )
+        .unwrap();
+
+    let first = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(first.books_downloaded, 2, "one preferred edition per work");
+    assert!(paths.books_dir.join("w-a-epub.epub").exists());
+    assert!(paths.books_dir.join("w-b-epub.epub").exists());
+    assert!(!paths.books_dir.join("w-a-pdf.pdf").exists());
+
+    // Remove Work A on the device, as Storage does.
+    let epub_path = store
+        .get_book("w-a-epub")
+        .unwrap()
+        .unwrap()
+        .file_path
+        .unwrap();
+    std::fs::remove_file(&epub_path).unwrap();
+    store.clear_book_file("w-a-epub").unwrap();
+    store
+        .set_book_removed_from_device("w-a-epub", true)
+        .unwrap();
+    assert!(store.is_book_removed_from_device("w-a-pdf").unwrap());
+
+    let order_before = mock_state.lock().unwrap().download_order.len();
+    let second = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(second.books_downloaded, 0);
+    assert_eq!(
+        mock_state.lock().unwrap().download_order.len(),
+        order_before,
+        "no edition of the removed work is requested"
+    );
+    assert!(!paths.books_dir.join("w-a-epub.epub").exists());
+    assert!(!paths.books_dir.join("w-a-pdf.pdf").exists());
+
+    // Downloading another edition from the book menu clears the work mark.
+    let saved = client.download_book(&mut radio, &store, "w-a-pdf").unwrap();
+    assert!(saved.exists());
+    assert!(!store.is_book_removed_from_device("w-a-pdf").unwrap());
+    assert!(!store.is_book_removed_from_device("w-a-epub").unwrap());
+}
+
 fn make_library_book(
     id: &str,
     title: &str,
@@ -1007,7 +1212,7 @@ fn sync_stops_before_dropping_below_500mb_reserve_and_reports_skipped() {
     assert_eq!(summary.books_skipped_space, 2);
     assert_eq!(
         summary.low_space_notice.as_deref(),
-        Some("2 books not downloaded: not enough space. Manage storage")
+        Some("2 books not downloaded: not enough space")
     );
     assert!(paths.books_dir.join("b-1.epub").exists());
     assert!(!paths.books_dir.join("b-2.epub").exists());
