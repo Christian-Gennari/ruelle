@@ -676,43 +676,45 @@ fn measure_word_after_space(
         word_width += advance;
         candidate_width += measurer.kern(space, id);
         candidate_width += advance;
-        let mut word_prev = id;
-        let mut candidate_prev = id;
+        let mut prev = id;
         for &byte in &bytes[1..] {
             let id = measurer.glyph_id_ascii(byte);
             let advance = measurer.h_advance(id);
-            word_width += measurer.kern(word_prev, id);
+            let kern = measurer.kern(prev, id);
+            word_width += kern;
             word_width += advance;
-            word_prev = id;
-            candidate_width += measurer.kern(candidate_prev, id);
+            candidate_width += kern;
             candidate_width += advance;
-            candidate_prev = id;
+            prev = id;
         }
-        return (
-            word_width,
-            Some(word_prev),
-            candidate_width,
-            Some(candidate_prev),
-        );
+        return (word_width, Some(prev), candidate_width, Some(prev));
     }
     let mut word_width = 0.0f32;
-    let mut word_prev = None;
-    let mut candidate_prev = Some(space);
+    let mut candidate_prev = space;
+    let mut last = space;
+    let mut first = true;
     for ch in word.chars() {
         let id = measurer.glyph_id(ch);
         let advance = measurer.h_advance(id);
-        if let Some(p) = word_prev {
-            word_width += measurer.kern(p, id);
+        if first {
+            word_width += advance;
+            candidate_width += measurer.kern(space, id);
+            candidate_width += advance;
+            first = false;
+        } else {
+            let kern = measurer.kern(candidate_prev, id);
+            word_width += kern;
+            word_width += advance;
+            candidate_width += kern;
+            candidate_width += advance;
         }
-        word_width += advance;
-        word_prev = Some(id);
-        if let Some(p) = candidate_prev {
-            candidate_width += measurer.kern(p, id);
-        }
-        candidate_width += advance;
-        candidate_prev = Some(id);
+        candidate_prev = id;
+        last = id;
     }
-    (word_width, word_prev, candidate_width, candidate_prev)
+    if word.is_empty() {
+        return (0.0, None, candidate_width, Some(space));
+    }
+    (word_width, Some(last), candidate_width, Some(last))
 }
 
 pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
@@ -1120,55 +1122,54 @@ pub fn draw_tracked(
     color: Color,
     tracking: f32,
 ) {
-    let scaled = font.as_scaled(PxScale::from(size));
-    let mut cursor_x = start_x;
-    let mut prev = None;
-
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
-    let data = pixmap.data_mut();
-
     let sr = (color.red() * 255.0).round();
     let sg = (color.green() * 255.0).round();
     let sb = (color.blue() * 255.0).round();
     let sa = color.alpha();
+    let scale = PxScale::from(size);
+    let data = pixmap.data_mut();
 
-    for ch in text.chars() {
-        let gid = font.glyph_id(ch);
-        if let Some(p) = prev {
-            cursor_x += scaled.kern(p, gid) + tracking;
+    with_measurer(font, size, |measurer| {
+        let mut cursor_x = start_x;
+        let mut prev = None;
+        for ch in text.chars() {
+            let gid = measurer.glyph_id(ch);
+            if let Some(p) = prev {
+                cursor_x += measurer.kern(p, gid) + tracking;
+            }
+            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let min_x = bounds.min.x as i32;
+                let min_y = bounds.min.y as i32;
+                outlined.draw(|gx, gy, cov| {
+                    let alpha = if sa == 1.0 {
+                        cov.clamp(0.0, 1.0)
+                    } else {
+                        (cov * sa).clamp(0.0, 1.0)
+                    };
+                    if alpha <= 0.004 {
+                        return;
+                    }
+                    let px = min_x + gx as i32;
+                    let py = min_y + gy as i32;
+                    if px < 0 || py < 0 || px >= pw || py >= ph {
+                        return;
+                    }
+                    let idx = ((py * pw + px) * 4) as usize;
+                    let inv = 1.0 - alpha;
+                    data[idx] = (sr * alpha + data[idx] as f32 * inv).round() as u8;
+                    data[idx + 1] = (sg * alpha + data[idx + 1] as f32 * inv).round() as u8;
+                    data[idx + 2] = (sb * alpha + data[idx + 2] as f32 * inv).round() as u8;
+                    data[idx + 3] = 255;
+                });
+            }
+            cursor_x += measurer.h_advance(gid);
+            prev = Some(gid);
         }
-        let glyph =
-            gid.with_scale_and_position(PxScale::from(size), ab_glyph::point(cursor_x, baseline_y));
-        if let Some(outlined) = font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let alpha = (cov * sa).clamp(0.0, 1.0);
-                if alpha <= 0.004 {
-                    return;
-                }
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
-                if px < 0 || py < 0 || px >= pw || py >= ph {
-                    return;
-                }
-                let idx = ((py * pw + px) * 4) as usize;
-                let inv = 1.0 - alpha;
-                data[idx] = (sr * alpha + data[idx] as f32 * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 1] = (sg * alpha + data[idx + 1] as f32 * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 2] = (sb * alpha + data[idx + 2] as f32 * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 3] = 255;
-            });
-        }
-        cursor_x += scaled.h_advance(gid);
-        prev = Some(gid);
-    }
+    });
 }
 
 /// Decode raw PNG or JPEG image bytes (e.g. an EPUB cover) into an opaque
