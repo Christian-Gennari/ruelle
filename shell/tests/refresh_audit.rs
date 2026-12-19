@@ -132,6 +132,8 @@ struct Row {
 }
 
 struct Audit {
+    /// Large flushes since the last Full one.
+    large_since_full: u32,
     shell: Shell,
     display: RecordingDisplay,
     rows: Vec<Row>,
@@ -156,6 +158,7 @@ fn overlap_area(a: Rect, b: Rect) -> u64 {
 impl Audit {
     fn new(shell: Shell, display: RecordingDisplay) -> Self {
         Self {
+            large_since_full: 0,
             shell,
             display,
             rows: Vec::new(),
@@ -243,10 +246,19 @@ impl Audit {
             if !modes.contains(&name) {
                 modes.push(name);
             }
-            if flush.mode == RefreshMode::Full && !allow.full {
-                violations.push("Full refresh without a reason".into());
+            let area = clamp_area(flush.rect, spec);
+            if flush.mode == RefreshMode::Full {
+                // Outside a book, every sixth large change may clean the
+                // ghosts of the others.
+                let in_book = self.shell.state.screen == Screen::Reader;
+                if !allow.full && (in_book || self.large_since_full < 5) {
+                    violations.push("Full refresh without a reason".into());
+                }
+                self.large_since_full = 0;
+            } else if area * 2 >= screen_pixels {
+                self.large_since_full += 1;
             }
-            flush_area += clamp_area(flush.rect, spec);
+            flush_area += area;
         }
         let grey = self.display.permanent_grey_fastmono();
         if grey > 0 {
@@ -693,9 +705,11 @@ fn run_main_audit(dir: &Path) -> (Vec<Row>, usize) {
     audit.step("close annotation sheet", a, |s, d| {
         s.apply_action(Action::CloseAnnotationSheet, d)
     });
-    audit.step("return from book to library", a, |s, d| {
-        s.apply_action(Action::OpenLibrary, d)
-    });
+    audit.step(
+        "return from book to library",
+        Allow { full: true, ..a },
+        |s, d| s.apply_action(Action::OpenLibrary, d),
+    );
 
     // Settings: every tab and control.
     audit.step("open Settings", a, |s, d| {
@@ -1097,9 +1111,11 @@ fn refresh_audit_key_interactions() {
     audit.step("Display sheet close", a, |s, d| {
         s.apply_action(Action::CloseReaderOverlay, d)
     });
-    audit.step("return from book to library", a, |s, d| {
-        s.apply_action(Action::OpenLibrary, d)
-    });
+    audit.step(
+        "return from book to library",
+        Allow { full: true, ..a },
+        |s, d| s.apply_action(Action::OpenLibrary, d),
+    );
     audit.step("open Settings", a, |s, d| {
         s.apply_action(Action::OpenSettings, d)
     });

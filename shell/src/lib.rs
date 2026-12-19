@@ -398,13 +398,13 @@ impl ruelle_core::reader::LineMeasure for FontLineMeasure {
     }
 }
 
-/// Cached per-highlight passage heights for the Notes screen. Rebuilt only
-/// when highlights, topics, or the display metrics change; one page of Notes
-/// never re-lays out the whole library every frame.
+/// Cached per-highlight passage heights for the Notes screen. `content` is a
+/// hash of everything the heights depend on, so an edit, a topic change, or a
+/// sync can never leave a stale page split behind.
 struct NotesLayout {
     width: u32,
     font_scale: u32,
-    highlight_len: usize,
+    content: u64,
     heights: Vec<f32>,
 }
 
@@ -464,6 +464,15 @@ fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height
         let start = y * stride + x0;
         pixels[start..start + len].copy_from_slice(&frame[start..start + len]);
     }
+}
+
+/// Which Partial refreshes count towards the full-refresh interval.
+#[derive(Clone, Copy)]
+enum CountPartial {
+    Always,
+    /// Only a change of at least half the screen.
+    Large,
+    Never,
 }
 
 fn clamp_rect(rect: Rect, width: u32, height: u32) -> Rect {
@@ -549,18 +558,6 @@ impl Shell {
         self.last_pixmap.as_ref().map(Pixmap::data)
     }
 
-    /// Drop derived screen caches after an out-of-process library reload.
-    pub fn invalidate_layout_cache(&mut self) {
-        self.notes_layout = None;
-    }
-
-    /// Reload library state from SQLite and drop derived screen caches.
-    pub fn reload_from_store(&mut self) -> ruelle_core::store::Result<()> {
-        let result = self.state.reload_from_store();
-        self.notes_layout = None;
-        result
-    }
-
     /// Poll background PDF rendering/text extraction without blocking and
     /// repaint when the visible state changed. Call from the event loop.
     pub fn poll_background<D: Display>(&mut self, display: &mut D) -> bool {
@@ -588,32 +585,32 @@ impl Shell {
     }
 
     /// Render after a UI interaction. Small changes refresh only the changed
-    /// pixels with the clean grayscale partial waveform. Ordinary UI changes
-    /// never count towards the reader's page-turn full-refresh interval.
+    /// pixels with the clean grayscale partial waveform. A change of half the
+    /// screen or more outside a book leaves the same ghosts as a page turn,
+    /// so it counts towards the full-refresh interval; other changes do not.
     pub fn render<D: Display>(&mut self, display: &mut D, requested_mode: RefreshMode) {
-        self.render_with(display, requested_mode, false);
+        self.render_with(display, requested_mode, CountPartial::Large);
     }
 
     /// Render a reader page turn: partial page turns count towards the
     /// user's full-refresh interval, chapter crossings and other Full
     /// requests reset it.
     fn render_page<D: Display>(&mut self, display: &mut D, requested_mode: RefreshMode) {
-        let count = matches!(requested_mode, RefreshMode::Partial);
-        self.render_with(display, requested_mode, count);
+        self.render_with(display, requested_mode, CountPartial::Always);
     }
 
     /// Refresh after a keystroke or a light/warmth step. Uses the clean grayscale
     /// partial waveform on just the changed pixels (A2/DU turn anti-aliased
     /// glyphs ragged and leave ghosts on delete) and never flashes the screen.
     fn render_typing<D: Display>(&mut self, display: &mut D) {
-        self.render_with(display, RefreshMode::Partial, false);
+        self.render_with(display, RefreshMode::Partial, CountPartial::Never);
     }
 
     fn render_with<D: Display>(
         &mut self,
         display: &mut D,
         requested_mode: RefreshMode,
-        count_partial: bool,
+        count_partial: CountPartial,
     ) {
         self.render_inner(display, requested_mode, count_partial, None);
     }
@@ -621,14 +618,19 @@ impl Shell {
     /// One FastMono refresh of only the dragged slider's row. The page and
     /// the rest of the sheet do not flash while the value moves.
     fn render_fast_region<D: Display>(&mut self, display: &mut D, rect: Rect) {
-        self.render_inner(display, RefreshMode::FastMono, false, Some(rect));
+        self.render_inner(
+            display,
+            RefreshMode::FastMono,
+            CountPartial::Never,
+            Some(rect),
+        );
     }
 
     fn render_inner<D: Display>(
         &mut self,
         display: &mut D,
         requested_mode: RefreshMode,
-        count_partial: bool,
+        count_partial: CountPartial,
         forced_fast: Option<Rect>,
     ) {
         let spec = display.spec();
@@ -744,12 +746,19 @@ impl Shell {
             return;
         };
 
-        let mut mode = if requested_mode == RefreshMode::Full {
-            RefreshMode::Full
-        } else {
-            requested_mode
+        let mut mode = requested_mode;
+        let counts = match count_partial {
+            CountPartial::Always => true,
+            CountPartial::Large => {
+                let area = changed.width as u64 * changed.height as u64;
+                // In a book the page turns and the way out clean the panel,
+                // so opening a sheet never flashes.
+                self.state.screen != Screen::Reader
+                    && area * 2 >= spec.width as u64 * spec.height as u64
+            }
+            CountPartial::Never => false,
         };
-        if mode == RefreshMode::Partial && count_partial {
+        if mode == RefreshMode::Partial && counts {
             let interval = self.state.typography.full_refresh_interval;
             if interval > 0 {
                 self.partial_count += 1;
@@ -1467,7 +1476,13 @@ impl Shell {
                         reason: SyncReason::BookClosed,
                     });
                 }
-                self.render(display, RefreshMode::Partial);
+                // A page of text leaves ghosts behind the covers.
+                let mode = if was_reader {
+                    RefreshMode::Full
+                } else {
+                    RefreshMode::Partial
+                };
+                self.render(display, mode);
             }
             Action::OpenPair => {
                 self.clear_word_selection_state();
@@ -2037,7 +2052,6 @@ impl Shell {
                 }
             }
             Action::HighlightParagraph(para_idx) => {
-                self.notes_layout = None;
                 if self.state.active_book().is_some_and(|b| b.open_failed) {
                     return;
                 }
@@ -2085,7 +2099,6 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::DeleteActiveHighlight => {
-                self.notes_layout = None;
                 self.state.delete_active_highlight();
                 self.render(display, RefreshMode::Partial);
             }
@@ -2098,12 +2111,10 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleTopicOnActive(tid) => {
-                self.notes_layout = None;
                 self.state.toggle_topic_on_active_highlight(&tid);
                 self.render(display, RefreshMode::Partial);
             }
             Action::CreateSearchedTopic(kind_id) => {
-                self.notes_layout = None;
                 let name = self.state.topic_search_query.trim().to_string();
                 if !name.is_empty() {
                     let tid = self.state.ensure_topic(&name, kind_id);
@@ -2253,7 +2264,6 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::CommitNote => {
-                self.notes_layout = None;
                 self.state.commit_note_draft();
                 self.render(display, RefreshMode::Partial);
             }
@@ -2503,7 +2513,6 @@ impl Shell {
                 start_char,
                 end_char,
             } => {
-                self.notes_layout = None;
                 if self.state.active_book().is_some_and(|b| b.open_failed) {
                     return;
                 }
@@ -2579,7 +2588,6 @@ impl Shell {
                 }
             }
             Action::SelectWholeParagraph => {
-                self.notes_layout = None;
                 if self.word_select_editing_active {
                     if let Some(idx) = self.state.active_highlight_index {
                         if let Some((ch, para)) = self

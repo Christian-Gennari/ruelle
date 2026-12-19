@@ -566,7 +566,7 @@ fn reload_library(shell: &mut Shell, reload_pending: &mut bool) {
     if shell.state.screen.in_book() {
         *reload_pending = true;
     } else {
-        let _ = shell.reload_from_store();
+        let _ = shell.state.reload_from_store();
     }
 }
 
@@ -709,7 +709,7 @@ fn apply_daemon_result(
                         return None;
                     }
                     shell.state.clear_status();
-                    let _ = shell.reload_from_store();
+                    let _ = shell.state.reload_from_store();
                     let idx = shell.state.books.iter().position(|b| b.id == book_id);
                     match idx {
                         Some(i) if !shell.state.books[i].needs_download => {
@@ -745,15 +745,15 @@ fn apply_daemon_result(
             *usb_pending = false;
             match result {
                 Ok(DaemonResponse::Ok { message, .. }) => {
-                    let _ = shell.reload_from_store();
+                    let _ = shell.state.reload_from_store();
                     shell.state.set_status(message);
                 }
                 Ok(DaemonResponse::Error { message }) => {
-                    let _ = shell.reload_from_store();
+                    let _ = shell.state.reload_from_store();
                     shell.state.set_status(format!("USB error: {message}"));
                 }
                 Err(e) => {
-                    let _ = shell.reload_from_store();
+                    let _ = shell.state.reload_from_store();
                     shell.state.set_status(e);
                 }
             }
@@ -884,7 +884,7 @@ fn apply_daemon_result(
                     Ok(DaemonResponse::Ok { .. }) => {
                         initial_reindex.done = true;
                         if shell.state.books.is_empty()
-                            && shell.reload_from_store().is_ok()
+                            && shell.state.reload_from_store().is_ok()
                             && !shell.state.books.is_empty()
                         {
                             if shell.state.screen == Screen::FirstRun {
@@ -895,7 +895,7 @@ fn apply_daemon_result(
                     }
                     Ok(DaemonResponse::Error { .. }) => {
                         initial_reindex.done = true;
-                        if shell.state.books.is_empty() && shell.reload_from_store().is_ok() {
+                        if shell.state.books.is_empty() && shell.state.reload_from_store().is_ok() {
                             shell.render(display, RefreshMode::Full);
                         }
                     }
@@ -1472,7 +1472,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
         }
         if reload_pending && !usb_pending && !shell.state.screen.in_book() {
             reload_pending = false;
-            if shell.reload_from_store().is_ok() {
+            if shell.state.reload_from_store().is_ok() {
                 shell.render(&mut display, RefreshMode::Partial);
             }
         }

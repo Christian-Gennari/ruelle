@@ -62,6 +62,16 @@ fn passage_height_for(
     h + m.px(32.0)
 }
 
+/// Hash of everything `note_heights_for` reads from the highlights.
+fn notes_content_hash(highlights: &[ruelle_core::Highlight], has_topics: &[bool]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (hl, has_topics) in highlights.iter().zip(has_topics) {
+        (&hl.selected_text, &hl.note, has_topics).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn note_heights_for(
     fonts: &FontPack,
     m: Metrics,
@@ -1888,29 +1898,28 @@ impl Shell {
         let pager_h = m.px(TAP_H);
         let limit = bottom - pager_h;
         let font_scale = m.sp(100.0).to_bits();
+        let has_topics: Vec<bool> = self
+            .state
+            .highlights
+            .iter()
+            .map(|hl| {
+                hl.topic_ids
+                    .iter()
+                    .any(|t| self.state.topic_name(t).is_some())
+            })
+            .collect();
+        let content = notes_content_hash(&self.state.highlights, &has_topics);
         let cached = self.notes_layout.as_ref().is_some_and(|layout| {
             layout.width == pixmap.width()
                 && layout.font_scale == font_scale
-                && layout.highlight_len == self.state.highlights.len()
+                && layout.content == content
         });
         if !cached {
-            let has_topics: Vec<bool> = self
-                .state
-                .highlights
-                .iter()
-                .map(|hl| {
-                    hl.topic_ids
-                        .iter()
-                        .any(|t| self.state.topic_name(t).is_some())
-                })
-                .collect();
-            let highlights = &self.state.highlights;
-            let fonts = &self.fonts;
-            let heights = note_heights_for(fonts, m, w, highlights, &has_topics);
+            let heights = note_heights_for(&self.fonts, m, w, &self.state.highlights, &has_topics);
             self.notes_layout = Some(NotesLayout {
                 width: pixmap.width(),
                 font_scale,
-                highlight_len: self.state.highlights.len(),
+                content,
                 heights,
             });
         }
