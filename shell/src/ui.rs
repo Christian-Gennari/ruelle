@@ -976,7 +976,7 @@ pub(crate) fn draw_gear(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
 
 /// One of five bookcloth cover styles, picked from the title so a book keeps
 /// its look. Used when a book has no cover image.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum CoverStyle {
     /// Dark cloth, white italic title, inner frame line.
     Cloth,
@@ -1229,6 +1229,8 @@ impl Shell {
         author: &str,
         style: CoverStyle,
     ) {
+        // Covers always use the light palette, never the dark page tokens.
+        let _light = crate::draw::force_light_palette();
         let spine = (w * 0.05).max(m.px(6.0));
         let pad_l = spine + w * 0.09;
         let pad_r = w * 0.08;

@@ -2710,6 +2710,15 @@ impl AppState {
         self.repaginate_all();
     }
 
+    /// Light or dark page palette for the whole interface. Saved in the same
+    /// settings record as typography.
+    pub fn set_night_mode(&mut self, dark: bool) {
+        if self.typography.night_mode != dark {
+            self.typography.night_mode = dark;
+            self.persist_typography();
+        }
+    }
+
     /// Marks a book "unread" (Not started), "reading" or "finished" by hand.
     /// The change goes to Nostos with the next sync. "unread" also moves the
     /// place back to the first page.

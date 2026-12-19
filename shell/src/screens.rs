@@ -14,9 +14,14 @@ use ruelle_platform::Rect;
 use ruelle_protocol::{normalize_topic_name, HighlightColour};
 use tiny_skia::{Color, Pixmap};
 
-/// Bookcloth indigo from `brand/README.md` (colour panels only).
+/// Bookcloth indigo from `brand/README.md` (colour panels only). In dark
+/// mode it opens to a lighter bookcloth blue so it stays legible on black.
 fn brand_indigo() -> Color {
-    Color::from_rgba8(36, 57, 78, 255)
+    if crate::draw::dark_mode() {
+        Color::from_rgba8(154, 180, 208, 255)
+    } else {
+        Color::from_rgba8(36, 57, 78, 255)
+    }
 }
 
 /// Brass full stop from `brand/README.md` (colour panels only).
@@ -4140,8 +4145,8 @@ impl Shell {
             Head::Back("Library", Action::OpenLibrary),
             HeadRight::Battery,
         );
-        let mut y = top + m.px(24.0);
-        let ts = m.sp(76.0);
+        let mut y = top + m.px(12.0);
+        let ts = m.sp(64.0);
         y += ts * 0.78;
         draw_text(
             pixmap,
@@ -4152,11 +4157,11 @@ impl Shell {
             y,
             ink::ink(),
         );
-        y += m.px(20.0);
+        y += m.px(12.0);
         y = self.double_rule(pixmap, m, y);
 
         // i. Nostos
-        y += m.px(40.0);
+        y += m.px(18.0);
         self.section_label(pixmap, m, margin, y, Some("i."), "Nostos");
         y += m.px(4.0);
         {
@@ -4255,39 +4260,59 @@ impl Shell {
             true,
         );
 
-        // iii. Light & sleep
-        y += m.px(28.0);
-        self.section_label(pixmap, m, margin, y, Some("iii."), "Light & sleep");
-        y += m.px(12.0);
+        // iii. Display: brightness, warmth (when the panel has it), page
+        // palette, full-refresh interval and sleep screen.
+        y += m.px(16.0);
+        self.section_label(pixmap, m, margin, y, Some("iii."), "Display");
+        y += m.px(8.0);
         {
             let gap = m.px(48.0);
             let col = (max_w - indent - gap) / 2.0;
             let light = format!("{}%", self.state.frontlight_percent);
             let warm = format!("{}%", self.state.warmth_percent);
+            let light_w = if self.has_warmth { col } else { max_w - indent };
             self.stepper(
                 pixmap,
                 m,
                 margin + indent,
                 y,
-                col,
+                light_w,
                 &light,
-                "Light",
+                "Brightness",
                 Action::FrontlightDelta(-10),
                 Action::FrontlightDelta(10),
             );
-            self.stepper(
-                pixmap,
-                m,
-                margin + indent + col + gap,
-                y,
-                col,
-                &warm,
-                "Warmth",
-                Action::WarmthDelta(-10),
-                Action::WarmthDelta(10),
-            );
+            if self.has_warmth {
+                self.stepper(
+                    pixmap,
+                    m,
+                    margin + indent + col + gap,
+                    y,
+                    col,
+                    &warm,
+                    "Warmth",
+                    Action::WarmthDelta(-10),
+                    Action::WarmthDelta(10),
+                );
+            }
             y += m.px(TAP_H) + m.px(4.0);
         }
+        let page_label = if self.state.typography.night_mode {
+            "Dark"
+        } else {
+            "Light"
+        };
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            indent,
+            None,
+            "Page",
+            page_label,
+            Some(Action::ToggleNightMode),
+            false,
+        );
         let sleep_label = self.state.sleep_screen_mode.label();
         y = self.leader_row(
             pixmap,
@@ -4303,7 +4328,7 @@ impl Shell {
         draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
 
         // iv. Books & USB
-        y += m.px(28.0);
+        y += m.px(16.0);
         self.section_label(pixmap, m, margin, y, Some("iv."), "Books & USB");
         y += m.px(2.0);
         let storage_summary = {
@@ -4350,17 +4375,6 @@ impl Shell {
             "Export notes as Markdown",
             "",
             Some(Action::ExportMarkdown),
-            true,
-        );
-        y = self.leader_row(
-            pixmap,
-            m,
-            y,
-            indent,
-            None,
-            "Find new books",
-            "",
-            Some(Action::ReindexBooks),
             false,
         );
 
@@ -4399,8 +4413,8 @@ impl Shell {
         // (#89). It lives here, not in its own row, so Settings still fits
         // the Clara's shorter screen.
         let bottom = self.content_bottom(m, h, false);
-        let cy = bottom - m.px(28.0);
-        if cy > y + m.px(28.0) {
+        let cy = bottom - m.px(20.0);
+        if cy > y + m.px(20.0) {
             use ruelle_core::UpdateState;
             let (link, action) = match &self.state.update_state {
                 UpdateState::Idle => ("Check for update".to_string(), Some(Action::CheckForUpdate)),
@@ -4550,6 +4564,17 @@ impl Shell {
             "Download",
             policy_label,
             Some(Action::ToggleDownloadPolicy),
+            true,
+        );
+        y = self.leader_row(
+            pixmap,
+            m,
+            y,
+            0.0,
+            None,
+            "Find new books",
+            "",
+            Some(Action::ReindexBooks),
             true,
         );
 
@@ -5177,6 +5202,9 @@ impl Shell {
     /// EPUB image when present, else the generated typographic cover), title,
     /// author and progress by default, or the classic dark bookcloth Ruelle design.
     pub(crate) fn paint_sleep(&self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
+        // The sleep screen (real cover, typographic cover or Ruelle design)
+        // is always painted with the light palette, identical in dark mode.
+        let _light = crate::draw::force_light_palette();
         if self.state.sleep_screen_mode == SleepScreenMode::BookCover {
             if let Some(book) = self.state.sleep_screen_book() {
                 self.paint_sleep_book_cover(pixmap, m, book, is_color);

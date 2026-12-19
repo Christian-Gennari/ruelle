@@ -75,6 +75,8 @@ pub enum Action {
     CycleLineHeight,
     ToggleTypeface,
     SetFullRefreshInterval(u32),
+    SetNightMode(bool),
+    ToggleNightMode,
     /// Long-press on a library book: Not started / Reading / Finished.
     OpenStatusMenu(usize),
     CloseStatusMenu,
@@ -354,6 +356,8 @@ pub struct Shell {
     /// RGBA of the last frame sent to the display, so each refresh only
     /// updates the pixels that changed.
     last_frame: Vec<u8>,
+    /// Whether the active display has a warm frontlight channel.
+    pub(crate) has_warmth: bool,
 }
 
 impl Shell {
@@ -381,6 +385,7 @@ impl Shell {
             touch_start: None,
             accent_key: None,
             last_frame: Vec::new(),
+            has_warmth: true,
         }
     }
 
@@ -407,6 +412,7 @@ impl Shell {
         count_partial: bool,
     ) {
         let spec = display.spec();
+        self.has_warmth = spec.has_warmth;
         self.state
             .set_viewport_with_dpi(spec.width, spec.height, spec.dpi);
         let m = Metrics::for_dpi(spec.dpi);
@@ -440,6 +446,7 @@ impl Shell {
             RefreshMode::FastMono => RefreshMode::FastMono,
         };
 
+        draw::set_dark_mode(self.state.typography.night_mode);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
         pixmap.fill(draw::ink::paper());
         self.hit_zones.clear();
@@ -511,6 +518,7 @@ impl Shell {
     pub fn render_usb_screen<D: Display>(&mut self, display: &mut D) {
         let spec = display.spec();
         let m = Metrics::for_dpi(spec.dpi);
+        draw::set_dark_mode(self.state.typography.night_mode);
         let mut pixmap = Pixmap::new(spec.width, spec.height).expect("valid display dimensions");
         self.paint_usb(&mut pixmap, m);
         self.last_frame.clear();
@@ -1415,6 +1423,15 @@ impl Shell {
                 self.state.set_full_refresh_interval(pages);
                 self.partial_count = 0;
                 self.render_typing(display);
+            }
+            Action::SetNightMode(dark) => {
+                self.state.set_night_mode(dark);
+                self.render(display, RefreshMode::Full);
+            }
+            Action::ToggleNightMode => {
+                let next = !self.state.typography.night_mode;
+                self.state.set_night_mode(next);
+                self.render(display, RefreshMode::Full);
             }
             Action::ToggleHighlightsPanel => {
                 self.state.highlights_page = 0;
@@ -3300,6 +3317,88 @@ mod tests {
             .expect("Done link");
         assert!(shell.handle_input(InputEvent::TouchUp { x: dx, y: dy }, &mut display));
         assert!(!shell.state.library_search_open);
+    }
+
+    #[test]
+    fn dark_mode_uses_full_refresh_persists_and_keeps_covers_and_sleep_same() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let state = AppState::open(&db, 1072, 1448).expect("open");
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        assert!(!shell.state.typography.night_mode);
+        display.log.clear();
+        shell.apply_action(Action::SetNightMode(true), &mut display);
+        assert!(shell.state.typography.night_mode);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Full),
+            "switching the page palette must use a Full refresh"
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert!(reopened.typography.night_mode, "dark mode persists");
+
+        // The sleep screen and typographic covers are drawn with the light
+        // palette in both themes, so their pixels are identical.
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        state.typography.night_mode = false;
+        let mut light_shell = Shell::new(state, fonts);
+        let mut light_display = TestDisplay::new(DeviceProfile::ClaraBw);
+        light_shell.render_sleep_screen(&mut light_display);
+        let light_pixels = light_display.pixels.clone();
+        light_shell.state.typography.night_mode = true;
+        light_shell.render_sleep_screen(&mut light_display);
+        assert_eq!(light_display.pixels, light_pixels, "sleep screen unchanged");
+
+        let m = Metrics::for_dpi(300);
+        let blank = || {
+            let mut pm = Pixmap::new(300, 400).unwrap();
+            pm.fill(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+            pm
+        };
+        for style in [
+            crate::ui::CoverStyle::Cloth,
+            crate::ui::CoverStyle::Framed,
+            crate::ui::CoverStyle::Linen,
+            crate::ui::CoverStyle::Banded,
+            crate::ui::CoverStyle::Wash,
+        ] {
+            let mut light_cover = blank();
+            draw::set_dark_mode(false);
+            light_shell.cover(
+                &mut light_cover,
+                m,
+                20.0,
+                20.0,
+                200.0,
+                300.0,
+                "Meditations",
+                "Marcus Aurelius",
+                style,
+            );
+            let mut dark_cover = blank();
+            draw::set_dark_mode(true);
+            light_shell.cover(
+                &mut dark_cover,
+                m,
+                20.0,
+                20.0,
+                200.0,
+                300.0,
+                "Meditations",
+                "Marcus Aurelius",
+                style,
+            );
+            draw::set_dark_mode(false);
+            assert_eq!(
+                light_cover.data(),
+                dark_cover.data(),
+                "cover {style:?} changed"
+            );
+        }
     }
 
     #[test]
