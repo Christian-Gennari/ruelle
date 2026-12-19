@@ -15,6 +15,9 @@ use reader::{
     BookDocument, BookFormat, BookSearchResults, Layout, LineMeasure, PageFrame, Paginator,
     RenderedPage, TypographySettings,
 };
+pub mod hyphenation;
+pub mod layout;
+
 use ruelle_protocol::{
     extract_wikilink_topics, normalize_topic_name, HighlightColour, NoteKind, SourceAnchorKind,
     SyncSummaryDto, TopicKindDto, WifiNetworkDto, SYNC_STEP_KEYS,
@@ -2410,7 +2413,7 @@ impl AppState {
                 .line_measure
                 .as_deref()
                 .map(|measure| Layout { measure, frame });
-            Some(Paginator::paginate_with(
+            Some(Paginator::legacy_paginate_with(
                 &doc,
                 self.viewport_w,
                 self.viewport_h,
@@ -2444,6 +2447,106 @@ impl AppState {
                 remote_updated_at: saved.remote_updated_at.clone(),
                 dirty: true,
             });
+        }
+        // Saved reading positions from the paragraph-only locator format were
+        // written by the legacy paginator. Map the old page's first words to
+        // the new page; positions already using the `/1:` page locator stay.
+        if !migrated {
+            if let Some(saved) = prog.as_ref() {
+                let old_locator = !saved.locator.contains("/1:");
+                let locator_chapter_exists =
+                    reader::cfi_spine_index(&saved.locator).is_some_and(|spine| {
+                        self.books[idx]
+                            .document
+                            .chapters
+                            .iter()
+                            .any(|c| c.spine_index == spine)
+                    });
+                if old_locator
+                    && locator_chapter_exists
+                    && !self.books[idx].open_failed
+                    && self.books[idx].format == BookFormat::Epub
+                    && !self.books[idx].needs_download
+                {
+                    let doc = self.books[idx].document.clone();
+                    let pages = self.books[idx].pages.clone();
+                    let mapped = if saved.page_index == 0 {
+                        reader::page_for_locator_start(&doc, &pages, &saved.locator)
+                    } else {
+                        let scaled = self.scaled_typography();
+                        let frame = self.page_frame.unwrap_or(PageFrame {
+                            first_baseline: 36.0 + scaled.font_size_px,
+                            last_baseline: self.viewport_h as f32 - 36.0,
+                            paragraph_gap: scaled.font_size_px * 0.52,
+                        });
+                        let layout = self
+                            .line_measure
+                            .as_deref()
+                            .map(|measure| Layout { measure, frame });
+                        let legacy_path = self.books[idx].file_path.clone().unwrap_or_default();
+                        if let Ok(legacy_doc) =
+                            BookDocument::open_epub_legacy_for_migration(&legacy_path)
+                        {
+                            let old_pages = Paginator::legacy_paginate_with(
+                                &legacy_doc,
+                                self.viewport_w,
+                                self.viewport_h,
+                                &scaled,
+                                layout,
+                            );
+                            reader::map_legacy_page_words_by_text(
+                                &pages,
+                                &old_pages,
+                                saved.page_index,
+                            )
+                        } else {
+                            let old_pages = Paginator::legacy_paginate_with(
+                                &doc,
+                                self.viewport_w,
+                                self.viewport_h,
+                                &scaled,
+                                layout,
+                            );
+                            reader::map_legacy_page_words(&pages, &old_pages, saved.page_index)
+                        }
+                    };
+                    if let Some(page_idx) = mapped {
+                        let page_idx = page_idx.min(pages.len().saturating_sub(1));
+                        let page = pages.get(page_idx).cloned();
+                        let book = &mut self.books[idx];
+                        book.current_page = page_idx;
+                        if let Some(p) = page.as_ref() {
+                            book.chapter_title = p.chapter_title.clone();
+                        }
+                        let denom = book.total_pages.saturating_sub(1).max(1);
+                        book.percent = ((page_idx * 100) / denom).min(100) as u8;
+                        // Page 0 that already lands on the same page needs no
+                        // synchronous database write during open; other old
+                        // positions are rewritten once in the new format.
+                        if saved.page_index != 0 || page_idx != saved.page_index {
+                            let _ = self.store.save_progress(&StoredProgress {
+                                book_id: self.books[idx].id.clone(),
+                                locator: page
+                                    .as_ref()
+                                    .map(|p| p.locator.clone())
+                                    .unwrap_or_else(|| saved.locator.clone()),
+                                chapter_index: page
+                                    .as_ref()
+                                    .map(|p| p.chapter_index)
+                                    .unwrap_or(saved.chapter_index),
+                                page_index: page_idx,
+                                total_pages: self.books[idx].total_pages,
+                                percent: self.books[idx].percent,
+                                updated_at: Utc::now().to_rfc3339(),
+                                remote_locator: saved.remote_locator.clone(),
+                                remote_percent: saved.remote_percent,
+                                remote_updated_at: saved.remote_updated_at.clone(),
+                                dirty: true,
+                            });
+                        }
+                    }
+                }
+            }
         }
         let book = &mut self.books[idx];
         let book_id = book.id.clone();
@@ -4492,7 +4595,97 @@ fn resolve_highlight_position_for(
             }
         }
     }
-    best.unwrap_or(fallback)
+    if let Some(best) = best {
+        return best;
+    }
+    // Old extraction inserted spaces around inline tags; match the same
+    // words ignoring whitespace before giving up.
+    let flex_key = selection_key(selected_text);
+    if nonspace_chars(&flex_key).len() >= 4 {
+        let mut flex_best: Option<(usize, usize)> = None;
+        for ch in book.document.chapters.iter() {
+            for (pi, p) in ch.paragraphs.iter().enumerate() {
+                if paragraph_contains_flexible(p, &flex_key) {
+                    let cand = (ch.index, pi);
+                    let dist = |c: (usize, usize)| {
+                        c.0.abs_diff(fallback.0) * 100_000 + c.1.abs_diff(fallback.1)
+                    };
+                    if flex_best.is_none_or(|b| dist(cand) < dist(b)) {
+                        flex_best = Some(cand);
+                    }
+                }
+            }
+        }
+        if let Some(found) = flex_best {
+            return found;
+        }
+    }
+    fallback
+}
+
+fn nonspace_chars(s: &str) -> Vec<char> {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn paragraph_contains_flexible(para: &str, key: &str) -> bool {
+    let pattern = nonspace_chars(key);
+    if pattern.len() < 4 {
+        return false;
+    }
+    let mut j = 0usize;
+    for ch in para.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == pattern[j] {
+            j += 1;
+            if j == pattern.len() {
+                return true;
+            }
+        } else {
+            j = if ch == pattern[0] { 1 } else { 0 };
+        }
+    }
+    false
+}
+
+fn find_flexible_span(para: &str, selected: &str) -> Option<(usize, usize)> {
+    let pattern = nonspace_chars(selected);
+    if pattern.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = para.chars().collect();
+    for start in 0..chars.len() {
+        if chars[start].is_whitespace() || chars[start] != pattern[0] {
+            continue;
+        }
+        let mut j = 0usize;
+        let mut i = start;
+        while i < chars.len() {
+            let ch = chars[i];
+            if !ch.is_whitespace() {
+                if ch == pattern[j] {
+                    j += 1;
+                    if j == pattern.len() {
+                        return Some((start, i + 1));
+                    }
+                } else {
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn span_matches_selected(para: &str, start: usize, end: usize, selected: &str) -> bool {
+    let selected_trim = selected.trim();
+    if selected_trim.is_empty() {
+        return true;
+    }
+    let slice: String = para.chars().skip(start).take(end - start).collect();
+    nonspace_chars(&slice) == nonspace_chars(selected_trim)
 }
 
 /// Resolve a highlight's sub-paragraph character range `(start_char, end_char)`
@@ -4538,7 +4731,9 @@ fn resolve_highlight_span_for(
             if s == 0 && e == para_chars {
                 return (None, None);
             }
-            return (Some(s), Some(e));
+            if span_matches_selected(para, s, e, selected_text) {
+                return (Some(s), Some(e));
+            }
         }
     }
 
@@ -4550,6 +4745,19 @@ fn resolve_highlight_span_for(
             if start < end && end <= para_chars {
                 return (Some(start), Some(end));
             }
+        }
+        if let Some((start, end)) = find_flexible_span(para, trimmed) {
+            if start < end && end <= para_chars && !(start == 0 && end == para_chars) {
+                return (Some(start), Some(end));
+            }
+        }
+    }
+    if let Some((s, e)) = cfi_range.and_then(parse_cfi_char_span) {
+        if s < e && e <= para_chars {
+            if s == 0 && e == para_chars {
+                return (None, None);
+            }
+            return (Some(s), Some(e));
         }
     }
     (None, None)

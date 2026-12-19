@@ -6,7 +6,7 @@ use quick_xml::Reader;
 use ruelle_protocol::SourceAnchorKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -234,6 +234,11 @@ pub fn fold_for_search(input: &str) -> String {
             'æ' | 'Æ' => out.push_str("ae"),
             'œ' | 'Œ' => out.push_str("oe"),
             'þ' | 'Þ' => out.push_str("th"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬀ' => out.push_str("ff"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
             _ => {
                 for lc in c.to_lowercase() {
                     out.push(lc);
@@ -371,13 +376,47 @@ impl BookDocument {
                 }
             }
         }
+        // EPUB 3 navigation document fallback (or when the NCX is missing).
+        if let Some(nav_href) = opf.nav_href.as_ref() {
+            let nav_full = join_zip_path(&opf_dir, nav_href);
+            if let Ok(nav_xml) =
+                read_zip_string_with_budget(&mut archive, &nav_full, &mut text_budget)
+            {
+                for (src, label) in parse_nav_labels(&nav_xml) {
+                    let clean_src = src.split('#').next().unwrap_or(&src).to_string();
+                    toc_labels.entry(clean_src).or_insert(label);
+                }
+            }
+        }
+
+        let declared_lang = opf
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let book_language =
+            declared_lang.and_then(crate::hyphenation::Language::from_tag_or_family);
 
         let mut chapters: Vec<Chapter> = Vec::new();
         let mut toc = Vec::new();
+        let mut rich_chapters = Vec::new();
+        let mut rich_images: HashMap<String, (u32, u32)> = HashMap::new();
+        let mut seen_spine: HashSet<&str> = HashSet::new();
         for (spine_idx, idref) in opf.spine.iter().enumerate() {
             let Some(href) = opf.manifest.get(idref) else {
                 continue;
             };
+            if !seen_spine.insert(idref.as_str()) {
+                // A duplicated spine item would double every word.
+                continue;
+            }
+            if let Some(media) = opf.manifest_media.get(idref) {
+                if !is_xhtml_document(media, href) {
+                    continue;
+                }
+            } else if !has_document_extension(href) {
+                continue;
+            }
             let full_href = join_zip_path(&opf_dir, href);
             let xhtml =
                 match read_zip_string_with_budget(&mut archive, &full_href, &mut text_budget) {
@@ -385,9 +424,25 @@ impl BookDocument {
                     Err(ReaderError::Limit(msg)) => return Err(ReaderError::Limit(msg)),
                     Err(_) => continue,
                 };
-            let (heading, paragraphs) = extract_xhtml_paragraphs(&xhtml);
+            let parsed = crate::layout::parse::parse_chapter(
+                &xhtml,
+                &full_href,
+                book_language,
+                |resolved| {
+                    let small = read_zip_prefix(&mut archive, resolved, 512)?;
+                    if let Some(dims) = crate::layout::parse::image_dimensions(&small, resolved) {
+                        return Some(dims);
+                    }
+                    let bytes = read_zip_prefix(&mut archive, resolved, 128 * 1024)?;
+                    crate::layout::parse::image_dimensions(&bytes, resolved)
+                },
+            );
+            let (heading, paragraphs) = (parsed.heading, parsed.paragraphs);
             if paragraphs.is_empty() {
                 continue;
+            }
+            for (img_href, dims) in parsed.images {
+                rich_images.entry(img_href).or_insert(dims);
             }
             let chapter_index = chapters.len();
             // A file without its own TOC label or heading continues the
@@ -412,6 +467,7 @@ impl BookDocument {
                 href: href.clone(),
                 paragraphs,
             });
+            rich_chapters.push(parsed.rich);
         }
 
         if chapters.is_empty() {
@@ -422,8 +478,113 @@ impl BookDocument {
                 href: "empty.xhtml".into(),
                 paragraphs: vec!["(No readable text extracted from EPUB.)".into()],
             });
+            rich_chapters.push(crate::layout::RichChapter {
+                paragraphs: vec![crate::layout::RichParagraph::default()],
+                trailing: Box::new([]),
+                language: book_language,
+            });
         }
 
+        let language = match declared_lang {
+            Some(_) => book_language,
+            None => {
+                let sample: String = chapters
+                    .iter()
+                    .take(1)
+                    .flat_map(|c| c.paragraphs.iter())
+                    .take(8)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                crate::hyphenation::detect_language(&sample)
+                    .or(Some(crate::hyphenation::Language::English))
+            }
+        };
+        let rich = crate::layout::RichDocument {
+            chapters: rich_chapters,
+            images: rich_images,
+            source_path: Some(path.as_ref().to_path_buf()),
+            language,
+            cover_href: None,
+        };
+        crate::layout::register_rich_document(&file_sha256, rich);
+
+        Ok(Self {
+            title: opf.title,
+            author: opf.author,
+            format: BookFormat::Epub,
+            file_sha256,
+            file_size,
+            chapters,
+            toc,
+            pdf_page_map: Vec::new(),
+        })
+    }
+
+    /// Re-extract an EPUB with the pre-rich-layout paragraph rules. Only used
+    /// once per book to recover the words an old saved page started with.
+    pub fn open_epub_legacy_for_migration<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let (file_sha256, file_size) = hash_file(&path)?;
+        let file = File::open(&path)?;
+        let mut archive = zip::ZipArchive::new(file)?;
+        let mut text_budget = MAX_EPUB_TEXT_BYTES;
+        let container_xml =
+            read_zip_string_with_budget(&mut archive, "META-INF/container.xml", &mut text_budget)?;
+        let opf_path = parse_container_rootfile(&container_xml)
+            .ok_or_else(|| ReaderError::Xml("missing rootfile in container.xml".into()))?;
+        let opf_dir = Path::new(&opf_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let opf_xml = read_zip_string_with_budget(&mut archive, &opf_path, &mut text_budget)?;
+        let opf = parse_opf(&opf_xml)?;
+        let mut chapters: Vec<Chapter> = Vec::new();
+        let mut toc = Vec::new();
+        for (spine_idx, idref) in opf.spine.iter().enumerate() {
+            let Some(href) = opf.manifest.get(idref) else {
+                continue;
+            };
+            let full_href = join_zip_path(&opf_dir, href);
+            let xhtml =
+                match read_zip_string_with_budget(&mut archive, &full_href, &mut text_budget) {
+                    Ok(xhtml) => xhtml,
+                    Err(ReaderError::Limit(msg)) => return Err(ReaderError::Limit(msg)),
+                    Err(_) => continue,
+                };
+            let (heading, paragraphs) = extract_xhtml_paragraphs(&xhtml);
+            if paragraphs.is_empty() {
+                continue;
+            }
+            let chapter_index = chapters.len();
+            let title = heading.unwrap_or_else(|| {
+                chapters
+                    .last()
+                    .map(|c: &Chapter| c.title.clone())
+                    .unwrap_or_else(|| opf.title.clone())
+            });
+            if toc.is_empty() {
+                toc.push(TocEntry {
+                    title: title.clone(),
+                    chapter_index,
+                });
+            }
+            chapters.push(Chapter {
+                index: chapter_index,
+                spine_index: spine_idx,
+                title,
+                href: href.clone(),
+                paragraphs,
+            });
+        }
+        if chapters.is_empty() {
+            chapters.push(Chapter {
+                index: 0,
+                spine_index: 0,
+                title: opf.title.clone(),
+                href: "empty.xhtml".into(),
+                paragraphs: vec!["(No readable text extracted from EPUB.)".into()],
+            });
+        }
         Ok(Self {
             title: opf.title,
             author: opf.author,
@@ -788,6 +949,18 @@ pub struct RenderedPage {
 /// without one the paginator falls back to an average-width estimate.
 pub trait LineMeasure: Send + Sync {
     fn wrap(&self, text: &str, typeface: Typeface, font_px: f32, max_w: f32) -> Vec<String>;
+    /// Whether `layout_rich` returns positioned lines (the shell's real-font
+    /// measurer does; simple test measurers keep the legacy wrap path).
+    fn rich_layout_supported(&self) -> bool {
+        false
+    }
+    /// Lay out a styled paragraph. Returning `None` falls back to `wrap`.
+    fn layout_rich(
+        &self,
+        _request: &crate::layout::RichLayoutRequest<'_>,
+    ) -> Option<Vec<crate::layout::LaidItem>> {
+        None
+    }
 }
 
 /// Where body text goes on a reader page, in device pixels: the first
@@ -821,6 +994,35 @@ impl Paginator {
     }
 
     pub fn paginate_with(
+        doc: &BookDocument,
+        viewport_w: u32,
+        viewport_h: u32,
+        typo: &TypographySettings,
+        layout: Option<Layout<'_>>,
+    ) -> Vec<RenderedPage> {
+        if let Some(layout) = layout {
+            if layout.measure.rich_layout_supported() {
+                if let Some(rich) = crate::layout::rich_document(doc) {
+                    if let Some((pages, _)) = crate::layout::paginate_rich(
+                        doc,
+                        &rich,
+                        viewport_w,
+                        viewport_h,
+                        typo,
+                        layout.frame,
+                        layout.measure,
+                    ) {
+                        return pages;
+                    }
+                }
+            }
+        }
+        Self::legacy_paginate_with(doc, viewport_w, viewport_h, typo, layout)
+    }
+
+    /// The pre-rich-layout paginator, kept verbatim to migrate saved reading
+    /// positions written by older releases.
+    pub fn legacy_paginate_with(
         doc: &BookDocument,
         viewport_w: u32,
         viewport_h: u32,
@@ -1029,13 +1231,11 @@ pub fn search_book(
                 if !query_is_ascii {
                     continue;
                 }
-                folded_buf.clear();
-                folded_buf.push_str(para);
-                folded_buf.make_ascii_lowercase();
+                let hay = para.as_bytes();
+                let needle = folded_query.as_bytes();
                 let mut pos = 0usize;
-                while let Some(rel) = folded_buf[pos..].find(&folded_query) {
-                    let start = pos + rel;
-                    let end = start + folded_query.len();
+                while let Some(start) = find_ascii_ci(hay, needle, pos) {
+                    let end = start + needle.len();
                     results.total_hits += 1;
                     if results.hits.len() < max_hits {
                         let char_offset = start; // ASCII: bytes == chars
@@ -1099,6 +1299,37 @@ pub fn search_book(
     results
 }
 
+fn find_ascii_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from >= hay.len() || needle.len() > hay.len() - from {
+        return None;
+    }
+    if needle.len() == 1 {
+        let n = needle[0];
+        for (i, &b) in hay[from..].iter().enumerate() {
+            if b.to_ascii_lowercase() == n {
+                return Some(from + i);
+            }
+        }
+        return None;
+    }
+    let first = needle[0];
+    let last_start = hay.len() - needle.len();
+    let mut i = from;
+    while i <= last_start {
+        if hay[i].to_ascii_lowercase() == first {
+            let mut j = 1usize;
+            while j < needle.len() && hay[i + j].to_ascii_lowercase() == needle[j] {
+                j += 1;
+            }
+            if j == needle.len() {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn fold_with_byte_spans(input: &str, out: &mut String, spans: &mut Vec<(usize, usize)>) {
     use unicode_normalization::char::decompose_canonical;
     out.clear();
@@ -1124,6 +1355,11 @@ fn fold_with_byte_spans(input: &str, out: &mut String, spans: &mut Vec<(usize, u
                 'æ' | 'Æ' => push_piece("ae", orig_start, orig_end),
                 'œ' | 'Œ' => push_piece("oe", orig_start, orig_end),
                 'þ' | 'Þ' => push_piece("th", orig_start, orig_end),
+                'ﬁ' => push_piece("fi", orig_start, orig_end),
+                'ﬂ' => push_piece("fl", orig_start, orig_end),
+                'ﬀ' => push_piece("ff", orig_start, orig_end),
+                'ﬃ' => push_piece("ffi", orig_start, orig_end),
+                'ﬄ' => push_piece("ffl", orig_start, orig_end),
                 _ => {
                     for lc in c.to_lowercase() {
                         let enc = lc.encode_utf8(&mut tmp);
@@ -1214,7 +1450,7 @@ fn build_excerpt(para: &str, orig_start: usize, orig_end: usize) -> (String, Str
     (before, matched, after)
 }
 
-fn epub_page_locator(spine_index: usize, paragraph_index: usize) -> String {
+pub(crate) fn epub_page_locator(spine_index: usize, paragraph_index: usize) -> String {
     format!(
         "epubcfi(/6/{}!/4/{})",
         (spine_index + 1) * 2,
@@ -1222,7 +1458,124 @@ fn epub_page_locator(spine_index: usize, paragraph_index: usize) -> String {
     )
 }
 
+/// Version-2 page locator naming the first paragraph and character offset on
+/// the page. The `/1:` offset distinguishes rich-layout progress from older
+/// paragraph-only locators that need word migration.
+pub(crate) fn epub_page_locator_offset(
+    spine_index: usize,
+    paragraph_index: usize,
+    char_offset: u32,
+) -> String {
+    format!(
+        "epubcfi(/6/{}!/4/{}/1:{})",
+        (spine_index + 1) * 2,
+        (paragraph_index + 1) * 2,
+        char_offset
+    )
+}
+
 /// Spine position named by an EPUB CFI (`epubcfi(/6/N!…)` → N/2 - 1).
+/// Paragraph index named by a paragraph-level EPUB CFI (`/4/N` -> N/2 - 1).
+pub fn cfi_paragraph_index(cfi: &str) -> Option<usize> {
+    let after = cfi.split("!/4/").nth(1)?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let step: usize = digits.parse().ok()?;
+    (step >= 2 && step.is_multiple_of(2)).then_some(step / 2 - 1)
+}
+
+/// First page containing the paragraph named by a saved locator (used when an
+/// old layout saved page 0, whose first words are the paragraph start).
+pub fn page_for_locator_start(
+    doc: &BookDocument,
+    pages: &[RenderedPage],
+    locator: &str,
+) -> Option<usize> {
+    let spine = cfi_spine_index(locator)?;
+    let para = cfi_paragraph_index(locator).unwrap_or(0);
+    let chapter = doc.chapters.iter().find(|c| c.spine_index == spine)?;
+    pages
+        .iter()
+        .position(|p| {
+            p.chapter_index == chapter.index
+                && p.paragraphs
+                    .iter()
+                    .any(|pp| pp.paragraph_index == para && pp.start_char == 0)
+        })
+        .or_else(|| {
+            pages.iter().position(|p| {
+                p.chapter_index == chapter.index
+                    && p.paragraphs.iter().any(|pp| pp.paragraph_index == para)
+            })
+        })
+}
+
+/// Map the first words of an old-layout page onto the page holding the same
+/// paragraph character offset in the new layout.
+pub fn map_legacy_page_words(
+    new_pages: &[RenderedPage],
+    old_pages: &[RenderedPage],
+    old_page_index: usize,
+) -> Option<usize> {
+    let old = old_pages.get(old_page_index)?;
+    let first = old.paragraphs.first()?;
+    let para = first.paragraph_index;
+    let target = first.start_char;
+    let mut fallback = None;
+    for (i, page) in new_pages.iter().enumerate() {
+        if page.chapter_index != old.chapter_index {
+            continue;
+        }
+        for pp in &page.paragraphs {
+            if pp.paragraph_index != para {
+                continue;
+            }
+            let start = pp.start_char;
+            let end = start + pp.text.chars().count();
+            if target >= start && target < end {
+                return Some(i);
+            }
+            if fallback.is_none() {
+                fallback = Some(i);
+            }
+        }
+    }
+    fallback
+}
+
+/// Map an old-layout page onto the new page carrying the same first words,
+/// ignoring whitespace differences between the old and new extraction.
+pub fn map_legacy_page_words_by_text(
+    new_pages: &[RenderedPage],
+    old_pages: &[RenderedPage],
+    old_page_index: usize,
+) -> Option<usize> {
+    let old = old_pages.get(old_page_index)?;
+    let first = old.paragraphs.first()?;
+    let pattern: String = first
+        .text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(28)
+        .collect();
+    if pattern.chars().count() >= 4 {
+        for (i, page) in new_pages.iter().enumerate() {
+            if page.chapter_index != old.chapter_index {
+                continue;
+            }
+            for pp in &page.paragraphs {
+                if pp.paragraph_index != first.paragraph_index {
+                    continue;
+                }
+                let ns: String = pp.text.chars().filter(|c| !c.is_whitespace()).collect();
+                if ns.contains(pattern.as_str()) {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    map_legacy_page_words(new_pages, old_pages, old_page_index)
+}
+
 pub fn cfi_spine_index(cfi: &str) -> Option<usize> {
     let rest = cfi.split("/6/").nth(1)?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1346,9 +1699,12 @@ fn parse_container_rootfile(xml: &str) -> Option<String> {
 struct ParsedOpf {
     title: String,
     author: String,
+    language: Option<String>,
     manifest: HashMap<String, String>,
+    manifest_media: HashMap<String, String>,
     spine: Vec<String>,
     ncx_href: Option<String>,
+    nav_href: Option<String>,
 }
 
 fn parse_opf(xml: &str) -> Result<ParsedOpf> {
@@ -1356,9 +1712,12 @@ fn parse_opf(xml: &str) -> Result<ParsedOpf> {
     let mut buf = Vec::new();
     let mut title = String::new();
     let mut author = String::new();
+    let mut language: Option<String> = None;
     let mut manifest = HashMap::new();
+    let mut manifest_media = HashMap::new();
     let mut spine = Vec::new();
     let mut ncx_href = None;
+    let mut nav_href = None;
     let mut capture: Option<&'static str> = None;
 
     loop {
@@ -1370,8 +1729,16 @@ fn parse_opf(xml: &str) -> Result<ParsedOpf> {
                     capture = Some("title");
                 } else if name == b"creator" {
                     capture = Some("creator");
+                } else if name == b"language" {
+                    capture = Some("language");
                 } else if name == b"item" {
-                    record_manifest_item(&e, &mut manifest, &mut ncx_href);
+                    record_manifest_item(
+                        &e,
+                        &mut manifest,
+                        &mut manifest_media,
+                        &mut ncx_href,
+                        &mut nav_href,
+                    );
                 } else if name == b"itemref" {
                     record_spine_item(&e, &mut spine);
                 }
@@ -1380,7 +1747,13 @@ fn parse_opf(xml: &str) -> Result<ParsedOpf> {
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
                 if name == b"item" {
-                    record_manifest_item(&e, &mut manifest, &mut ncx_href);
+                    record_manifest_item(
+                        &e,
+                        &mut manifest,
+                        &mut manifest_media,
+                        &mut ncx_href,
+                        &mut nav_href,
+                    );
                 } else if name == b"itemref" {
                     record_spine_item(&e, &mut spine);
                 }
@@ -1393,6 +1766,8 @@ fn parse_opf(xml: &str) -> Result<ParsedOpf> {
                             title = s.to_string();
                         } else if field == "creator" && author.is_empty() {
                             author = s.to_string();
+                        } else if field == "language" && language.is_none() && !s.is_empty() {
+                            language = Some(s.to_string());
                         }
                     }
                 }
@@ -1414,20 +1789,26 @@ fn parse_opf(xml: &str) -> Result<ParsedOpf> {
     Ok(ParsedOpf {
         title,
         author,
+        language,
         manifest,
+        manifest_media,
         spine,
         ncx_href,
+        nav_href,
     })
 }
 
 fn record_manifest_item(
     e: &quick_xml::events::BytesStart<'_>,
     manifest: &mut HashMap<String, String>,
+    manifest_media: &mut HashMap<String, String>,
     ncx_href: &mut Option<String>,
+    nav_href: &mut Option<String>,
 ) {
     let mut id = None;
     let mut href = None;
     let mut media_type = None;
+    let mut properties = None;
     for attr in e.attributes().flatten() {
         let Ok(v) = attr.unescape_value() else {
             continue;
@@ -1436,13 +1817,28 @@ fn record_manifest_item(
             b"id" => id = Some(v.into_owned()),
             b"href" => href = Some(v.into_owned()),
             b"media-type" => media_type = Some(v.into_owned()),
+            b"properties" => properties = Some(v.into_owned()),
             _ => {}
         }
     }
     if let (Some(id), Some(href)) = (id, href) {
-        if media_type.as_deref() == Some("application/x-dtbncx+xml") {
+        let mt = media_type.unwrap_or_default();
+        if mt == "application/x-dtbncx+xml" {
             *ncx_href = Some(href.clone());
         }
+        let is_nav = properties
+            .as_deref()
+            .is_some_and(|p| p.split_whitespace().any(|t| t == "nav"));
+        if is_nav
+            || (nav_href.is_none()
+                && mt.contains("xhtml")
+                && (id.eq_ignore_ascii_case("nav")
+                    || id.eq_ignore_ascii_case("toc")
+                    || href.to_ascii_lowercase().contains("nav")))
+        {
+            *nav_href = Some(href.clone());
+        }
+        manifest_media.insert(id.clone(), mt);
         manifest.insert(id, href);
     }
 }
@@ -1526,7 +1922,8 @@ fn find_opf_cover_href(xml: &str) -> Option<String> {
             return;
         };
         let mt = media_type.unwrap_or_default().to_ascii_lowercase();
-        let is_raster = mt == "image/jpeg" || mt == "image/jpg" || mt == "image/png";
+        let is_raster =
+            mt == "image/jpeg" || mt == "image/jpg" || mt == "image/png" || mt == "image/svg+xml";
         if is_raster
             && properties
                 .as_deref()
@@ -1626,6 +2023,117 @@ fn percent_decode_href(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_document_extension(href: &str) -> bool {
+    let lower = href
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(href)
+        .to_ascii_lowercase();
+    lower.ends_with(".xhtml")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".xml")
+        || !lower.contains('.')
+}
+
+fn is_xhtml_document(media: &str, href: &str) -> bool {
+    let mt = media.trim().to_ascii_lowercase();
+    if mt.is_empty() {
+        return has_document_extension(href);
+    }
+    mt.contains("xhtml") || mt == "text/html" || mt == "application/xml" || mt == "text/xml"
+}
+
+fn read_zip_prefix<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+    max: usize,
+) -> Option<Vec<u8>> {
+    let normalized = name.trim_start_matches('/');
+    let entry = archive.by_name(normalized).ok()?;
+    let mut out = Vec::with_capacity(entry.size().min(max as u64) as usize);
+    entry.take(max as u64).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn parse_nav_labels(xml: &str) -> Vec<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().check_end_names = false;
+    reader.config_mut().allow_unmatched_ends = true;
+    let mut buf = Vec::new();
+    let mut entries = Vec::new();
+    let mut nav_depth = 0usize;
+    let mut in_toc_nav = false;
+    let mut saw_nav = false;
+    let mut anchor_href: Option<String> = None;
+    let mut anchor_label = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if name == b"nav" {
+                    nav_depth += 1;
+                    if nav_depth == 1 {
+                        let mut is_toc = false;
+                        for attr in e.attributes().flatten() {
+                            let key = attr.key.as_ref();
+                            let local = key.rsplit(|&b| b == b':').next().unwrap_or(key);
+                            if local == b"type" {
+                                if let Ok(v) = attr.unescape_value() {
+                                    if v.to_ascii_lowercase().contains("toc") {
+                                        is_toc = true;
+                                    }
+                                }
+                            }
+                        }
+                        in_toc_nav = is_toc || !saw_nav;
+                        saw_nav = true;
+                    }
+                } else if name == b"a" && in_toc_nav && nav_depth == 1 {
+                    anchor_href = e.attributes().flatten().find_map(|a| {
+                        (a.key.as_ref() == b"href")
+                            .then(|| a.unescape_value().ok().map(|v| v.into_owned()))
+                            .flatten()
+                    });
+                    anchor_label.clear();
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if name == b"nav" && nav_depth == 0 {
+                    saw_nav = true;
+                }
+            }
+            Ok(Event::Text(t)) if anchor_href.is_some() => {
+                if let Some(txt) = text_of(&t) {
+                    anchor_label.push_str(&txt);
+                    anchor_label.push(' ');
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if name == b"a" && anchor_href.is_some() {
+                    let label = normalize_whitespace(&anchor_label);
+                    if let Some(href) = anchor_href.take() {
+                        if !href.is_empty() && !label.is_empty() {
+                            entries.push((href, label));
+                        }
+                    }
+                } else if name == b"nav" {
+                    nav_depth = nav_depth.saturating_sub(1);
+                    if nav_depth == 0 {
+                        in_toc_nav = false;
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    entries
 }
 
 fn parse_ncx_nav_points(xml: &str) -> Vec<(String, String)> {
@@ -1751,7 +2259,7 @@ fn text_of(t: &quick_xml::events::BytesText<'_>) -> Option<String> {
     Some(out)
 }
 
-fn html_entity(name: &str) -> Option<&'static str> {
+pub(crate) fn html_entity(name: &str) -> Option<&'static str> {
     Some(match name {
         "nbsp" => "\u{a0}",
         "ensp" | "emsp" | "thinsp" => " ",
@@ -2257,7 +2765,7 @@ fn extract_pdf_metadata(doc: &lopdf::Document, path: &Path) -> (String, String) 
     )
 }
 
-fn local_name(full: &[u8]) -> &[u8] {
+pub(crate) fn local_name(full: &[u8]) -> &[u8] {
     full.rsplit(|b| *b == b':').next().unwrap_or(full)
 }
 
