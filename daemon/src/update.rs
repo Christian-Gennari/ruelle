@@ -573,7 +573,21 @@ impl<'a> UpdateTxn<'a> {
         etc_root: &'a Path,
     ) -> Result<Self, String> {
         let dir = rollback_dir(data_dir);
-        let _ = fs::remove_dir_all(&dir);
+        // An earlier update can still wait for its first good start. Its
+        // marker goes first, so a power loss here cannot leave a marker next
+        // to a half-deleted or mixed set of backups.
+        match fs::remove_file(dir.join("installed")) {
+            Ok(()) => unsafe { libc::sync() }, // SAFETY: sync(2) cannot fail.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+            Err(e) => return Err(format!("cannot prepare update backup: {e}")),
+        }
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("cannot prepare update backup: {e}"));
+            }
+        }
         fs::create_dir_all(&dir).map_err(|e| format!("cannot prepare update backup: {e}"))?;
         let mut txn = Self {
             data_dir,

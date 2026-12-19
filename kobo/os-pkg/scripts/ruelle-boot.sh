@@ -256,9 +256,15 @@ rollback_pending_update() {
     if [ -f "$_rb_backup" ]; then
       _rb_parent="${_rb_live%/*}"
       [ -d "$_rb_parent" ] || mkdir -p "$_rb_parent" 2>/dev/null || true
-      if ! cp -f "$_rb_backup" "$_rb_live" 2>/dev/null; then
-        _rb_ok=0
-        break
+      # Replace by rename: this shim is one of the files, and sh still reads
+      # it. With no space for a second copy, write in place.
+      if ! { cp -f "$_rb_backup" "$_rb_live.rb" 2>/dev/null \
+        && mv -f "$_rb_live.rb" "$_rb_live" 2>/dev/null; }; then
+        rm -f "$_rb_live.rb" 2>/dev/null || true
+        if ! cp -f "$_rb_backup" "$_rb_live" 2>/dev/null; then
+          _rb_ok=0
+          break
+        fi
       fi
       chmod "$_rb_mode" "$_rb_live" 2>/dev/null || true
     else

@@ -313,6 +313,17 @@ fn install_hook_keeps_nickel_on_unsupported_models_and_partial_packages() {
     assert!(fx.install().status.success());
     assert_eq!(fs::read_to_string(&fx.rcs).unwrap(), fx.stock_rcs);
 
+    // When the model cannot be read (onboard not mounted yet), an installed
+    // hook stays.
+    let fx = HookFixture::new(true, None);
+    assert!(fx.install().status.success());
+    let hooked = fs::read_to_string(&fx.rcs).unwrap();
+    assert!(hooked.contains("ruelle-boot.sh"));
+    fs::remove_file(&fx.version).unwrap();
+    fs::write(&fx.config, "#!/bin/sh\necho $PCB\n").unwrap();
+    assert!(fx.install().status.success());
+    assert_eq!(fs::read_to_string(&fx.rcs).unwrap(), hooked);
+
     // Partial extractions: missing, truncated or incomplete files leave Nickel.
     for damage in ["missing-boot", "truncated-boot", "missing-daemon"] {
         let fx = HookFixture::new(true, None);

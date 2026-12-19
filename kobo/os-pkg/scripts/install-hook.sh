@@ -15,9 +15,11 @@ HOOK="[ -x '$BOOT_SCRIPT' ] && '$BOOT_SCRIPT' || true"
 
 [ -f "$RCS" ] || exit 0
 
-# Only the models listed in kobo/os-pkg/README.md are supported. Any other
-# model, or a missing version file, leaves stock Nickel untouched.
-model_supported() {
+# Only the models listed in kobo/os-pkg/README.md are supported.
+# Returns 0 for a supported model, 1 for a model that is known and not
+# supported, and 2 when the model cannot be read. udev can run this script
+# before /mnt/onboard is mounted, so "cannot be read" is not "unsupported".
+model_state() {
   if [ -r "$VERSION_FILE" ]; then
     last="$(tr -d '\r' < "$VERSION_FILE" | awk -F, 'NF { print $NF }' | tail -n 1 | tr -d '[:space:]')"
     digits="${last##*-}"
@@ -27,6 +29,7 @@ model_supported() {
         while [ "${digits#0}" != "$digits" ]; do digits="${digits#0}"; done
         case "$digits" in
           376|377|384|389|390|391|393|395) return 0 ;;
+          *) return 1 ;;
         esac
         ;;
     esac
@@ -50,9 +53,10 @@ model_supported() {
     ' "$CONFIG_FILE" | tr '[:upper:]' '[:lower:]')"
     case "$name" in
       spabw|spakobobw|spatolinobw|spabwtpv|spacolour|spacolor|monza|nova|storm|frost|condor) return 0 ;;
+      alyssum|daylight|snow|luna|cadmus|goldfinch|europa|io) return 1 ;;
     esac
   fi
-  return 1
+  return 2
 }
 
 TMP_RCS="${RCS}.ruelle.tmp.$$"
@@ -62,9 +66,15 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-if ! model_supported; then
+MODEL=0
+model_state || MODEL=$?
+
+# An unknown model changes nothing: no new hook, and an installed one stays.
+[ "$MODEL" -ne 2 ] || exit 0
+
+if [ "$MODEL" -eq 1 ]; then
   # An older release installed the hook on every model. Remove Ruelle's hook
-  # lines so an unsupported or unknown model stays in stock Nickel.
+  # lines so an unsupported model stays in stock Nickel.
   if grep -Fq "ruelle-boot.sh" "$RCS"; then
     awk '
       /Ruelle OS kiosk takeover hook/ { next }
