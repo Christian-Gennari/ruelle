@@ -445,6 +445,7 @@ impl Shell {
     // =====================================================================
     // Library
     // =====================================================================
+
     pub(crate) fn draw_library(&mut self, pixmap: &mut Pixmap, m: Metrics, is_color: bool) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
@@ -655,7 +656,7 @@ impl Shell {
             let tx = margin + cw + m.px(44.0);
             let tw = w - margin - tx;
             let mut ty = top + m.px(20.0);
-            self.caps(pixmap, "Continue reading", m.sp(20.0), tx, ty, ink::muted());
+            self.caps(pixmap, "Continue reading", m.sp(22.0), tx, ty, ink::ink());
             let ts = m.sp(60.0);
             ty += m.px(16.0);
             for line in wrap_clamped(&self.fonts.display, &book.title, ts, tw, 2) {
@@ -694,7 +695,11 @@ impl Shell {
             self.progress_rule(pixmap, m, tx, py, tw, book.percent, ink::ink(), ink::rule());
             let ms = m.sp(22.0);
             let left = if book.needs_download {
-                "In Nostos · tap to download".to_string()
+                if book.percent > 0 {
+                    format!("In Nostos · {}%", book.percent)
+                } else {
+                    "In Nostos".to_string()
+                }
             } else if book.loaded {
                 format!("p. {} of {}", book.current_page + 1, book.total_pages)
             } else {
@@ -829,8 +834,10 @@ impl Shell {
         let cols = (((max_w + gap) / (min_cover + gap)).floor() as usize).max(2);
         let cover_w = (max_w - gap * (cols as f32 - 1.0)) / cols as f32;
         let ts = m.sp(26.0);
+        let label_size = m.sp(15.0);
+        let label_slot = m.px(22.0);
         let status_extra = if search_active { m.px(14.0) } else { 0.0 };
-        let below_cover = m.px(12.0) + ts * 1.2 + m.px(16.0) + status_extra + m.px(28.0);
+        let below_cover = m.px(12.0) + ts * 1.2 + label_slot + status_extra + m.px(28.0);
         let grid_top = y + m.px(16.0);
         let pager_h = m.px(TAP_H);
         let avail = bottom - grid_top - pager_h + m.px(28.0);
@@ -866,7 +873,7 @@ impl Shell {
         }
         let page = self.state.library_page;
         let (rows, cover_h) = fit(if page == 0 { avail_first } else { avail_rest });
-        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + m.px(16.0) + status_extra;
+        let cell_h = cover_h + m.px(12.0) + ts * 1.2 + label_slot + status_extra;
         let row_h = cell_h + m.px(28.0);
         let per_page = rows * cols;
         let start = if page == 0 {
@@ -912,28 +919,22 @@ impl Shell {
                     pixmap,
                     m,
                     x + m.px(4.5),
-                    py + m.px(3.5),
+                    py + m.px(4.0),
                     m.px(4.5),
                     ink::muted(),
                 );
                 let label = if *percent > 0 {
-                    format!("In Nostos · {}% · tap to download", percent)
+                    format!("In Nostos · {}%", percent)
                 } else {
-                    "In Nostos · tap to download".to_string()
+                    "In Nostos".to_string()
                 };
-                let fit_label = truncate_to_width(
-                    &self.fonts.sans_bold,
-                    &label.to_uppercase(),
-                    m.sp(13.0),
-                    (cover_w - m.px(18.0)) / 1.16,
-                );
                 self.caps(
                     pixmap,
-                    &fit_label,
-                    m.sp(13.0),
+                    &label,
+                    label_size,
                     x + m.px(15.0),
-                    py + m.px(8.0),
-                    ink::muted(),
+                    py + m.px(9.0),
+                    ink::ink(),
                 );
             } else if *percent >= 100 {
                 let label = if search_active {
@@ -941,11 +942,11 @@ impl Shell {
                 } else {
                     "Finished"
                 };
-                let fw = self.caps(pixmap, label, m.sp(13.5), x, py + m.px(8.0), ink::muted());
+                let fw = self.caps(pixmap, label, label_size, x, py + m.px(9.0), ink::ink());
                 fill_circle(
                     pixmap,
                     x + fw + m.px(10.0),
-                    py + m.px(3.0),
+                    py + m.px(4.0),
                     m.px(4.0),
                     ink::ink(),
                 );
@@ -967,7 +968,7 @@ impl Shell {
                     } else {
                         "On Kobo".to_string()
                     };
-                    self.caps(pixmap, &label, m.sp(13.0), x, py + m.px(20.0), ink::muted());
+                    self.caps(pixmap, &label, label_size, x, py + m.px(20.0), ink::ink());
                 }
             }
             self.register_hit(x, cy, cover_w, cell_h, Action::OpenBook(*idx));
