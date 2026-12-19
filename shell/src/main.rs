@@ -179,6 +179,25 @@ enum KoboExit {
     Relaunch,
 }
 
+/// Open the library store, or keep the screen alive with an empty in-memory
+/// store and a visible message if the database cannot be opened (read-only,
+/// locked or otherwise unavailable).
+fn open_app_state(db_path: &Path, width: u32, height: u32) -> AppState {
+    match AppState::open(db_path, width, height) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!(
+                "ruelle-shell: failed opening store {}: {e}",
+                db_path.display()
+            );
+            let mut state = AppState::empty_offline();
+            state.screen = Screen::Library;
+            state.set_status(format!("Could not open library database: {e}"));
+            state
+        }
+    }
+}
+
 fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, String> {
     let info = detect()
         .ok_or_else(|| "no Kobo hardware detected at /mnt/onboard/.kobo/version".to_string())?;
@@ -205,8 +224,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
 
     heartbeat(180); // startup deadline
     let fonts = FontPack::load_default()?;
-    let mut state = AppState::open(&db_path, display.spec().width, display.spec().height)
-        .map_err(|e| format!("failed opening store {}: {e}", db_path.display()))?;
+    let mut state = open_app_state(&db_path, display.spec().width, display.spec().height);
     state.device_name = info.model_name.clone();
     state.battery_percent = controls.battery_percent();
     controls.set_frontlight(state.frontlight_percent, state.warmth_percent);
@@ -840,4 +858,23 @@ fn main() {
         "ruelle-shell {} — run via ruelle-sim on desktop, or pass --kobo / --detect / --smoke / --version",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_database_keeps_a_usable_error_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        // A directory where the database file should be cannot be opened.
+        std::fs::create_dir(&db).unwrap();
+        let state = open_app_state(&db, 1072, 1448);
+        assert_eq!(state.screen, Screen::Library);
+        assert!(state
+            .status_banner
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Could not open library database")));
+    }
 }
