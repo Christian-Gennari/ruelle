@@ -264,14 +264,7 @@ impl RuelleStore {
                 // Only one may move the damaged file; the other must then use
                 // the new one, not move it away too. A file that vanished while
                 // it was being read is that move in progress.
-                let mut lock_path = path_buf.as_os_str().to_os_string();
-                lock_path.push(".recovery-lock");
-                let lock = std::fs::OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(lock_path)?;
+                let lock = open_recovery_lock(&path_buf)?;
                 lock.lock()?;
                 match Self::open_at(&path_buf) {
                     Ok(store) => Ok(store),
@@ -292,13 +285,15 @@ impl RuelleStore {
                         "database path is not a file",
                     )));
                 }
-                if meta.len() == 0 {
+                // An empty file is a new database that another process is just
+                // creating, unless there is data to bring back.
+                if meta.len() == 0 && has_recoverable_data(path) {
                     return Err(StoreError::Integrity(format!(
                         "{} is an empty database file",
                         path.display()
                     )));
                 }
-                true
+                meta.len() > 0
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
@@ -310,10 +305,9 @@ impl RuelleStore {
                     path.display()
                 )));
             }
-            check_sidecars(path)?;
-        } else if sidecar_path(path, "-wal").exists() || sidecar_path(path, "-shm").exists() {
+        } else if !path.exists() && has_recoverable_data(path) {
             return Err(StoreError::Integrity(format!(
-                "{} has orphaned WAL files",
+                "{} is missing",
                 path.display()
             )));
         }
@@ -378,15 +372,21 @@ impl RuelleStore {
         let Some(path) = self.path.as_deref() else {
             return;
         };
-        if !self.has_user_data().unwrap_or(false) {
+        if !backup_due(path) || !self.has_user_data().unwrap_or(false) || backup_low_space(path) {
+            return;
+        }
+        // The shell and ruelled start together; only one makes the copy.
+        let Ok(lock) = open_recovery_lock(path) else {
+            return;
+        };
+        if lock.try_lock().is_err() || !backup_due(path) {
             return;
         }
         let ok = self
             .conn
             .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
-            .map(|s| s.eq_ignore_ascii_case("ok"))
-            .unwrap_or(false);
-        if !ok || !backup_due(path) || backup_low_space(path) {
+            .is_ok_and(|s| s.eq_ignore_ascii_case("ok"));
+        if !ok {
             return;
         }
         let _ = create_backup(&self.conn, path);
@@ -1330,7 +1330,23 @@ impl RuelleStore {
         let tx = immediate_tx(&self.conn)?;
         upsert_topic_kinds_tx(&tx, kinds)?;
         for (local_id, canonical_id) in remapped_ids {
+            let sent = pushed
+                .iter()
+                .find(|p| p.row.topic_id == *local_id)
+                .map(|p| p.revision);
+            let edited_since: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM topics
+                 WHERE topic_id = ?1 AND dirty = 1 AND revision IS NOT ?2)",
+                params![local_id, sent],
+                |r| r.get(0),
+            )?;
             remap_topic_id_tx(&tx, local_id, canonical_id)?;
+            if edited_since && local_id != canonical_id {
+                tx.execute(
+                    "UPDATE topics SET dirty = 1, revision = revision + 1 WHERE topic_id = ?1",
+                    params![canonical_id],
+                )?;
+            }
         }
         let mut topics_pulled = 0usize;
         for remote_topic in remote_topics {
@@ -2025,93 +2041,37 @@ fn is_recoverable_open_error(err: &StoreError) -> bool {
     is_database_corruption(err) || is_file_missing(err)
 }
 
-fn wal_header_looks_valid(header: &[u8; 12]) -> bool {
-    let magic_ok = &header[0..4] == b"\x37\x7f\x06\x82" || &header[0..4] == b"\x37\x7f\x06\x83";
-    let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-    let page_size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
-    magic_ok
-        && version == 3_007_000
-        && (512..=65_536).contains(&page_size)
-        && page_size.is_power_of_two()
-}
-
-fn check_sidecars(path: &Path) -> Result<()> {
-    use std::io::Read;
-    let wal = sidecar_path(path, "-wal");
-    let shm = sidecar_path(path, "-shm");
-    let wal_exists = wal.is_file();
-    let shm_exists = shm.is_file();
-    if shm_exists && !wal_exists {
-        return Err(StoreError::Integrity(format!(
-            "{} has an orphaned shared-memory file",
-            path.display()
-        )));
-    }
-    if wal_exists {
-        let meta = std::fs::metadata(&wal)?;
-        if meta.len() > 0 {
-            if meta.len() < 12 {
-                return Err(StoreError::Integrity(format!(
-                    "{} has a damaged write-ahead log",
-                    path.display()
-                )));
-            }
-            let mut file = std::fs::File::open(&wal)?;
-            let mut header = [0u8; 12];
-            file.read_exact(&mut header)?;
-            if !wal_header_looks_valid(&header) {
-                return Err(StoreError::Integrity(format!(
-                    "{} has a damaged write-ahead log",
-                    path.display()
-                )));
-            }
-        }
-        if shm_exists {
-            let mut valid = false;
-            for attempt in 0..3 {
-                let meta = std::fs::metadata(&shm)?;
-                if meta.len() >= 48 {
-                    let mut file = std::fs::File::open(&shm)?;
-                    let mut header = [0u8; 4];
-                    if file.read_exact(&mut header).is_ok()
-                        && u32::from_ne_bytes(header) == 3_007_000
-                    {
-                        valid = true;
-                        break;
-                    }
-                }
-                if attempt < 2 {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-            if !valid {
-                return Err(StoreError::Integrity(format!(
-                    "{} has a damaged shared-memory file",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
+fn open_recovery_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(sidecar_path(path, ".recovery-lock"))
 }
 
 fn backup_due(path: &Path) -> bool {
-    for candidate in [backup_path(path), backup_older_path(path)] {
-        let Ok(meta) = std::fs::metadata(&candidate) else {
-            continue;
-        };
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
-        match std::time::SystemTime::now().duration_since(modified) {
-            Ok(elapsed) if elapsed < std::time::Duration::from_secs(24 * 60 * 60) => {
-                return false;
-            }
-            Err(_) => return false,
-            _ => {}
-        }
-    }
-    true
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let Ok(modified) = std::fs::metadata(backup_path(path)).and_then(|m| m.modified()) else {
+        return true;
+    };
+    // The clock of the device can jump, so a backup from the far future counts
+    // as old too.
+    let age = match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age,
+        Err(ahead) => ahead.duration(),
+    };
+    age >= DAY
+}
+
+/// True when a missing or empty database can be rebuilt from a backup or from
+/// a write-ahead log. SQLite itself handles a stale or torn `-wal` / `-shm`
+/// next to a healthy database, so those are no sign of damage.
+fn has_recoverable_data(path: &Path) -> bool {
+    let has_bytes = |p: PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() > 0);
+    has_bytes(backup_path(path))
+        || has_bytes(backup_older_path(path))
+        || has_bytes(sidecar_path(path, "-wal"))
 }
 
 fn backup_low_space(path: &Path) -> bool {
@@ -2552,6 +2512,14 @@ fn patch_salvage_copy_page_count(path: &Path) {
         let _ = file.set_len(pages * page_size);
     }
     let declared = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+    // A file that lost its end gets empty pages in place of the lost ones.
+    // SQLite refuses the whole schema when one table starts past the end, but
+    // an empty page costs only the table it belongs to.
+    if u64::from(declared) > pages && u64::from(declared) <= pages.saturating_mul(64) {
+        let _ = file.set_len(u64::from(declared) * page_size);
+        let _ = file.sync_all();
+        return;
+    }
     if declared != pages as u32 {
         let _ = file.seek(SeekFrom::Start(28));
         let _ = file.write_all(&(pages as u32).to_be_bytes());
@@ -2729,6 +2697,8 @@ fn import_salvaged_tx(tx: &rusqlite::Transaction<'_>, salvage: &SalvagedData) ->
     if !salvage.topic_kinds.is_empty() {
         upsert_topic_kinds_tx(tx, &salvage.topic_kinds)?;
     }
+    // Rows from the backup are whole. A row from the damaged file replaces one
+    // only when it is newer.
     for sb in &salvage.books {
         let existing_updated: Option<String> = tx
             .query_row(
@@ -2739,7 +2709,7 @@ fn import_salvaged_tx(tx: &rusqlite::Transaction<'_>, salvage: &SalvagedData) ->
             .optional()?;
         let use_salvage = existing_updated
             .as_deref()
-            .is_none_or(|existing| sb.book.updated_at.as_str() >= existing);
+            .is_none_or(|existing| sb.book.updated_at.as_str() > existing);
         if use_salvage {
             let mut book = sb.book.clone();
             book.file_path = sb.book.file_path.clone();
@@ -2780,7 +2750,7 @@ fn import_salvaged_tx(tx: &rusqlite::Transaction<'_>, salvage: &SalvagedData) ->
         let existing = get_progress_on(tx, &progress.book_id)?;
         if existing
             .as_ref()
-            .is_some_and(|e| e.updated_at > progress.updated_at)
+            .is_some_and(|e| e.updated_at >= progress.updated_at)
         {
             continue;
         }
@@ -2828,7 +2798,7 @@ fn import_salvaged_tx(tx: &rusqlite::Transaction<'_>, salvage: &SalvagedData) ->
             .optional()?;
         if existing_updated
             .as_deref()
-            .is_some_and(|existing| existing > ann.updated_at.as_str())
+            .is_some_and(|existing| existing >= ann.updated_at.as_str())
         {
             continue;
         }
@@ -2838,6 +2808,13 @@ fn import_salvaged_tx(tx: &rusqlite::Transaction<'_>, salvage: &SalvagedData) ->
             .iter()
             .map(|tid| topic_map.get(tid).cloned().unwrap_or_else(|| tid.clone()))
             .collect();
+        // The link table may be the damaged part, so a missing link is no
+        // proof that the reader removed it.
+        for tid in fetch_topic_ids(tx, &ann.note_id)? {
+            if !incoming.topic_ids.contains(&tid) {
+                incoming.topic_ids.push(tid);
+            }
+        }
         upsert_annotation_tx(tx, &incoming)?;
     }
 

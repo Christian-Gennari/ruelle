@@ -616,6 +616,7 @@ fn apply_daemon_result(
     initial_reindex: &mut InitialReindex,
     usb_pending: &mut bool,
     reload_pending: &mut bool,
+    data_dir: &Path,
 ) -> Option<KoboExit> {
     match kind {
         PendingKind::StartPair => {
@@ -943,12 +944,17 @@ fn apply_daemon_result(
                     .set_status(format!("Could not return to Nickel: {message}"));
                 shell.render(display, RefreshMode::Partial);
             }
-            Err(e) => {
-                shell
-                    .state
-                    .set_status(format!("Could not return to Nickel: {e}"));
-                shell.render(display, RefreshMode::Partial);
-            }
+            // The way back must not depend on a running ruelled: the boot shim
+            // also accepts this marker.
+            Err(e) => match File::create(data_dir.join("revert")).and_then(|f| f.sync_all()) {
+                Ok(()) => return Some(KoboExit::Normal),
+                Err(_) => {
+                    shell
+                        .state
+                        .set_status(format!("Could not return to Nickel: {e}"));
+                    shell.render(display, RefreshMode::Partial);
+                }
+            },
         },
         PendingKind::CancelSync => {
             if let Err(e) = result {
@@ -1341,6 +1347,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                         &mut initial_reindex,
                         &mut usb_pending,
                         &mut reload_pending,
+                        db_path.parent().unwrap_or(Path::new(".")),
                     ) {
                         return Ok(exit);
                     }
@@ -1358,6 +1365,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                         &mut initial_reindex,
                         &mut usb_pending,
                         &mut reload_pending,
+                        db_path.parent().unwrap_or(Path::new(".")),
                     ) {
                         return Ok(exit);
                     }
@@ -1708,6 +1716,9 @@ mod tests {
             let listener = UnixListener::bind(&sock).unwrap();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
+                // Closing with an unread request would reset the connection.
+                let mut line = String::new();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
                 let _ = writeln!(stream, "not json at all");
             });
             let err = send_daemon_ipc_with_timeout(

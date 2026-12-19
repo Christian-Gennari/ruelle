@@ -25,6 +25,9 @@ struct Config {
     profile: DeviceProfile,
     data_dir: PathBuf,
     generate_only: bool,
+    render_epub: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    pages: usize,
 }
 
 fn parse_args(args: &[String]) -> Result<Config, String> {
@@ -32,6 +35,9 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
         profile: DeviceProfile::ClaraBw,
         data_dir: PathBuf::from("target/measure-data"),
         generate_only: false,
+        render_epub: None,
+        out_dir: None,
+        pages: 4,
     };
     let mut i = 0;
     while i < args.len() {
@@ -47,6 +53,24 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                 cfg.data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a value")?);
             }
             "--generate-data" => cfg.generate_only = true,
+            "--render-epub" => {
+                i += 1;
+                cfg.render_epub = Some(PathBuf::from(
+                    args.get(i).ok_or("--render-epub requires a value")?,
+                ));
+            }
+            "--out" => {
+                i += 1;
+                cfg.out_dir = Some(PathBuf::from(args.get(i).ok_or("--out requires a value")?));
+            }
+            "--pages" => {
+                i += 1;
+                cfg.pages = args
+                    .get(i)
+                    .ok_or("--pages requires a value")?
+                    .parse()
+                    .map_err(|_| "--pages must be a number")?;
+            }
             other => return Err(format!("unknown measure argument '{other}'")),
         }
         i += 1;
@@ -56,6 +80,13 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args)?;
+    if let Some(epub) = cfg.render_epub.as_ref() {
+        let out = cfg
+            .out_dir
+            .as_ref()
+            .ok_or("--render-epub needs --out <dir>")?;
+        return render_epub_pages(&cfg.profile, epub, out, cfg.pages);
+    }
     fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| format!("create {}: {e}", cfg.data_dir.display()))?;
     let data_dir = fs::canonicalize(&cfg.data_dir).map_err(|e| e.to_string())?;
@@ -649,6 +680,66 @@ fn generate_dataset(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn render_epub_pages(
+    profile: &DeviceProfile,
+    epub: &Path,
+    out_dir: &Path,
+    pages: usize,
+) -> Result<(), String> {
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let db = out_dir.join(".render.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(out_dir.join(format!(".render.db{suffix}")));
+    }
+    let size = fs::metadata(epub).map_err(|e| e.to_string())?.len();
+    let path = fs::canonicalize(epub).map_err(|e| e.to_string())?;
+    {
+        let store = RuelleStore::open(&db).map_err(|e| e.to_string())?;
+        store
+            .upsert_book(&StoredBook {
+                work_id: None,
+                has_file: true,
+                id: "fixture".into(),
+                title: "Fixture".into(),
+                author: "Author".into(),
+                format: "epub".into(),
+                file_path: Some(path.to_string_lossy().into_owned()),
+                file_sha256: "fixture".into(),
+                file_size: size,
+                cover_sha256: None,
+                shelf_tags: vec![],
+                reading_status: "reading".into(),
+                updated_at: "2026-12-19T12:00:00Z".into(),
+                deleted: false,
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let spec = profile.spec();
+    let state = AppState::open(&db, spec.width, spec.height).map_err(|e| e.to_string())?;
+    let fonts = FontPack::load_default()?;
+    let mut shell = Shell::new(state, fonts);
+    let mut display = crate::SimDisplay::new(*profile);
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    let total = shell
+        .state
+        .active_book()
+        .map(|b| b.total_pages)
+        .unwrap_or(1);
+    for p in 0..pages.min(total) {
+        if p > 0 {
+            shell.apply_action(Action::NextPage, &mut display);
+        }
+        display.save_png(&out_dir.join(format!("page-{:02}.png", p + 1)))?;
+    }
+    println!(
+        "rendered {} of {} pages to {}",
+        pages.min(total),
+        total,
+        out_dir.display()
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Benchmark run
 // ---------------------------------------------------------------------------
@@ -835,6 +926,14 @@ fn measure(profile: &DeviceProfile, data_dir: &Path) -> Result<(), String> {
     rows.timed("close_reader_menu", || {
         shell.apply_action(Action::ToggleReaderOverlay, &mut display);
     });
+    rows.timed("jump_by_contents", || {
+        shell.apply_action(Action::JumpToChapter(30), &mut display);
+    });
+    rows.timed("search_large_book", || {
+        shell.apply_action(Action::OpenBookSearch, &mut display);
+        shell.apply_action(Action::KeyChar('a'), &mut display);
+    });
+    shell.apply_action(Action::CloseBookSearch, &mut display);
 
     // Margin note composer: type one letter.
     let hl_idx = shell

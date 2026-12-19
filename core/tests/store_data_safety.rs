@@ -670,6 +670,23 @@ fn backup_is_rotated_kept_at_two_and_restores_a_zeroed_database() {
     assert!(newest.is_file() && older.is_file());
     assert!(!dir.path().join("ruelle.db.backup.2").exists());
 
+    // A backup from the far future (the clock jumped back) is out of date too.
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(90 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&newest)
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    drop(RuelleStore::open(&db).unwrap());
+    assert!(std::fs::metadata(&newest).unwrap().modified().unwrap() < future);
+
+    // A missing database comes back from the backup.
+    std::fs::remove_file(&db).unwrap();
+    let recovered = RuelleStore::open(&db).unwrap();
+    assert!(recovered.get_annotation(&note_id).unwrap().is_some());
+    drop(recovered);
+
     // Zeroing the database restores the newest backup and clears cursors.
     std::fs::write(&db, b"").unwrap();
     let recovered = RuelleStore::open(&db).expect("zeroed database recovers from backup");
@@ -750,15 +767,14 @@ fn truncated_database_recovers_readable_rows_and_keeps_the_damaged_copy() {
 }
 
 #[test]
-fn zero_bytes_without_backup_keeps_the_empty_damaged_file_and_opens_fresh() {
+fn zero_bytes_without_backup_is_a_new_database() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("ruelle.db");
     std::fs::write(&db, b"").unwrap();
     let store = RuelleStore::open(&db).expect("zero-byte database opens fresh");
     assert!(store.list_books().unwrap().is_empty());
-    let kept = dir.path().join("ruelle.db.corrupt");
-    assert!(kept.is_file(), "the zero-byte damaged file is kept");
-    assert_eq!(std::fs::metadata(&kept).unwrap().len(), 0);
+    // The other process may just be creating the file, so it must stay.
+    assert!(!dir.path().join("ruelle.db.corrupt").exists());
     store.set_kv("fresh", "1").unwrap();
     assert_eq!(
         RuelleStore::open(&db)
@@ -771,7 +787,7 @@ fn zero_bytes_without_backup_keeps_the_empty_damaged_file_and_opens_fresh() {
 }
 
 #[test]
-fn damaged_and_orphaned_wal_sidecars_are_recovered_without_losing_main_rows() {
+fn stale_wal_sidecars_do_not_condemn_a_healthy_database() {
     let dir = tempfile::tempdir().unwrap();
     let seed_db = dir.path().join("seed.db");
     {
@@ -781,32 +797,23 @@ fn damaged_and_orphaned_wal_sidecars_are_recovered_without_losing_main_rows() {
     }
     let seed = std::fs::read(&seed_db).unwrap();
 
-    // A garbage -wal is quarantined, and the main rows are salvaged.
+    // SQLite ignores a garbage -wal; the main rows stay in place.
     let wal_db = dir.path().join("wal.db");
     std::fs::write(&wal_db, &seed).unwrap();
     let garbage = b"not a sqlite wal file at all".to_vec();
     std::fs::write(dir.path().join("wal.db-wal"), &garbage).unwrap();
     let store = RuelleStore::open(&wal_db).unwrap();
     assert_eq!(store.get_annotation("n1").unwrap().map(|a| a.content), None);
-    // The salvaged database still carries the seeded annotation, with its
-    // generated id rather than "n1".
     assert_eq!(store.list_annotations_for_book("b1").unwrap().len(), 1);
-    assert_eq!(
-        std::fs::read(dir.path().join("wal.db.corrupt-wal")).unwrap(),
-        garbage
-    );
-    assert!(cursor_values(&store).iter().all(Option::is_none));
+    assert!(!dir.path().join("wal.db.corrupt").exists());
 
-    // An orphaned -shm (no -wal) is quarantined and the main rows survive.
+    // An orphaned -shm (no -wal) is rebuilt and the main rows survive.
     let shm_db = dir.path().join("shm.db");
     std::fs::write(&shm_db, &seed).unwrap();
     std::fs::write(dir.path().join("shm.db-shm"), b"junk shm").unwrap();
     let store = RuelleStore::open(&shm_db).unwrap();
     assert_eq!(store.list_annotations_for_book("b1").unwrap().len(), 1);
-    assert_eq!(
-        std::fs::read(dir.path().join("shm.db.corrupt-shm")).unwrap(),
-        b"junk shm"
-    );
+    assert!(!dir.path().join("shm.db.corrupt").exists());
 
     // A valid WAL with its -shm missing is rebuilt by SQLite, keeping the
     // committed rows that live only in the WAL.
@@ -845,11 +852,7 @@ fn damaged_and_orphaned_wal_sidecars_are_recovered_without_losing_main_rows() {
         .expect("WAL row survives damaged -shm");
     assert_eq!(ann2.content, "in wal");
     assert!(recovered.get_book("b-live").unwrap().is_some());
-    assert_eq!(
-        std::fs::read(bad_shm_dir.path().join("live.db.corrupt-shm")).unwrap(),
-        b"bad shared memory"
-    );
-    assert!(cursor_values(&recovered).iter().all(Option::is_none));
+    assert!(!bad_shm_dir.path().join("live.db.corrupt").exists());
     drop(live);
 }
 
@@ -915,4 +918,65 @@ fn writes_survive_another_connection_holding_the_write_lock_for_seconds() {
         normalize_topic_name("typed while locked")
     );
     assert_eq!(saved.source_anchor_kind, SourceAnchorKind::EpubCfi);
+}
+
+#[test]
+fn a_topic_edited_while_sync_renames_its_id_stays_dirty() {
+    let store = RuelleStore::open_in_memory().unwrap();
+    let topic = store.ensure_topic("Solitude", None, None).unwrap();
+    let sent = store.dirty_topics_versions().unwrap();
+    let mut edited = topic.clone();
+    edited.description = Some("edited during sync".into());
+    edited.dirty = true;
+    store.upsert_topic(&edited).unwrap();
+    let remap = [(topic.topic_id.clone(), "canonical".to_string())];
+    store
+        .apply_topics_sync(&sent, &[], &remap, &[], "c1", None)
+        .unwrap();
+    let dirty = store.dirty_topics_versions().unwrap();
+    assert_eq!(dirty.len(), 1);
+    assert_eq!(dirty[0].row.topic_id, "canonical");
+    assert_eq!(
+        dirty[0].row.description.as_deref(),
+        Some("edited during sync")
+    );
+
+    store
+        .apply_topics_sync(&dirty, &[], &[], &[], "c2", None)
+        .unwrap();
+    assert!(store.dirty_topics().unwrap().is_empty());
+}
+
+#[test]
+fn recovery_keeps_topic_links_that_only_the_backup_still_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ruelle.db");
+    let (note_id, topic) = {
+        let store = RuelleStore::open(&db).unwrap();
+        seed_data(&store)
+    };
+    drop(RuelleStore::open(&db).unwrap());
+    {
+        // The damaged file lost its link table, and one note is newer there.
+        let store = RuelleStore::open(&db).unwrap();
+        store
+            .update_annotation_note(&note_id, "newer note")
+            .unwrap();
+        drop(store);
+        let conn = ruelle_core::store::sqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DELETE FROM annotation_topics; PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let len = std::fs::metadata(&db).unwrap().len();
+    std::fs::File::options()
+        .write(true)
+        .open(&db)
+        .unwrap()
+        .set_len(len - 4096)
+        .unwrap();
+    let store = RuelleStore::open(&db).unwrap();
+    assert!(dir.path().join("ruelle.db.corrupt").is_file());
+    let note = store.get_annotation(&note_id).unwrap().unwrap();
+    assert_eq!(note.content, "newer note");
+    assert_eq!(note.topic_ids, [topic.topic_id]);
 }

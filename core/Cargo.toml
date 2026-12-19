@@ -19,6 +19,7 @@ unicode-normalization = { workspace = true }
 libc = { workspace = true }
 hayro = "0.10"
 zune-jpeg = "0.5"
+hypher = { version = "0.1.8", default-features = false, features = ["alloc", "english", "german", "french", "swedish", "greek"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
