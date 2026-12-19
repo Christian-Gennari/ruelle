@@ -696,9 +696,10 @@ impl AppState {
             .collect();
 
         let stored_books = store.list_books()?;
+        let mut progress = store.list_progress()?;
         let mut books = Vec::new();
         for sb in stored_books {
-            let prog = store.get_progress(&sb.id)?;
+            let prog = progress.remove(&sb.id);
             books.push(lazy_book(sb, prog, viewport_w, viewport_h, &typography));
         }
 
@@ -1414,15 +1415,17 @@ impl AppState {
             .collect();
 
         let stored_books = self.store.list_books()?;
+        let mut progress = self.store.list_progress()?;
         let mut books = Vec::new();
+        let scaled = self.scaled_typography();
         for sb in stored_books {
-            let prog = self.store.get_progress(&sb.id)?;
+            let prog = progress.remove(&sb.id);
             books.push(lazy_book(
                 sb,
                 prog,
                 self.viewport_w,
                 self.viewport_h,
-                &self.scaled_typography(),
+                &scaled,
             ));
         }
         self.books = books;
