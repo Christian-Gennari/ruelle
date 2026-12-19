@@ -108,6 +108,13 @@ fn main() -> Result<(), String> {
         data_dir,
         books_dir,
     };
+    // Finish or undo an interrupted in-app update before any binary or store
+    // is used.
+    if let Err(e) =
+        ruelled::update::recover_interrupted_update(&paths.data_dir, std::path::Path::new("/etc"))
+    {
+        eprintln!("ruelled: update recovery failed: {e}");
+    }
     let store = RuelleStore::open(paths.db_path()).map_err(|e| e.to_string())?;
     let client = Arc::new(SyncClient::new(paths.clone()));
 

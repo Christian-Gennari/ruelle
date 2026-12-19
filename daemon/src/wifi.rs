@@ -138,7 +138,13 @@ impl RadioGate for KoboWifiGate {
             .into_iter()
             .map(|n| n.ssid)
             .collect();
-        let out = self.invoke_output("scan", &[])?;
+        let out = match self.invoke_output("scan", &[]) {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = self.power_off();
+                return Err(e);
+            }
+        };
         self.active = false;
         let mut nets = Vec::new();
         for line in out.lines() {
@@ -244,6 +250,31 @@ mod tests {
         let mut gate = KoboWifiGate::new(&script);
         let err = gate.power_on().unwrap_err();
         assert!(err.contains("no dhcp lease"));
+        assert!(!gate.is_active());
+    }
+
+    #[test]
+    fn a_failed_scan_still_powers_the_radio_off() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("wifi.log");
+        let script = dir.path().join("wifi-ctl.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$1\" >> \"{}\"\n[ \"$1\" = scan ] && exit 1\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut gate = KoboWifiGate::new(&script);
+        assert!(gate.scan_networks().is_err());
+        let lines: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines, vec!["saved", "scan", "off"]);
         assert!(!gate.is_active());
     }
 
