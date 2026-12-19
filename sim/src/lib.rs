@@ -602,6 +602,8 @@ mod tests {
                         reading_status: "reading".into(),
                         updated_at: format!("2026-12-09T00:{:02}:00Z", i % 60),
                         deleted: false,
+                        work_id: None,
+                        has_file: true,
                     })
                     .unwrap();
             }

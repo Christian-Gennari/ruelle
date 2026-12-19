@@ -192,6 +192,15 @@ fn query_abs_max(file: &File, axis: u16) -> Option<u32> {
     }
 }
 
+/// The highest raw `(x, y)` of a touchscreen; `None` for other input devices.
+pub fn touch_range(file: &File) -> Option<(u32, u32)> {
+    let axis = |mt, single| query_abs_max(file, mt).or_else(|| query_abs_max(file, single));
+    Some((
+        axis(ABS_MT_POSITION_X, ABS_X)?,
+        axis(ABS_MT_POSITION_Y, ABS_Y)?,
+    ))
+}
+
 /// Non-blocking reader multiplexing all `/dev/input/event*` devices on Kobo.
 pub struct KoboInput {
     devices: Vec<File>,
@@ -212,11 +221,7 @@ impl KoboInput {
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&path)
             {
-                let mt_x =
-                    query_abs_max(&file, ABS_MT_POSITION_X).or_else(|| query_abs_max(&file, ABS_X));
-                let mt_y =
-                    query_abs_max(&file, ABS_MT_POSITION_Y).or_else(|| query_abs_max(&file, ABS_Y));
-                if let (Some(mx), Some(my)) = (mt_x, mt_y) {
+                if let Some((mx, my)) = touch_range(&file) {
                     eprintln!(
                         "ruelle-input: calibrated touch from {path} raw_max={mx}x{my} (swap_xy={}, mirror_x={}, mirror_y={})",
                         transform.swap_xy, transform.mirror_x, transform.mirror_y
@@ -271,6 +276,24 @@ impl KoboInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmapped_points_map_back_to_the_same_pixel() {
+        for bits in 0..8 {
+            let t = TouchTransform {
+                swap_xy: bits & 1 != 0,
+                mirror_x: bits & 2 != 0,
+                mirror_y: bits & 4 != 0,
+                raw_max_x: 1447,
+                raw_max_y: 1447,
+            };
+            for (x, y) in [(0, 0), (797, 62), (536, 724), (1071, 1447)] {
+                let (rx, ry) = t.unmap_point(x, y, 1072, 1448);
+                let (mx, my) = t.map_point(rx, ry, 1072, 1448, false);
+                assert!((mx - x).abs() <= 1 && (my - y).abs() <= 1, "{t:?} {x},{y}");
+            }
+        }
+    }
 
     #[test]
     fn decodes_multitouch_tap_buttons_flip_and_hall_cover() {

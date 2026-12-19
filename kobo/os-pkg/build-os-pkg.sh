@@ -30,7 +30,7 @@ done
 
 # 2. Boot takeover, Wi-Fi gating, USB handoff, and uninstall scripts
 cp "$ROOT_DIR/kobo/os-pkg/99-ruelle-os.rules" "$STAGE_DIR/etc/udev/rules.d/99-ruelle-os.rules"
-for s in install-hook.sh ruelle-boot.sh wifi-ctl.sh usb-gadget.sh uninstall.sh; do
+for s in install-hook.sh ruelle-boot.sh boot-count.sh wifi-ctl.sh usb-gadget.sh uninstall.sh; do
   cp "$ROOT_DIR/kobo/os-pkg/scripts/$s" "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts/$s"
   chmod 0755 "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts/$s"
 done

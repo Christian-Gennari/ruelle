@@ -2,6 +2,7 @@
 //! core. Decoupled from framebuffer / hardware drivers so every flow runs
 //! identically in the Simulated E-Ink Backend and on real Kobo devices.
 
+mod pdf_text;
 pub mod reader;
 pub mod store;
 
@@ -14,6 +15,7 @@ use ruelle_protocol::{
     extract_wikilink_topics, normalize_topic_name, HighlightColour, NoteKind, SourceAnchorKind,
     TopicKindDto, WifiNetworkDto,
 };
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use store::{
@@ -62,6 +64,30 @@ pub enum WifiEditField {
     None,
     Ssid,
     Password,
+}
+
+/// Tab the reader's bottom Display sheet opens on; remembers the last used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayTab {
+    #[default]
+    Text,
+    Light,
+}
+
+impl DisplayTab {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "light" => Self::Light,
+            _ => Self::Text,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -203,6 +229,10 @@ pub enum NotesFilter {
 #[derive(Debug, Clone)]
 pub struct Book {
     pub id: String,
+    /// Shared by all editions of one work; `None` means the book is its own work.
+    pub work_id: Option<String>,
+    /// False for a book Ruelle cannot open (for example a paper book).
+    pub has_file: bool,
     pub title: String,
     pub author: String,
     pub format: BookFormat,
@@ -283,6 +313,8 @@ fn lazy_book(
     let mut book = Book {
         document: Arc::new(placeholder_document(&sb.title, &sb.author, downloaded)),
         id: sb.id,
+        work_id: sb.work_id,
+        has_file: sb.has_file,
         title: sb.title,
         author: sb.author,
         format: if sb.format == "pdf" {
@@ -409,7 +441,17 @@ impl Book {
         };
         let last = self.total_pages.saturating_sub(1);
         let by_percent = (prog.percent as usize * last) / 100;
-        let page = if let Some(i) = self.pages.iter().position(|p| p.locator == prog.locator) {
+        let same_layout = prog.total_pages == self.total_pages
+            && prog.page_index < self.pages.len()
+            && self
+                .pages
+                .get(prog.page_index)
+                .is_some_and(|p| p.locator == prog.locator);
+        let page = if same_layout {
+            // The layout did not change, so the page index is exact even
+            // when several pages share a paragraph-level locator.
+            prog.page_index
+        } else if let Some(i) = self.pages.iter().position(|p| p.locator == prog.locator) {
             i
         } else if prog.total_pages == self.total_pages && prog.total_pages > 1 {
             prog.page_index
@@ -438,6 +480,49 @@ impl Book {
         if let Some(p) = self.pages.get(self.current_page) {
             self.chapter_title = p.chapter_title.clone();
         }
+    }
+
+    /// Restore an old saved position after the page frame changed (the
+    /// running head and footer moved to full-screen text). Re-paginate the
+    /// old frame, find the first words of the old page, and land on the new
+    /// page that holds those words instead of trusting the old page number.
+    pub fn place_at_legacy_progress(
+        &mut self,
+        prog: &StoredProgress,
+        old_pages: &[RenderedPage],
+    ) -> bool {
+        if old_pages.is_empty() || self.pages.is_empty() {
+            return false;
+        }
+        let old_idx = prog.page_index.min(old_pages.len() - 1);
+        let old = &old_pages[old_idx];
+        let Some(first) = old.paragraphs.first() else {
+            return false;
+        };
+        let (chapter, paragraph, start_char) =
+            (old.chapter_index, first.paragraph_index, first.start_char);
+        let mut found = None;
+        for (i, page) in self.pages.iter().enumerate() {
+            if page.chapter_index != chapter {
+                continue;
+            }
+            for pp in &page.paragraphs {
+                if pp.paragraph_index == paragraph && pp.start_char <= start_char {
+                    found = Some(i);
+                }
+            }
+        }
+        let Some(page) = found else {
+            return false;
+        };
+        self.current_page = page.min(self.total_pages.saturating_sub(1));
+        if let Some(p) = self.pages.get(self.current_page) {
+            self.chapter_title = p.chapter_title.clone();
+        }
+        if self.total_pages > 1 {
+            self.percent = ((self.current_page * 100) / (self.total_pages - 1)).min(100) as u8;
+        }
+        true
     }
 
     pub fn active_page(&self) -> Option<&RenderedPage> {
@@ -600,11 +685,17 @@ pub struct Highlight {
     pub synced: bool,
 }
 
+/// `sync_kv` key holding the remembered edition choice per work (JSON map).
+const EDITION_CHOICES_KEY: &str = "edition_choices";
+
 pub struct AppState {
     pub store: RuelleStore,
     pub screen: Screen,
     pub library_filter: LibraryFilter,
     pub library_sort: LibrarySort,
+    /// Explicit edition choice per work (work key -> book id), so the library
+    /// remembers which edition the reader picked.
+    pub edition_choices: HashMap<String, String>,
     pub library_search_open: bool,
     pub library_search_query: String,
     pub library_search_keyboard_open: bool,
@@ -640,6 +731,11 @@ pub struct AppState {
     pub goto_page_open: bool,
     pub goto_page_draft: String,
     pub typography: TypographySettings,
+    /// Last Display sheet tab used (Text or Light).
+    pub display_tab: DisplayTab,
+    /// Saved settings came from the release with running head/footer
+    /// (`page_chrome`), so old reading positions are re-anchored by text.
+    pub legacy_page_chrome: bool,
 
     // Book search (#75)
     pub book_search_query: String,
@@ -712,10 +808,24 @@ impl AppState {
     }
 
     pub fn from_store(store: RuelleStore, viewport_w: u32, viewport_h: u32) -> store::Result<Self> {
-        let typography = store
-            .get_kv("typography")?
-            .and_then(|json| serde_json::from_str::<TypographySettings>(&json).ok())
+        let typography_raw = store.get_kv("typography")?;
+        let legacy_page_chrome = typography_raw.as_deref().is_some_and(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|v| v.get("page_chrome").and_then(|b| b.as_bool()))
+                == Some(true)
+        });
+        let typography = typography_raw
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<TypographySettings>(json).ok())
             .unwrap_or_default();
+        if legacy_page_chrome {
+            // Rewrite the saved settings in the new shape so the migration
+            // runs only once.
+            if let Ok(json) = serde_json::to_string(&typography) {
+                let _ = store.set_kv("typography", &json);
+            }
+        }
         let topic_kinds = store.list_topic_kinds()?;
         let stored_topics = store.list_topics(None)?;
         let topics: Vec<Topic> = stored_topics
@@ -804,6 +914,15 @@ impl AppState {
             .as_deref()
             .map(DownloadPolicy::from_name)
             .unwrap_or_default();
+        let edition_choices = store
+            .get_kv(EDITION_CHOICES_KEY)?
+            .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+            .unwrap_or_default();
+        let display_tab = store
+            .get_kv("display_tab")?
+            .as_deref()
+            .map(DisplayTab::from_name)
+            .unwrap_or_default();
 
         let screen = if books.is_empty() && !nostos_connected {
             Screen::FirstRun
@@ -816,6 +935,7 @@ impl AppState {
             screen,
             library_filter: LibraryFilter::All,
             library_sort,
+            edition_choices,
             library_search_open: false,
             library_search_query: String::new(),
             library_search_keyboard_open: true,
@@ -844,6 +964,8 @@ impl AppState {
             goto_page_open: false,
             goto_page_draft: String::new(),
             typography,
+            display_tab,
+            legacy_page_chrome,
             book_search_query: String::new(),
             book_search_results: BookSearchResults::default(),
             book_search_page: 0,
@@ -1050,6 +1172,8 @@ impl AppState {
                     reading_status: status.into(),
                     updated_at: opened_at.into(),
                     deleted: false,
+                    work_id: None,
+                    has_file: true,
                 })
                 .expect("seed book");
             store
@@ -1070,6 +1194,8 @@ impl AppState {
 
             let mut b = Book {
                 id: id.into(),
+                work_id: None,
+                has_file: true,
                 title: doc.title.clone(),
                 author: doc.author.clone(),
                 format: BookFormat::Epub,
@@ -1205,6 +1331,7 @@ impl AppState {
             screen: Screen::FirstRun,
             library_filter: LibraryFilter::All,
             library_sort: LibrarySort::Recent,
+            edition_choices: HashMap::new(),
             library_search_open: false,
             library_search_query: String::new(),
             library_search_keyboard_open: true,
@@ -1233,6 +1360,8 @@ impl AppState {
             goto_page_open: false,
             goto_page_draft: String::new(),
             typography: typo,
+            display_tab: DisplayTab::Text,
+            legacy_page_chrome: false,
             book_search_query: String::new(),
             book_search_results: BookSearchResults::default(),
             book_search_page: 0,
@@ -1314,11 +1443,15 @@ impl AppState {
             reading_status: "unread".into(),
             updated_at: now.clone(),
             deleted: false,
+            work_id: None,
+            has_file: true,
         };
         self.store.upsert_book(&stored).map_err(|e| e.to_string())?;
 
         let book = Book {
             id,
+            work_id: None,
+            has_file: true,
             title: doc.title.clone(),
             author: doc.author.clone(),
             format: doc.format,
@@ -1545,6 +1678,11 @@ impl AppState {
             .as_deref()
             .map(DownloadPolicy::from_name)
             .unwrap_or_default();
+        self.edition_choices = self
+            .store
+            .get_kv(EDITION_CHOICES_KEY)?
+            .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+            .unwrap_or_default();
         self.storage_selected_book_ids
             .retain(|id| self.books.iter().any(|b| &b.id == id && b.is_downloaded()));
 
@@ -1667,9 +1805,54 @@ impl AppState {
         book.loaded = true;
         book.current_page = 0;
         self.repaginate_book(idx);
+        let prog = self.books[idx].saved_progress.clone();
+        let legacy_pages = if self.legacy_page_chrome
+            && prog.as_ref().is_some_and(|p| p.total_pages > 1)
+        {
+            let scaled = self.scaled_typography();
+            let frame =
+                legacy_chrome_page_frame(self.viewport_h, self.viewport_dpi, scaled.font_size_px);
+            let doc = self.books[idx].document.clone();
+            let layout = self
+                .line_measure
+                .as_deref()
+                .map(|measure| Layout { measure, frame });
+            Some(Paginator::paginate_with(
+                &doc,
+                self.viewport_w,
+                self.viewport_h,
+                &scaled,
+                layout,
+            ))
+        } else {
+            None
+        };
         let book = &mut self.books[idx];
-        let prog = book.saved_progress.clone();
-        book.place_at_saved_progress(prog.as_ref());
+        let migrated = match (prog.as_ref(), legacy_pages.as_ref()) {
+            (Some(saved), Some(old_pages)) => book.place_at_legacy_progress(saved, old_pages),
+            _ => false,
+        };
+        if !migrated {
+            book.place_at_saved_progress(prog.as_ref());
+        } else if let (Some(saved), Some(page)) = (prog.as_ref(), book.active_page()) {
+            // Keep the new pagination on disk so the next launch does not
+            // migrate the same old position twice.
+            let now = Utc::now().to_rfc3339();
+            let _ = self.store.save_progress(&StoredProgress {
+                book_id: book.id.clone(),
+                locator: page.locator.clone(),
+                chapter_index: page.chapter_index,
+                page_index: book.current_page,
+                total_pages: book.total_pages,
+                percent: book.percent,
+                updated_at: now,
+                remote_locator: saved.remote_locator.clone(),
+                remote_percent: saved.remote_percent,
+                remote_updated_at: saved.remote_updated_at.clone(),
+                dirty: true,
+            });
+        }
+        let book = &mut self.books[idx];
         let book_id = book.id.clone();
         let loaded_book = self.books.get(idx);
         // Highlights could only be placed on paragraphs once the text exists.
@@ -1993,17 +2176,233 @@ impl AppState {
         self.library_page = 0;
     }
 
-    pub fn filtered_books(&self) -> Vec<(usize, &Book)> {
-        let needle = reader::fold_for_search(self.library_search_query.trim());
-        let mut list: Vec<(usize, &Book)> = self
-            .books
+    /// Whether an edition can appear in the library (a paper book with no
+    /// local file stays in the store only for its notes).
+    fn edition_visible(book: &Book) -> bool {
+        book.has_file || book.file_path.is_some()
+    }
+
+    fn nonempty_work_id(book: &Book) -> Option<&str> {
+        book.work_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+    }
+
+    fn edition_work_key(book: &Book) -> String {
+        match Self::nonempty_work_id(book) {
+            Some(work) => format!("w:{work}"),
+            None => format!("b:{}", book.id),
+        }
+    }
+
+    #[inline]
+    fn edition_format_rank(book: &Book) -> u8 {
+        match book.format {
+            BookFormat::Epub => 0,
+            BookFormat::Pdf => 1,
+        }
+    }
+
+    /// Group every stored book by work. Books without `work_id` are each
+    /// their own work. Hidden paper-only editions stay in their work group
+    /// so their notes still count for the shown entry.
+    fn work_groups(&self) -> Vec<Vec<usize>> {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut by_work: HashMap<&str, usize> = HashMap::new();
+        for (idx, book) in self.books.iter().enumerate() {
+            match Self::nonempty_work_id(book) {
+                Some(work) => {
+                    if let Some(&group) = by_work.get(work) {
+                        groups[group].push(idx);
+                    } else {
+                        by_work.insert(work, groups.len());
+                        groups.push(vec![idx]);
+                    }
+                }
+                None => groups.push(vec![idx]),
+            }
+        }
+        groups
+    }
+
+    fn work_group_for_index(&self, idx: usize) -> Vec<usize> {
+        let Some(book) = self.books.get(idx) else {
+            return Vec::new();
+        };
+        let Some(work) = Self::nonempty_work_id(book) else {
+            return vec![idx];
+        };
+        self.books
             .iter()
             .enumerate()
+            .filter(|(_, b)| Self::nonempty_work_id(b) == Some(work))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn preferred_edition_index(&self, group: &[usize]) -> Option<usize> {
+        let visible: Vec<usize> = group
+            .iter()
+            .copied()
+            .filter(|&i| self.books.get(i).is_some_and(Self::edition_visible))
+            .collect();
+        if visible.is_empty() {
+            return None;
+        }
+        let key = visible
+            .first()
+            .and_then(|&i| self.books.get(i))
+            .map(Self::edition_work_key)?;
+        if let Some(chosen) = self.edition_choices.get(&key) {
+            if let Some(&idx) = visible.iter().find(|&&i| self.books[i].id == *chosen) {
+                return Some(idx);
+            }
+        }
+        let local: Vec<usize> = visible
+            .iter()
+            .copied()
+            .filter(|&i| self.books[i].file_path.is_some())
+            .collect();
+        if !local.is_empty() {
+            // Most recently opened local edition; EPUB before PDF on ties.
+            return local.into_iter().min_by(|&a, &b| {
+                self.books[b]
+                    .last_opened_at
+                    .cmp(&self.books[a].last_opened_at)
+                    .then_with(|| {
+                        Self::edition_format_rank(&self.books[a])
+                            .cmp(&Self::edition_format_rank(&self.books[b]))
+                    })
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        // No local file: EPUB before PDF.
+        visible.into_iter().min_by(|&a, &b| {
+            Self::edition_format_rank(&self.books[a])
+                .cmp(&Self::edition_format_rank(&self.books[b]))
+                .then_with(|| a.cmp(&b))
+        })
+    }
+
+    /// One library entry per work, shown as its preferred edition. Books
+    /// with `has_file = false` and no local file stay out of the shelf.
+    pub fn library_entries(&self) -> Vec<(usize, &Book)> {
+        self.work_groups()
+            .into_iter()
+            .filter_map(|group| {
+                self.preferred_edition_index(&group)
+                    .map(|idx| (idx, &self.books[idx]))
+            })
+            .collect()
+    }
+
+    /// Visible editions of the work containing `book_id`, ordered EPUB then PDF.
+    pub fn editions_for_book(&self, book_id: &str) -> Vec<usize> {
+        let Some(start) = self.books.iter().position(|b| b.id == book_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<usize> = self
+            .work_group_for_index(start)
+            .into_iter()
+            .filter(|&i| Self::edition_visible(&self.books[i]))
+            .collect();
+        out.sort_by(|&a, &b| {
+            Self::edition_format_rank(&self.books[a])
+                .cmp(&Self::edition_format_rank(&self.books[b]))
+                .then_with(|| self.books[a].id.cmp(&self.books[b].id))
+        });
+        out
+    }
+
+    /// The edition currently shown for the work that contains `book_id`.
+    pub fn preferred_edition_of_book(&self, book_id: &str) -> Option<usize> {
+        let idx = self.books.iter().position(|b| b.id == book_id)?;
+        let group = self.work_group_for_index(idx);
+        self.preferred_edition_index(&group)
+    }
+
+    /// Remember an edition chosen by the reader for its work.
+    pub fn select_edition(&mut self, book_id: &str) -> bool {
+        let Some(book) = self
+            .books
+            .iter()
+            .find(|b| b.id == book_id && Self::edition_visible(b))
+        else {
+            return false;
+        };
+        let key = Self::edition_work_key(book);
+        let chosen = book.id.clone();
+        self.edition_choices.insert(key, chosen);
+        if let Ok(json) = serde_json::to_string(&self.edition_choices) {
+            let _ = self.store.set_kv(EDITION_CHOICES_KEY, &json);
+        }
+        true
+    }
+
+    /// Highlights on any edition of the work represented by `book_idx`.
+    pub fn highlights_for_entry(&self, book_idx: usize) -> usize {
+        let Some(book) = self.books.get(book_idx) else {
+            return 0;
+        };
+        let Some(work) = Self::nonempty_work_id(book) else {
+            return self.highlights_for_book(&book.id);
+        };
+        self.highlights
+            .iter()
+            .filter(|h| {
+                self.books
+                    .iter()
+                    .any(|b| b.id == h.book_id && Self::nonempty_work_id(b) == Some(work))
+            })
+            .count()
+    }
+
+    /// The library entry shown in "Continue reading" (one per work).
+    pub fn continue_reading_book(&self) -> Option<usize> {
+        let entries = self.library_entries();
+        if self.active_book_index < self.books.len() {
+            let active_work = self.work_group_for_index(self.active_book_index);
+            if let Some(&(idx, book)) = entries.iter().find(|(idx, _)| active_work.contains(idx)) {
+                if book.percent > 0 && book.percent < 100 {
+                    return Some(idx);
+                }
+            }
+        }
+        entries
+            .into_iter()
+            .find(|(_, book)| book.percent > 0 && book.percent < 100)
+            .map(|(idx, _)| idx)
+    }
+
+    pub fn filtered_books(&self) -> Vec<(usize, &Book)> {
+        let needle = reader::fold_for_search(self.library_search_query.trim());
+        let highlight_counts: Option<HashMap<String, usize>> =
+            (self.library_filter == LibraryFilter::Highlights).then(|| {
+                let by_id: HashMap<&str, String> = self
+                    .books
+                    .iter()
+                    .map(|b| (b.id.as_str(), Self::edition_work_key(b)))
+                    .collect();
+                let mut counts = HashMap::new();
+                for h in &self.highlights {
+                    if let Some(key) = by_id.get(h.book_id.as_str()) {
+                        *counts.entry(key.clone()).or_insert(0) += 1;
+                    }
+                }
+                counts
+            });
+        let mut list: Vec<(usize, &Book)> = self
+            .library_entries()
+            .into_iter()
             .filter(|(_, b)| match self.library_filter {
                 LibraryFilter::All => true,
                 LibraryFilter::Reading => b.percent > 0 && b.percent < 100,
                 LibraryFilter::Unread => b.percent == 0,
-                LibraryFilter::Highlights => self.highlights_for_book(&b.id) > 0,
+                LibraryFilter::Highlights => highlight_counts
+                    .as_ref()
+                    .and_then(|counts| counts.get(&Self::edition_work_key(b)))
+                    .is_some_and(|&count| count > 0),
             })
             .filter(|(_, b)| {
                 needle.is_empty()
@@ -2122,21 +2521,35 @@ impl AppState {
         if let Some(existing) = self.topics.iter().find(|t| t.normalized_name == norm) {
             return existing.id.clone();
         }
-        let stored = self
-            .store
-            .ensure_topic(name, kind_id.as_deref(), None)
-            .expect("ensure_topic sqlite");
-        let id = stored.topic_id.clone();
-        let index = self.topics.len();
-        self.topic_index.insert(id.clone(), index);
-        self.topics.push(Topic {
-            id: stored.topic_id,
-            name: stored.name,
-            normalized_name: stored.normalized_name,
-            kind_id: stored.kind_id,
-            description: stored.description,
-        });
-        id
+        match self.store.ensure_topic(name, kind_id.as_deref(), None) {
+            Ok(stored) => {
+                let id = stored.topic_id.clone();
+                self.topic_index.insert(id.clone(), self.topics.len());
+                self.topics.push(Topic {
+                    id: stored.topic_id,
+                    name: stored.name,
+                    normalized_name: stored.normalized_name,
+                    kind_id: stored.kind_id,
+                    description: stored.description,
+                });
+                id
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Topic not saved: {e}"));
+                // The store could not be written (locked, read-only or full).
+                // Keep the reader usable with an in-memory topic.
+                let id = Uuid::now_v7().to_string();
+                self.topic_index.insert(id.clone(), self.topics.len());
+                self.topics.push(Topic {
+                    id: id.clone(),
+                    name: name.trim().to_string(),
+                    normalized_name: norm,
+                    kind_id,
+                    description: None,
+                });
+                id
+            }
+        }
     }
 
     /// Add a highlight with optional margin note; durably persists to SQLite WAL
@@ -2209,37 +2622,45 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .unwrap_or(selected_text);
 
-        let stored = self
-            .store
-            .create_annotation(NewAnnotation {
-                book_id: book_id.clone(),
-                kind: NoteKind::Note,
-                selected_text: Some(final_selected.clone()),
-                content: note.clone(),
-                highlight_colour: colour,
-                cfi_range: anchor.as_ref().and_then(|a| a.cfi_range.clone()),
-                source_anchor_kind: anchor
-                    .as_ref()
-                    .map(|a| a.source_anchor_kind)
-                    .unwrap_or(SourceAnchorKind::EpubCfi),
-                source_anchor_value: anchor.as_ref().and_then(|a| a.source_anchor_value.clone()),
-                context_before: anchor.as_ref().and_then(|a| a.context_before.clone()),
-                context_after: anchor.as_ref().and_then(|a| a.context_after.clone()),
-                passage_title: None,
-                passage_end: None,
-                topic_ids: topic_ids.clone(),
-            })
-            .expect("persist annotation");
+        let stored = self.store.create_annotation(NewAnnotation {
+            book_id: book_id.clone(),
+            kind: NoteKind::Note,
+            selected_text: Some(final_selected.clone()),
+            content: note.clone(),
+            highlight_colour: colour,
+            cfi_range: anchor.as_ref().and_then(|a| a.cfi_range.clone()),
+            source_anchor_kind: anchor
+                .as_ref()
+                .map(|a| a.source_anchor_kind)
+                .unwrap_or(SourceAnchorKind::EpubCfi),
+            source_anchor_value: anchor.as_ref().and_then(|a| a.source_anchor_value.clone()),
+            context_before: anchor.as_ref().and_then(|a| a.context_before.clone()),
+            context_after: anchor.as_ref().and_then(|a| a.context_after.clone()),
+            passage_title: None,
+            passage_end: None,
+            topic_ids: topic_ids.clone(),
+        });
+        let (id, cfi_range, stored_topic_ids) = match stored {
+            Ok(stored) => (stored.note_id, stored.cfi_range, stored.topic_ids),
+            Err(e) => {
+                self.status_banner = Some(format!("Highlight not saved: {e}"));
+                (
+                    Uuid::now_v7().to_string(),
+                    anchor.as_ref().and_then(|a| a.cfi_range.clone()),
+                    topic_ids,
+                )
+            }
+        };
 
         *self
             .book_highlight_counts
             .entry(book_id.clone())
             .or_insert(0) += 1;
-        for tid in &stored.topic_ids {
+        for tid in &stored_topic_ids {
             *self.topic_highlight_counts.entry(tid.clone()).or_insert(0) += 1;
         }
         self.highlights.push(Highlight {
-            id: stored.note_id,
+            id,
             book_id,
             chapter_index,
             paragraph_index,
@@ -2248,8 +2669,8 @@ impl AppState {
             selected_text: final_selected,
             note,
             colour,
-            cfi_range: stored.cfi_range,
-            topic_ids: stored.topic_ids,
+            cfi_range,
+            topic_ids: stored_topic_ids,
             synced: false,
         });
         let idx = self.highlights.len() - 1;
@@ -2425,9 +2846,20 @@ impl AppState {
         self.repaginate_all();
     }
 
-    pub fn toggle_footer_progress(&mut self) {
-        self.typography.toggle_footer_progress();
-        self.persist_typography();
+    /// Light or dark page palette for the whole interface. Saved in the same
+    /// settings record as typography.
+    pub fn set_night_mode(&mut self, dark: bool) {
+        if self.typography.night_mode != dark {
+            self.typography.night_mode = dark;
+            self.persist_typography();
+        }
+    }
+
+    pub fn set_display_tab(&mut self, tab: DisplayTab) {
+        if self.display_tab != tab {
+            self.display_tab = tab;
+            let _ = self.store.set_kv("display_tab", tab.as_str());
+        }
     }
 
     /// Marks a book "unread" (Not started), "reading" or "finished" by hand.
@@ -2461,13 +2893,6 @@ impl AppState {
             }
         }
         book.saved_progress = self.store.get_progress(&book.id).ok().flatten();
-    }
-
-    /// Shows or hides the running head and progress footer. The page frame
-    /// changes with it, so the shell repaginates on the next render.
-    pub fn set_page_chrome(&mut self, shown: bool) {
-        self.typography.page_chrome = shown;
-        self.persist_typography();
     }
 
     pub fn set_full_refresh_interval(&mut self, pages: u32) {
@@ -2514,8 +2939,7 @@ impl AppState {
         self.books
             .iter()
             .filter(|b| b.is_downloaded())
-            .map(|b| b.file_size)
-            .sum()
+            .fold(0u64, |total, b| total.saturating_add(b.file_size))
     }
 
     pub fn storage_probe_path(&self) -> std::path::PathBuf {
@@ -2707,6 +3131,18 @@ pub fn friendly_time(raw: &str, now: chrono::DateTime<Utc>) -> String {
         t.format("%-d %b").to_string()
     } else {
         t.format("%-d %b %Y").to_string()
+    }
+}
+
+/// Page frame used by the release with the running head and progress footer.
+/// Kept for migrating old reading positions to the full-screen layout.
+fn legacy_chrome_page_frame(viewport_h: u32, dpi: u16, font_px: f32) -> PageFrame {
+    let scale = dpi.clamp(160, 400) as f32 / 300.0;
+    let px = |v: f32| (v * scale).round();
+    PageFrame {
+        first_baseline: px(150.0),
+        last_baseline: viewport_h as f32 - (px(112.0) + px(8.0)),
+        paragraph_gap: font_px * 0.52,
     }
 }
 
@@ -3127,6 +3563,8 @@ mod tests {
                 reading_status: "unread".into(),
                 updated_at: "2026-12-07T00:00:00Z".into(),
                 deleted: false,
+                work_id: None,
+                has_file: true,
             })
             .unwrap();
         state.store.set_kv("paired", "1").unwrap();
@@ -3345,6 +3783,8 @@ mod tests {
                     reading_status: "reading".into(),
                     updated_at: "2026-12-09T00:00:00Z".into(),
                     deleted: false,
+                    work_id: None,
+                    has_file: true,
                 })
                 .unwrap();
         }
@@ -3411,6 +3851,163 @@ mod tests {
     }
 
     #[test]
+    fn old_typography_json_loads_and_rewrites_without_page_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        {
+            let store = RuelleStore::open(&db).unwrap();
+            store
+                .set_kv(
+                    "typography",
+                    r#"{"font_size_px":52.0,"line_height":1.6,"margin_px":88,"typeface":"sans","full_refresh_interval":12,"night_mode":true,"footer_progress":"chapter","page_chrome":true}"#,
+                )
+                .unwrap();
+        }
+        let state = AppState::open(&db, 1072, 1448).unwrap();
+        assert_eq!(state.typography.font_size_px, 52.0);
+        assert_eq!(state.typography.margin_px, 88);
+        assert_eq!(state.typography.full_refresh_interval, 12);
+        assert!(state.typography.night_mode);
+        assert!(state.legacy_page_chrome);
+        let store = RuelleStore::open(&db).unwrap();
+        let saved = store.get_kv("typography").unwrap().unwrap();
+        assert!(!saved.contains("page_chrome"));
+        assert!(!saved.contains("footer_progress"));
+    }
+
+    struct HalfWidthMeasure;
+    impl LineMeasure for HalfWidthMeasure {
+        fn wrap(
+            &self,
+            text: &str,
+            _typeface: reader::Typeface,
+            font_px: f32,
+            max_w: f32,
+        ) -> Vec<String> {
+            let mut lines = Vec::new();
+            let mut cur = String::new();
+            for word in text.split_whitespace() {
+                let candidate = if cur.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{cur} {word}")
+                };
+                if candidate.chars().count() as f32 * font_px * 0.4 <= max_w || cur.is_empty() {
+                    cur = candidate;
+                } else {
+                    lines.push(std::mem::take(&mut cur));
+                    cur = word.to_string();
+                }
+            }
+            if !cur.is_empty() {
+                lines.push(cur);
+            }
+            lines
+        }
+    }
+
+    #[test]
+    fn legacy_chrome_progress_lands_on_the_same_text_after_update() {
+        let para: String = (0..400).map(|i| format!("word{i} ")).collect::<String>() + "tail";
+        let doc = BookDocument::from_paragraphs("T", "A", "One", vec![para.clone(), para]);
+        let typo = TypographySettings::default();
+        let measure = HalfWidthMeasure;
+        let old_frame = legacy_chrome_page_frame(1448, 300, typo.font_size_px);
+        let old_pages = Paginator::paginate_with(
+            &doc,
+            1072,
+            1448,
+            &typo,
+            Some(Layout {
+                measure: &measure,
+                frame: old_frame,
+            }),
+        );
+        assert!(old_pages.len() >= 4);
+        let old_idx = old_pages.len() / 2;
+        let old_first = old_pages[old_idx].paragraphs[0].clone();
+        let old_words: Vec<&str> = old_first.text.split_whitespace().take(3).collect();
+
+        let new_frame = PageFrame {
+            first_baseline: 36.0 + typo.font_size_px,
+            last_baseline: 1448.0 - 36.0,
+            paragraph_gap: typo.font_size_px * 0.52,
+        };
+        let new_pages = Paginator::paginate_with(
+            &doc,
+            1072,
+            1448,
+            &typo,
+            Some(Layout {
+                measure: &measure,
+                frame: new_frame,
+            }),
+        );
+        let mut book = Book {
+            work_id: None,
+            has_file: true,
+            id: "b-old".into(),
+            title: "T".into(),
+            author: "A".into(),
+            format: BookFormat::Epub,
+            file_path: None,
+            file_size: 1,
+            reading_status: "reading".into(),
+            shelf_tags: vec![],
+            percent: 0,
+            current_page: 0,
+            total_pages: 1,
+            chapter_title: "One".into(),
+            remote_percent: None,
+            remote_locator: None,
+            last_opened_at: "2026-12-06T12:00:00Z".into(),
+            document: Arc::new(doc),
+            pages: Arc::new(Vec::new()),
+            chapter_page_ranges: Arc::new(Vec::new()),
+            jump_back_page: None,
+            loaded: true,
+            saved_progress: None,
+            reflow_anchor: None,
+            open_failed: false,
+            needs_download: false,
+        };
+        book.repaginate(1072, 1448, &typo);
+        book.pages = Arc::new(new_pages);
+        book.total_pages = book.pages.len();
+        let prog = StoredProgress {
+            book_id: book.id.clone(),
+            locator: old_pages[old_idx].locator.clone(),
+            chapter_index: old_pages[old_idx].chapter_index,
+            page_index: old_idx,
+            total_pages: old_pages.len(),
+            percent: (old_idx * 100 / (old_pages.len() - 1)) as u8,
+            updated_at: "2026-12-06T12:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+        };
+        assert!(book.place_at_legacy_progress(&prog, &old_pages));
+        let shown = book
+            .pages
+            .iter()
+            .flat_map(|p| p.paragraphs.iter())
+            .find(|p| p.text.contains(&old_words.join(" ")));
+        assert!(
+            book.active_page()
+                .unwrap()
+                .paragraphs
+                .iter()
+                .any(|p| p.text.contains(&old_words.join(" "))),
+            "new page {:?} should contain old first words {:?} (found anywhere: {:?})",
+            book.active_page().unwrap().paragraphs,
+            old_words,
+            shown.map(|p| &p.text)
+        );
+        let _ = old_first;
+    }
+
+    #[test]
     fn sync_times_read_naturally() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T22:00:00Z")
             .unwrap()
@@ -3423,5 +4020,397 @@ mod tests {
         assert_eq!(f("2026-11-02T10:00:00Z"), "2 Nov");
         assert_eq!(f("2025-11-02T10:00:00Z"), "2 Nov 2025");
         assert_eq!(f("Never"), "Never");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_stored_book(
+        store: &RuelleStore,
+        id: &str,
+        title: &str,
+        format: &str,
+        file_path: Option<&str>,
+        work_id: Option<&str>,
+        has_file: bool,
+        updated_at: &str,
+    ) {
+        store
+            .upsert_book(&StoredBook {
+                id: id.into(),
+                title: title.into(),
+                author: "Author".into(),
+                format: format.into(),
+                file_path: file_path.map(str::to_string),
+                file_sha256: format!("sha-{id}"),
+                file_size: 1024,
+                cover_sha256: None,
+                shelf_tags: vec![],
+                reading_status: "unread".into(),
+                updated_at: updated_at.into(),
+                deleted: false,
+                work_id: work_id.map(str::to_string),
+                has_file,
+            })
+            .unwrap();
+    }
+
+    fn seed_highlight(store: &RuelleStore, book_id: &str, content: &str, topics: Vec<String>) {
+        store
+            .create_annotation(NewAnnotation {
+                book_id: book_id.into(),
+                kind: NoteKind::Note,
+                selected_text: Some("a line".into()),
+                content: content.into(),
+                highlight_colour: HighlightColour::Sage,
+                cfi_range: None,
+                source_anchor_kind: SourceAnchorKind::Unknown,
+                source_anchor_value: None,
+                context_before: None,
+                context_after: None,
+                passage_title: None,
+                passage_end: None,
+                topic_ids: topics,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn old_server_books_without_work_id_are_each_their_own_work() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        seed_stored_book(
+            &store,
+            "b-1",
+            "Same Title",
+            "epub",
+            None,
+            None,
+            true,
+            "2026-12-06T12:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "b-2",
+            "Same Title",
+            "pdf",
+            None,
+            None,
+            true,
+            "2026-12-06T12:01:00Z",
+        );
+        let state = AppState::from_store(store, 1072, 1448).unwrap();
+        let ids: Vec<&str> = state
+            .library_entries()
+            .into_iter()
+            .map(|(_, b)| b.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"b-1") && ids.contains(&"b-2"));
+        assert_eq!(state.filtered_books().len(), 2);
+    }
+
+    #[test]
+    fn work_prefers_local_most_recent_then_local_then_epub_then_pdf() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        seed_stored_book(
+            &store,
+            "w-local-old-pdf",
+            "Local Recency",
+            "pdf",
+            Some("/non/old.pdf"),
+            Some("w-local"),
+            true,
+            "2026-12-01T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "w-local-new-epub",
+            "Local Recency",
+            "epub",
+            Some("/non/new.epub"),
+            Some("w-local"),
+            true,
+            "2026-12-03T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "w-format-pdf",
+            "Remote Format",
+            "pdf",
+            None,
+            Some("w-format"),
+            true,
+            "2026-12-05T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "w-format-epub",
+            "Remote Format",
+            "epub",
+            None,
+            Some("w-format"),
+            true,
+            "2026-12-04T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "w-local-beats-remote-epub",
+            "Local Beats Remote",
+            "epub",
+            None,
+            Some("w-local-remote"),
+            true,
+            "2026-12-06T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "w-local-beats-remote-pdf",
+            "Local Beats Remote",
+            "pdf",
+            Some("/non/only.pdf"),
+            Some("w-local-remote"),
+            true,
+            "2026-11-01T10:00:00Z",
+        );
+        let state = AppState::from_store(store, 1072, 1448).unwrap();
+        let shown = |title: &str| {
+            state
+                .library_entries()
+                .into_iter()
+                .find(|(_, b)| b.title == title)
+                .map(|(_, b)| b.id.as_str())
+        };
+        assert_eq!(shown("Local Recency"), Some("w-local-new-epub"));
+        assert_eq!(shown("Remote Format"), Some("w-format-epub"));
+        assert_eq!(
+            shown("Local Beats Remote"),
+            Some("w-local-beats-remote-pdf")
+        );
+    }
+
+    #[test]
+    fn deleted_editions_do_not_appear_or_get_chosen() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        seed_stored_book(
+            &store,
+            "b-keep",
+            "Work",
+            "epub",
+            Some("/non/keep.epub"),
+            Some("w-delete"),
+            true,
+            "2026-12-01T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "b-gone",
+            "Work",
+            "pdf",
+            Some("/non/gone.pdf"),
+            Some("w-delete"),
+            true,
+            "2026-12-05T10:00:00Z",
+        );
+        let mut gone = store.get_book("b-gone").unwrap().unwrap();
+        gone.deleted = true;
+        store.upsert_book(&gone).unwrap();
+        let state = AppState::from_store(store, 1072, 1448).unwrap();
+        let entries = state.library_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1.id, "b-keep");
+        assert_eq!(state.editions_for_book("b-keep"), vec![entries[0].0]);
+    }
+
+    #[test]
+    fn paper_only_works_stay_out_of_library_but_keep_notes_and_counts() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        seed_stored_book(
+            &store,
+            "b-paper",
+            "Paper Only",
+            "pdf",
+            None,
+            Some("w-paper"),
+            false,
+            "2026-12-06T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "b-mixed-paper",
+            "Mixed Work",
+            "pdf",
+            None,
+            Some("w-mixed"),
+            false,
+            "2026-12-06T10:01:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "b-mixed-epub",
+            "Mixed Work",
+            "epub",
+            None,
+            Some("w-mixed"),
+            true,
+            "2026-12-06T10:02:00Z",
+        );
+        let topic = store.ensure_topic("Memory", None, None).unwrap();
+        seed_highlight(
+            &store,
+            "b-paper",
+            "note on paper",
+            vec![topic.topic_id.clone()],
+        );
+        seed_highlight(
+            &store,
+            "b-mixed-paper",
+            "note on hidden edition",
+            vec![topic.topic_id.clone()],
+        );
+
+        let mut state = AppState::from_store(store, 1072, 1448).unwrap();
+        let entries = state.library_entries();
+        assert_eq!(entries.len(), 1, "paper-only work hidden, mixed work shown");
+        assert_eq!(entries[0].1.id, "b-mixed-epub");
+        assert_eq!(state.highlights_for_entry(entries[0].0), 1);
+        assert_eq!(
+            state.filtered_notes().len(),
+            2,
+            "notes from hidden editions stay"
+        );
+        assert_eq!(state.highlights_for_topic(&topic.topic_id), 2);
+        assert_eq!(state.book_title("b-paper"), "Paper Only");
+
+        state.library_filter = LibraryFilter::Highlights;
+        let highlighted: Vec<&str> = state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.id.as_str())
+            .collect();
+        assert_eq!(highlighted, vec!["b-mixed-epub"]);
+    }
+
+    #[test]
+    fn edition_choice_is_remembered_for_the_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        {
+            let store = RuelleStore::open(&db).unwrap();
+            seed_stored_book(
+                &store,
+                "b-pdf",
+                "Work",
+                "pdf",
+                Some("/non/work.pdf"),
+                Some("w-choice"),
+                true,
+                "2026-12-05T10:00:00Z",
+            );
+            seed_stored_book(
+                &store,
+                "b-epub",
+                "Work",
+                "epub",
+                Some("/non/work.epub"),
+                Some("w-choice"),
+                true,
+                "2026-12-01T10:00:00Z",
+            );
+            let mut state = AppState::from_store(store, 1072, 1448).unwrap();
+            assert_eq!(state.library_entries()[0].1.id, "b-pdf");
+            assert!(state.select_edition("b-epub"));
+            assert_eq!(state.library_entries()[0].1.id, "b-epub");
+        }
+        let reopened = AppState::open(&db, 1072, 1448).unwrap();
+        assert_eq!(reopened.library_entries()[0].1.id, "b-epub");
+        assert_eq!(reopened.editions_for_book("b-epub").len(), 2);
+    }
+
+    #[test]
+    fn library_filters_search_sort_and_continue_use_one_entry_per_work() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        seed_stored_book(
+            &store,
+            "b-work-pdf",
+            "Zeta",
+            "pdf",
+            Some("/non/zeta.pdf"),
+            Some("w-zeta"),
+            true,
+            "2026-12-02T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "b-work-epub",
+            "Zeta",
+            "epub",
+            None,
+            Some("w-zeta"),
+            true,
+            "2026-12-03T10:00:00Z",
+        );
+        seed_stored_book(
+            &store,
+            "b-alpha",
+            "Alpha",
+            "epub",
+            None,
+            None,
+            true,
+            "2026-12-01T10:00:00Z",
+        );
+        store
+            .save_progress(&StoredProgress {
+                book_id: "b-work-pdf".into(),
+                locator: "pdf:3".into(),
+                chapter_index: 0,
+                page_index: 2,
+                total_pages: 10,
+                percent: 30,
+                updated_at: "2026-12-02T10:00:00Z".into(),
+                remote_locator: None,
+                remote_percent: None,
+                remote_updated_at: None,
+                dirty: false,
+            })
+            .unwrap();
+        let mut state = AppState::from_store(store, 1072, 1448).unwrap();
+        // Local PDF is preferred for this work over the newer remote EPUB.
+        assert_eq!(state.library_entries().len(), 2);
+
+        state.library_search_query = "zeta".into();
+        let found = state.filtered_books();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.id, "b-work-pdf");
+        state.library_search_query.clear();
+
+        state.library_sort = LibrarySort::Title;
+        let titles: Vec<&str> = state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Alpha", "Zeta"]);
+
+        state.library_filter = LibraryFilter::Reading;
+        let reading: Vec<&str> = state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.id.as_str())
+            .collect();
+        assert_eq!(reading, vec!["b-work-pdf"]);
+
+        state.library_filter = LibraryFilter::Unread;
+        let unread: Vec<&str> = state
+            .filtered_books()
+            .into_iter()
+            .map(|(_, b)| b.id.as_str())
+            .collect();
+        assert_eq!(unread, vec!["b-alpha"]);
+
+        // Active book without progress falls back to the work in progress.
+        state.library_filter = LibraryFilter::All;
+        let alpha_idx = state.books.iter().position(|b| b.id == "b-alpha").unwrap();
+        state.active_book_index = alpha_idx;
+        let hero_idx = state.continue_reading_book().unwrap();
+        assert_eq!(state.books[hero_idx].id, "b-work-pdf");
     }
 }

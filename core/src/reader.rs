@@ -18,6 +18,7 @@ pub enum ReaderError {
     Xml(String),
     Pdf(String),
     UnsupportedFormat(String),
+    Limit(String),
 }
 
 impl std::fmt::Display for ReaderError {
@@ -28,6 +29,7 @@ impl std::fmt::Display for ReaderError {
             Self::Xml(e) => write!(f, "epub xml error: {e}"),
             Self::Pdf(e) => write!(f, "pdf error: {e}"),
             Self::UnsupportedFormat(ext) => write!(f, "unsupported format: {ext}"),
+            Self::Limit(msg) => write!(f, "epub entry too large: {msg}"),
         }
     }
 }
@@ -72,12 +74,48 @@ pub enum Typeface {
     Sans,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum FooterProgressMode {
-    #[default]
-    Book,
-    Chapter,
+/// Fixed stops for the Display sheet sliders and icon rows. Old saved values
+/// between stops are kept as they are until the reader changes that value.
+pub const FONT_SIZE_STOPS: [f32; 13] = [
+    36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0, 64.0, 68.0, 72.0, 76.0, 80.0, 84.0,
+];
+pub const LINE_HEIGHT_STOPS: [f32; 4] = [1.30, 1.40, 1.48, 1.68];
+pub const MARGIN_STOPS: [u32; 4] = [48, 64, 80, 96];
+
+/// Nearest stop index for a value, used when the reader moves a slider.
+pub fn nearest_stop_index(value: f32, stops: &[f32]) -> usize {
+    let mut best = 0usize;
+    let mut best_dist = f32::INFINITY;
+    for (i, &stop) in stops.iter().enumerate() {
+        let dist = (stop - value).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Index of a fixed stop if `value` is already on it.
+pub fn stop_index(value: f32, stops: &[f32]) -> Option<usize> {
+    stops.iter().position(|&stop| (stop - value).abs() < 1e-3)
+}
+
+fn next_stop_up(stops: &[f32], value: f32) -> f32 {
+    stops
+        .iter()
+        .copied()
+        .find(|&stop| stop > value + 1e-3)
+        .unwrap_or_else(|| *stops.last().unwrap_or(&value))
+}
+
+fn next_stop_down(stops: &[f32], value: f32) -> f32 {
+    stops
+        .iter()
+        .rev()
+        .copied()
+        .find(|&stop| stop < value - 1e-3)
+        .unwrap_or_else(|| *stops.first().unwrap_or(&value))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,10 +128,6 @@ pub struct TypographySettings {
     /// Pages between full e-ink flashes. `0` means only on chapter boundaries.
     pub full_refresh_interval: u32,
     pub night_mode: bool,
-    pub footer_progress: FooterProgressMode,
-    /// Running head and progress footer around the page. `false` gives the
-    /// text the whole screen; the reader menu still shows progress.
-    pub page_chrome: bool,
 }
 
 impl Default for TypographySettings {
@@ -106,8 +140,6 @@ impl Default for TypographySettings {
             typeface: Typeface::Serif,
             full_refresh_interval: 6,
             night_mode: false,
-            footer_progress: FooterProgressMode::Book,
-            page_chrome: true,
         }
     }
 }
@@ -125,42 +157,56 @@ impl TypographySettings {
             typeface: self.typeface,
             full_refresh_interval: self.full_refresh_interval,
             night_mode: self.night_mode,
-            footer_progress: self.footer_progress,
-            page_chrome: self.page_chrome,
         }
     }
 
     pub fn increase_font(&mut self) {
-        self.font_size_px = (self.font_size_px + 4.0).min(84.0);
+        self.font_size_px = next_stop_up(&FONT_SIZE_STOPS, self.font_size_px);
     }
 
     pub fn decrease_font(&mut self) {
-        self.font_size_px = (self.font_size_px - 4.0).max(36.0);
+        self.font_size_px = next_stop_down(&FONT_SIZE_STOPS, self.font_size_px);
     }
 
     pub fn cycle_margin(&mut self) {
-        self.margin_px = match self.margin_px {
-            0..=55 => 64,
-            56..=76 => 88,
-            _ => 48,
-        };
+        let current = self.margin_px as f32;
+        self.margin_px = MARGIN_STOPS
+            .iter()
+            .map(|&m| m as f32)
+            .find(|&m| m > current + 1e-3)
+            .unwrap_or(MARGIN_STOPS[0] as f32) as u32;
     }
 
     pub fn cycle_line_height(&mut self) {
-        self.line_height = if self.line_height < 1.38 {
-            1.48
-        } else if self.line_height < 1.60 {
-            1.68
-        } else {
-            1.30
-        };
+        self.line_height = LINE_HEIGHT_STOPS
+            .iter()
+            .copied()
+            .find(|&h| h > self.line_height + 1e-3)
+            .unwrap_or(LINE_HEIGHT_STOPS[0]);
     }
 
-    pub fn toggle_footer_progress(&mut self) {
-        self.footer_progress = match self.footer_progress {
-            FooterProgressMode::Book => FooterProgressMode::Chapter,
-            FooterProgressMode::Chapter => FooterProgressMode::Book,
-        };
+    pub fn font_size_stop_index(&self) -> Option<usize> {
+        stop_index(self.font_size_px, &FONT_SIZE_STOPS)
+    }
+
+    pub fn line_height_stop_index(&self) -> Option<usize> {
+        stop_index(self.line_height, &LINE_HEIGHT_STOPS)
+    }
+
+    pub fn margin_stop_index(&self) -> Option<usize> {
+        stop_index(self.margin_px as f32, &MARGIN_STOPS.map(|m| m as f32))
+    }
+
+    pub fn set_font_size_stop(&mut self, index: usize) {
+        self.font_size_px = FONT_SIZE_STOPS[index.min(FONT_SIZE_STOPS.len() - 1)];
+    }
+
+    pub fn set_line_height_stop(&mut self, index: usize) {
+        self.line_height = LINE_HEIGHT_STOPS[index.min(LINE_HEIGHT_STOPS.len() - 1)];
+    }
+
+    pub fn set_margin_stop(&mut self, index: usize) {
+        self.margin_px = MARGIN_STOPS[index.min(MARGIN_STOPS.len() - 1)];
     }
 
     pub fn set_full_refresh_interval(&mut self, pages: u32) {
@@ -286,8 +332,10 @@ impl BookDocument {
         let (file_sha256, file_size) = hash_file(&path)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
+        let mut text_budget = MAX_EPUB_TEXT_BYTES;
 
-        let container_xml = read_zip_string(&mut archive, "META-INF/container.xml")?;
+        let container_xml =
+            read_zip_string_with_budget(&mut archive, "META-INF/container.xml", &mut text_budget)?;
         let opf_path = parse_container_rootfile(&container_xml)
             .ok_or_else(|| ReaderError::Xml("missing rootfile in container.xml".into()))?;
         let opf_dir = Path::new(&opf_path)
@@ -295,13 +343,15 @@ impl BookDocument {
             .map(Path::to_path_buf)
             .unwrap_or_default();
 
-        let opf_xml = read_zip_string(&mut archive, &opf_path)?;
+        let opf_xml = read_zip_string_with_budget(&mut archive, &opf_path, &mut text_budget)?;
         let opf = parse_opf(&opf_xml)?;
 
         let mut toc_labels: HashMap<String, String> = HashMap::new();
         if let Some(ncx_href) = opf.ncx_href.as_ref() {
             let ncx_full = join_zip_path(&opf_dir, ncx_href);
-            if let Ok(ncx_xml) = read_zip_string(&mut archive, &ncx_full) {
+            if let Ok(ncx_xml) =
+                read_zip_string_with_budget(&mut archive, &ncx_full, &mut text_budget)
+            {
                 for (src, label) in parse_ncx_nav_points(&ncx_xml) {
                     let clean_src = src.split('#').next().unwrap_or(&src).to_string();
                     toc_labels.entry(clean_src).or_insert(label);
@@ -316,9 +366,12 @@ impl BookDocument {
                 continue;
             };
             let full_href = join_zip_path(&opf_dir, href);
-            let Ok(xhtml) = read_zip_string(&mut archive, &full_href) else {
-                continue;
-            };
+            let xhtml =
+                match read_zip_string_with_budget(&mut archive, &full_href, &mut text_budget) {
+                    Ok(xhtml) => xhtml,
+                    Err(ReaderError::Limit(msg)) => return Err(ReaderError::Limit(msg)),
+                    Err(_) => continue,
+                };
             let (heading, paragraphs) = extract_xhtml_paragraphs(&xhtml);
             if paragraphs.is_empty() {
                 continue;
@@ -376,13 +429,13 @@ impl BookDocument {
         // a 512 MB Kobo. Drop image streams while parsing.
         let doc = lopdf::Document::load_with_options(
             &path,
-            lopdf::LoadOptions::with_filter(drop_pdf_images),
+            lopdf::LoadOptions::with_filter(crate::pdf_text::drop_pdf_images),
         )
         .map_err(|e| ReaderError::Pdf(e.to_string()))?;
 
         let (title, author) = extract_pdf_metadata(&doc, path.as_ref());
         let pages = doc.get_pages();
-        let mut extractor = PdfTextExtractor::new(&doc);
+        let mut extractor = crate::pdf_text::PdfTextExtractor::new(&doc);
         let page_nums: Vec<u32> = pages.keys().copied().collect();
         let texts: Vec<Vec<String>> = pages
             .values()
@@ -600,13 +653,16 @@ impl Paginator {
         typo: &TypographySettings,
         layout: Option<Layout<'_>>,
     ) -> Vec<RenderedPage> {
-        let max_w = viewport_w.saturating_sub(typo.margin_px * 2).max(200) as f32;
+        let max_w = viewport_w
+            .saturating_sub(typo.margin_px.saturating_mul(2))
+            .max(200) as f32;
         let line_h = (typo.font_size_px * typo.line_height).max(1.0);
         let frame = layout.map(|l| l.frame).unwrap_or_else(|| {
-            let vertical_chrome = ((viewport_h as f32) * 0.18).clamp(180.0, 270.0);
+            // The reader text owns the whole screen, with only narrow paper
+            // margins above the first and below the last baseline.
             PageFrame {
-                first_baseline: vertical_chrome * 0.55,
-                last_baseline: viewport_h as f32 - vertical_chrome * 0.45,
+                first_baseline: 36.0 + typo.font_size_px,
+                last_baseline: viewport_h as f32 - 36.0,
                 paragraph_gap: typo.font_size_px * 0.52,
             }
         });
@@ -949,30 +1005,30 @@ fn build_excerpt(para: &str, orig_start: usize, orig_end: usize) -> (String, Str
     const BEFORE_CHARS: usize = 42;
     const AFTER_CHARS: usize = 72;
 
-    let before_chars: Vec<(usize, char)> = before_slice.char_indices().collect();
-    let before = if before_chars.len() > BEFORE_CHARS {
-        let cut_idx = before_chars[before_chars.len() - BEFORE_CHARS].0;
-        let tail = &before_slice[cut_idx..];
-        let trimmed = tail
-            .find(char::is_whitespace)
-            .map(|sp| tail[sp..].trim_start())
-            .unwrap_or(tail);
-        format!("…{trimmed}")
-    } else {
-        before_slice.to_string()
+    // Take only the last BEFORE_CHARS without scanning the whole prefix: a
+    // single long paragraph can be megabytes and is searched hit by hit.
+    let before = match before_slice.char_indices().rev().nth(BEFORE_CHARS - 1) {
+        Some((cut_idx, _)) if cut_idx > 0 => {
+            let tail = &before_slice[cut_idx..];
+            let trimmed = tail
+                .find(char::is_whitespace)
+                .map(|sp| tail[sp..].trim_start())
+                .unwrap_or(tail);
+            format!("…{trimmed}")
+        }
+        _ => before_slice.to_string(),
     };
 
-    let after_chars: Vec<(usize, char)> = after_slice.char_indices().collect();
-    let after = if after_chars.len() > AFTER_CHARS {
-        let cut_idx = after_chars[AFTER_CHARS].0;
-        let head = &after_slice[..cut_idx];
-        let trimmed = head
-            .rfind(char::is_whitespace)
-            .map(|sp| head[..sp].trim_end())
-            .unwrap_or(head);
-        format!("{trimmed}…")
-    } else {
-        after_slice.to_string()
+    let after = match after_slice.char_indices().nth(AFTER_CHARS) {
+        Some((cut_idx, _)) => {
+            let head = &after_slice[..cut_idx];
+            let trimmed = head
+                .rfind(char::is_whitespace)
+                .map(|sp| head[..sp].trim_end())
+                .unwrap_or(head);
+            format!("{trimmed}…")
+        }
+        None => after_slice.to_string(),
     };
 
     (before, matched, after)
@@ -1031,11 +1087,36 @@ pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<(String, u64)> {
     Ok((hex, total))
 }
 
+const MAX_EPUB_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_zip_string<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Result<String> {
+    let mut budget = MAX_ZIP_TEXT_BYTES;
+    read_zip_string_with_budget(archive, name, &mut budget)
+}
+
+fn read_zip_string_with_budget<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+    budget: &mut u64,
+) -> Result<String> {
     let normalized = name.trim_start_matches('/');
     let mut entry = archive.by_name(normalized)?;
+    let limit = (*budget).min(MAX_ZIP_TEXT_BYTES);
+    if entry.size() > limit {
+        return Err(ReaderError::Limit(format!(
+            "'{name}' is {} bytes, over the {limit} byte limit",
+            entry.size()
+        )));
+    }
     let mut out = String::new();
-    entry.read_to_string(&mut out)?;
+    let read = entry.by_ref().take(limit + 1).read_to_string(&mut out)?;
+    if read as u64 > limit {
+        return Err(ReaderError::Limit(format!(
+            "'{name}' exceeds the {limit} byte limit"
+        )));
+    }
+    *budget = budget.saturating_sub(read as u64);
     Ok(out)
 }
 
@@ -1448,7 +1529,13 @@ fn text_of(t: &quick_xml::events::BytesText<'_>) -> Option<String> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let end = after.find(';').filter(|&e| e > 0 && e <= 32);
+        // Entity names are at most 32 bytes; do not scan the whole rest of a
+        // long text node for a semicolon on every stray '&'.
+        let end = after
+            .bytes()
+            .take(33)
+            .position(|b| b == b';')
+            .filter(|&e| e > 0 && e <= 32);
         let resolved = end.and_then(|e| {
             let name = &after[..e];
             let decoded = if let Some(num) = name.strip_prefix('#') {
@@ -1929,121 +2016,6 @@ fn pdf_outline(doc: &lopdf::Document, page_nums: &[u32]) -> Vec<(usize, String)>
         .collect();
     sections.sort_by_key(|(idx, _)| *idx);
     sections
-}
-
-/// Extracts the text of PDF pages. It decodes each font's encoding (its
-/// ToUnicode CMap can take tens of milliseconds to parse) once per document,
-/// not once per page as `lopdf::Document::extract_text` does: a 266-page
-/// scanned book took 9 s on a desktop and much longer on a Kobo.
-struct PdfTextExtractor<'a> {
-    doc: &'a lopdf::Document,
-    encodings: HashMap<usize, Option<lopdf::Encoding<'a>>>,
-}
-
-impl<'a> PdfTextExtractor<'a> {
-    fn new(doc: &'a lopdf::Document) -> Self {
-        Self {
-            doc,
-            encodings: HashMap::new(),
-        }
-    }
-
-    fn page_text(&mut self, page_id: lopdf::ObjectId) -> String {
-        let doc = self.doc;
-        let fonts = doc.get_page_fonts(page_id).unwrap_or_default();
-        let mut by_name: HashMap<Vec<u8>, usize> = HashMap::new();
-        for (name, font) in fonts {
-            let key = font as *const lopdf::Dictionary as usize;
-            self.encodings.entry(key).or_insert_with(|| {
-                font.get_font_encoding_with_limit(doc, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
-                    .ok()
-            });
-            by_name.insert(name, key);
-        }
-        let Ok(data) =
-            doc.get_page_content_with_limit(page_id, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
-        else {
-            return String::new();
-        };
-        let Ok(content) = lopdf::content::Content::decode(&data) else {
-            return String::new();
-        };
-        let mut text = String::new();
-        let mut current: Option<&lopdf::Encoding> = None;
-        for op in &content.operations {
-            match op.operator.as_str() {
-                "Tf" => {
-                    current = op
-                        .operands
-                        .first()
-                        .and_then(|o| o.as_name().ok())
-                        .and_then(|n| by_name.get(n))
-                        .and_then(|k| self.encodings.get(k))
-                        .and_then(|e| e.as_ref());
-                }
-                "Tj" | "TJ" => {
-                    if let Some(enc) = current {
-                        collect_pdf_text(&mut text, enc, &op.operands);
-                    }
-                }
-                "'" | "\"" => {
-                    if let Some(enc) = current {
-                        if !text.is_empty() && !text.ends_with('\n') {
-                            text.push('\n');
-                        }
-                        let operand = if op.operator == "'" {
-                            op.operands.first()
-                        } else {
-                            op.operands.get(2)
-                        };
-                        if let Some(o) = operand {
-                            collect_pdf_text(&mut text, enc, std::slice::from_ref(o));
-                        }
-                    }
-                }
-                "T*" | "ET" if !text.is_empty() && !text.ends_with('\n') => text.push('\n'),
-                _ => {}
-            }
-        }
-        text
-    }
-}
-
-fn collect_pdf_text(text: &mut String, encoding: &lopdf::Encoding, operands: &[lopdf::Object]) {
-    for operand in operands {
-        match operand {
-            lopdf::Object::String(bytes, _) => {
-                let _ = encoding.write_to_string(bytes, text);
-            }
-            lopdf::Object::Array(items) => {
-                collect_pdf_text(text, encoding, items);
-                text.push(' ');
-            }
-            lopdf::Object::Integer(i) if *i < -100 => text.push(' '),
-            lopdf::Object::Real(r) if *r < -100.0 => text.push(' '),
-            _ => {}
-        }
-    }
-}
-
-fn drop_pdf_images(
-    id: (u32, u16),
-    object: &mut lopdf::Object,
-) -> Option<((u32, u16), lopdf::Object)> {
-    if let lopdf::Object::Stream(stream) = object {
-        let is_image = stream
-            .dict
-            .get(b"Subtype")
-            .and_then(|o| o.as_name())
-            .map(|n| n == b"Image")
-            .unwrap_or(false);
-        if is_image {
-            return None;
-        }
-    }
-    // lopdf keeps `object` itself for top-level objects and uses the returned
-    // copy only for objects inside object streams, so leave `object` intact.
-    Some((id, object.clone()))
 }
 
 fn extract_pdf_metadata(doc: &lopdf::Document, path: &Path) -> (String, String) {

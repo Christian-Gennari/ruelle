@@ -292,6 +292,10 @@ pub struct PairPollResponse {
 
 // ---- Library ----
 
+fn default_has_file() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryBookDto {
     pub book_id: String,
@@ -311,6 +315,14 @@ pub struct LibraryBookDto {
     pub updated_at: String,
     #[serde(default)]
     pub deleted: bool,
+    /// Shared by every edition of one work; omitted when the server does not
+    /// know the work (then each book is its own work).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// False for a book Ruelle cannot open (for example a paper book); older
+    /// servers omit the field and books count as having a file.
+    #[serde(default = "default_has_file")]
+    pub has_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +427,8 @@ pub enum DaemonRequest {
         reason: SyncReason,
     },
     CancelSync,
+    /// Stop all network work and power Wi-Fi off now (before sleep).
+    RadioOff,
     DownloadBook {
         book_id: String,
     },

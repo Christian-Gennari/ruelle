@@ -10,7 +10,10 @@ mod ui;
 
 pub use draw::{draw_ruelle_mark, FontPack};
 
-use ruelle_core::{AppState, LibraryFilter, LibrarySort, NotesFilter, Screen, WifiEditField};
+use ruelle_core::reader::Typeface;
+use ruelle_core::{
+    AppState, DisplayTab, LibraryFilter, LibrarySort, NotesFilter, Screen, WifiEditField,
+};
 use ruelle_platform::{Display, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
 use std::time::{Duration, Instant};
@@ -53,7 +56,6 @@ pub enum Action {
     ToggleReaderOverlay,
     CloseReaderOverlay,
     CloseReaderModal,
-    ToggleFooterProgress,
     ScrubberPreview(usize),
     ConfirmScrubberJump,
     OpenGoToPage,
@@ -75,12 +77,23 @@ pub enum Action {
     CycleMargin,
     CycleLineHeight,
     ToggleTypeface,
+    SetTypeface(Typeface),
     SetFullRefreshInterval(u32),
-    SetPageChrome(bool),
+    CycleFullRefreshInterval,
+    SetNightMode(bool),
+    ToggleNightMode,
+    SetDisplayTab(DisplayTab),
+    SetFontSizeStop(usize),
+    SetLineHeightStop(usize),
+    SetMarginStop(usize),
+    SetBrightness(u8),
+    SetWarmth(u8),
     /// Long-press on a library book: Not started / Reading / Finished.
     OpenStatusMenu(usize),
     CloseStatusMenu,
     SetReadingStatus(usize, &'static str),
+    /// Choose which edition of a work is shown and remembered.
+    SelectEdition(String),
     ToggleHighlightsPanel,
     OpenHighlight(usize),
     HighlightParagraph(usize),
@@ -164,6 +177,25 @@ pub(crate) struct WordBox {
     pub paragraph_index: usize,
     pub start_char: usize,
     pub end_char: usize,
+}
+
+/// Sliders in the reader's Display sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SliderKind {
+    FontSize,
+    Brightness,
+    Warmth,
+}
+
+/// Geometry of one slider: the visual track, its generous touch rect and the
+/// row rectangle refreshed with FastMono while dragging.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SliderZone {
+    pub kind: SliderKind,
+    pub track_x: f32,
+    pub track_w: f32,
+    pub touch: Rect,
+    pub row: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,6 +387,14 @@ pub struct Shell {
     /// diffing) and a work buffer to draw the next frame into.
     last_pixmap: Option<Pixmap>,
     work_pixmap: Option<Pixmap>,
+    /// Whether the active display has a warm frontlight channel.
+    pub(crate) has_warmth: bool,
+    /// Sliders drawn by the current render.
+    pub(crate) slider_zones: Vec<SliderZone>,
+    /// Slider currently being dragged, if any.
+    active_slider: Option<SliderKind>,
+    /// Live draft value while dragging a slider (font size value or percent).
+    slider_draft: Option<(SliderKind, f32)>,
 }
 
 fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height: u32, rect: Rect) {
@@ -399,6 +439,10 @@ impl Shell {
             accent_key: None,
             last_pixmap: None,
             work_pixmap: None,
+            has_warmth: true,
+            slider_zones: Vec::new(),
+            active_slider: None,
+            slider_draft: None,
         }
     }
 
@@ -417,12 +461,7 @@ impl Shell {
         self.state
             .adjust_typography_with_page_frame(f, move |typo| {
                 let scaled = typo.scaled_for_dpi(dpi);
-                screens::reader_page_frame(
-                    m,
-                    spec.height as f32,
-                    scaled.font_size_px,
-                    scaled.page_chrome,
-                )
+                screens::reader_page_frame(m, spec.height as f32, scaled.font_size_px)
             });
     }
 
@@ -444,7 +483,40 @@ impl Shell {
         requested_mode: RefreshMode,
         count_partial: bool,
     ) {
+        self.render_inner(display, requested_mode, count_partial, None);
+    }
+
+    /// One FastMono refresh of only the dragged slider's row. The page and
+    /// the rest of the sheet do not flash while the value moves.
+    fn render_fast_region<D: Display>(&mut self, display: &mut D, rect: Rect) {
+        self.render_inner(
+            display,
+            RefreshMode::FastMono,
+            false,
+            Some((rect, RefreshMode::FastMono)),
+        );
+    }
+
+    /// One clean Partial refresh of the whole page when a slider is released.
+    fn render_partial_page<D: Display>(&mut self, display: &mut D) {
         let spec = display.spec();
+        self.render_inner(
+            display,
+            RefreshMode::Partial,
+            false,
+            Some((Rect::full(spec.width, spec.height), RefreshMode::Partial)),
+        );
+    }
+
+    fn render_inner<D: Display>(
+        &mut self,
+        display: &mut D,
+        requested_mode: RefreshMode,
+        count_partial: bool,
+        forced: Option<(Rect, RefreshMode)>,
+    ) {
+        let spec = display.spec();
+        self.has_warmth = spec.has_warmth;
         self.state
             .set_viewport_with_dpi(spec.width, spec.height, spec.dpi);
         let m = Metrics::for_dpi(spec.dpi);
@@ -453,32 +525,37 @@ impl Shell {
             m,
             spec.height as f32,
             typo.font_size_px,
-            typo.page_chrome,
         ));
 
-        let mode = match requested_mode {
-            RefreshMode::Partial if !count_partial => RefreshMode::Partial,
-            RefreshMode::Partial => {
-                let interval = self.state.typography.full_refresh_interval;
-                if interval > 0 {
-                    self.partial_count += 1;
-                    if self.partial_count >= interval {
-                        self.partial_count = 0;
-                        RefreshMode::Full
+        let mode = if let Some((_, forced_mode)) = forced {
+            forced_mode
+        } else {
+            match requested_mode {
+                RefreshMode::Partial if !count_partial => RefreshMode::Partial,
+                RefreshMode::Partial => {
+                    let interval = self.state.typography.full_refresh_interval;
+                    if interval > 0 {
+                        self.partial_count += 1;
+                        if self.partial_count >= interval {
+                            self.partial_count = 0;
+                            RefreshMode::Full
+                        } else {
+                            RefreshMode::Partial
+                        }
                     } else {
                         RefreshMode::Partial
                     }
-                } else {
-                    RefreshMode::Partial
                 }
+                RefreshMode::Full => {
+                    self.partial_count = 0;
+                    RefreshMode::Full
+                }
+                RefreshMode::FastMono => RefreshMode::FastMono,
             }
-            RefreshMode::Full => {
-                self.partial_count = 0;
-                RefreshMode::Full
-            }
-            RefreshMode::FastMono => RefreshMode::FastMono,
         };
 
+        draw::set_dark_mode(self.state.typography.night_mode);
+        display.set_dark(self.state.typography.night_mode);
         let mut pixmap = match self.work_pixmap.take() {
             Some(pixmap) if pixmap.width() == spec.width && pixmap.height() == spec.height => {
                 pixmap
@@ -490,6 +567,7 @@ impl Shell {
         self.paragraph_zones.clear();
         self.word_boxes.clear();
         self.scrubber_track = None;
+        self.slider_zones.clear();
 
         match self.state.screen {
             Screen::FirstRun => self.draw_first_run(&mut pixmap, m, spec.is_color),
@@ -524,7 +602,9 @@ impl Shell {
         }
 
         let frame = pixmap.data();
-        let rect = if mode == RefreshMode::Full
+        let rect = if let Some((rect, _)) = forced {
+            Some(rect)
+        } else if mode == RefreshMode::Full
             || self
                 .last_pixmap
                 .as_ref()
@@ -557,6 +637,7 @@ impl Shell {
             _ => Pixmap::new(spec.width, spec.height).expect("valid display dimensions"),
         };
         self.paint_sleep(&mut pixmap, m, spec.is_color);
+        display.set_dark(false);
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
         self.last_pixmap = None;
@@ -568,6 +649,8 @@ impl Shell {
     pub fn render_usb_screen<D: Display>(&mut self, display: &mut D) {
         let spec = display.spec();
         let m = Metrics::for_dpi(spec.dpi);
+        draw::set_dark_mode(self.state.typography.night_mode);
+        display.set_dark(self.state.typography.night_mode);
         let mut pixmap = match self.work_pixmap.take() {
             Some(pixmap) if pixmap.width() == spec.width && pixmap.height() == spec.height => {
                 pixmap
@@ -587,10 +670,31 @@ impl Shell {
         let long_press_jitter = m.px(Self::LONG_PRESS_JITTER_REF_PX) as i32;
         match event {
             InputEvent::TouchDown { x, y } => {
+                if let Some(zone) = self
+                    .slider_zones
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|z| z.touch.contains(x, y))
+                {
+                    self.active_slider = Some(zone.kind);
+                    let value = self.slider_value_at(&zone, x as f32);
+                    self.apply_slider_live(zone.kind, value);
+                    self.render_fast_region(display, zone.row);
+                    return true;
+                }
                 self.touch_start = Some((x, y, Instant::now()));
                 false
             }
             InputEvent::TouchMove { x, y } => {
+                if let Some(kind) = self.active_slider {
+                    if let Some(zone) = self.slider_zones.iter().copied().find(|z| z.kind == kind) {
+                        let value = self.slider_value_at(&zone, x as f32);
+                        self.apply_slider_live(kind, value);
+                        self.render_fast_region(display, zone.row);
+                        return true;
+                    }
+                }
                 if self.state.screen == Screen::Reader
                     && !self.reader_has_modal()
                     && !self.word_select_mode
@@ -637,6 +741,27 @@ impl Shell {
             }
             InputEvent::TouchUp { x, y } => {
                 let start = self.touch_start.take();
+                // Slider drag or tap in the Display sheet.
+                if let Some(kind) = self.active_slider.take() {
+                    if let Some(zone) = self.slider_zones.iter().copied().find(|z| z.kind == kind) {
+                        let value = self.slider_value_at(&zone, x as f32);
+                        self.apply_slider_live(kind, value);
+                    }
+                    self.finish_slider(display, kind);
+                    return true;
+                }
+                if let Some(zone) = self
+                    .slider_zones
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|z| z.touch.contains(x, y))
+                {
+                    let value = self.slider_value_at(&zone, x as f32);
+                    self.apply_slider_live(zone.kind, value);
+                    self.finish_slider(display, zone.kind);
+                    return true;
+                }
                 // Commit a long-press+drag word-span highlight (#76).
                 if let Some(mut sel) = self.active_selection.filter(|s| s.dragged) {
                     self.active_selection = None;
@@ -879,6 +1004,92 @@ impl Shell {
             }
             _ => false,
         }
+    }
+
+    fn slider_value_at(&self, zone: &SliderZone, x: f32) -> f32 {
+        let frac = ((x - zone.track_x) / zone.track_w.max(1.0)).clamp(0.0, 1.0);
+        match zone.kind {
+            SliderKind::FontSize => {
+                let last = ruelle_core::reader::FONT_SIZE_STOPS.len() - 1;
+                let idx = (frac * last as f32).round() as usize;
+                ruelle_core::reader::FONT_SIZE_STOPS[idx.min(last)]
+            }
+            SliderKind::Brightness | SliderKind::Warmth => (frac * 100.0).round().clamp(0.0, 100.0),
+        }
+    }
+
+    pub(crate) fn slider_display_value(&self, kind: SliderKind) -> f32 {
+        if let Some((k, v)) = self.slider_draft {
+            if k == kind {
+                return v;
+            }
+        }
+        match kind {
+            SliderKind::FontSize => self.state.typography.font_size_px,
+            SliderKind::Brightness => self.state.frontlight_percent as f32,
+            SliderKind::Warmth => self.state.warmth_percent as f32,
+        }
+    }
+
+    fn apply_slider_live(&mut self, kind: SliderKind, value: f32) {
+        match kind {
+            SliderKind::FontSize => {
+                self.slider_draft = Some((kind, value));
+            }
+            SliderKind::Brightness => {
+                let next = value.round().clamp(0.0, 100.0) as u8;
+                self.slider_draft = Some((kind, next as f32));
+                if self.state.frontlight_percent != next {
+                    self.state.frontlight_percent = next;
+                    self.push_frontlight_signal();
+                }
+            }
+            SliderKind::Warmth => {
+                let next = value.round().clamp(0.0, 100.0) as u8;
+                self.slider_draft = Some((kind, next as f32));
+                if self.state.warmth_percent != next {
+                    self.state.warmth_percent = next;
+                    self.push_frontlight_signal();
+                }
+            }
+        }
+    }
+
+    fn push_frontlight_signal(&mut self) {
+        self.pending_signals.push(ShellSignal::FrontlightChanged {
+            brightness: self.state.frontlight_percent,
+            warmth: self.state.warmth_percent,
+        });
+    }
+
+    fn finish_slider<D: Display>(&mut self, display: &mut D, kind: SliderKind) {
+        let value = self.slider_display_value(kind);
+        match kind {
+            SliderKind::FontSize => {
+                let idx = ruelle_core::reader::nearest_stop_index(
+                    value,
+                    &ruelle_core::reader::FONT_SIZE_STOPS,
+                );
+                self.state.adjust_typography(|t| t.set_font_size_stop(idx));
+            }
+            SliderKind::Brightness => {
+                let next = value.round().clamp(0.0, 100.0) as u8;
+                if self.state.frontlight_percent != next {
+                    self.state.frontlight_percent = next;
+                    self.push_frontlight_signal();
+                }
+            }
+            SliderKind::Warmth => {
+                let next = value.round().clamp(0.0, 100.0) as u8;
+                if self.state.warmth_percent != next {
+                    self.state.warmth_percent = next;
+                    self.push_frontlight_signal();
+                }
+            }
+        }
+        self.slider_draft = None;
+        self.active_slider = None;
+        self.render_partial_page(display);
     }
 
     fn reader_has_modal(&self) -> bool {
@@ -1298,6 +1509,8 @@ impl Shell {
                 self.state.scrubber_preview_page = None;
                 self.state.goto_page_open = false;
                 self.state.goto_page_draft.clear();
+                self.slider_draft = None;
+                self.active_slider = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::CloseReaderModal => {
@@ -1312,11 +1525,9 @@ impl Shell {
                 self.word_select_mode = false;
                 self.word_select_editing_active = false;
                 self.active_selection = None;
+                self.slider_draft = None;
+                self.active_slider = None;
                 self.render(display, RefreshMode::Partial);
-            }
-            Action::ToggleFooterProgress => {
-                self.state.toggle_footer_progress();
-                self.render_typing(display);
             }
             Action::ScrubberPreview(page) => {
                 let last = self
@@ -1421,32 +1632,77 @@ impl Shell {
                 self.state.toc_open = false;
                 self.state.highlights_panel_open = false;
                 self.state.goto_page_open = false;
+                if !self.state.typography_sheet_open {
+                    self.slider_draft = None;
+                    self.active_slider = None;
+                }
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::SetDisplayTab(tab) => {
+                self.state.set_display_tab(tab);
+                self.slider_draft = None;
+                self.active_slider = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::FontLarger => {
                 self.adjust_typography(display, |t| t.increase_font());
+                self.slider_draft = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::FontSmaller => {
                 self.adjust_typography(display, |t| t.decrease_font());
+                self.slider_draft = None;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::SetFontSizeStop(index) => {
+                self.adjust_typography(display, |t| t.set_font_size_stop(index));
+                self.slider_draft = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::CycleMargin => {
                 self.adjust_typography(display, |t| t.cycle_margin());
                 self.render(display, RefreshMode::Partial);
             }
+            Action::SetMarginStop(index) => {
+                self.adjust_typography(display, |t| t.set_margin_stop(index));
+                self.render(display, RefreshMode::Partial);
+            }
             Action::CycleLineHeight => {
                 self.adjust_typography(display, |t| t.cycle_line_height());
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::SetLineHeightStop(index) => {
+                self.adjust_typography(display, |t| t.set_line_height_stop(index));
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleTypeface => {
                 self.adjust_typography(display, |t| {
                     t.typeface = match t.typeface {
-                        ruelle_core::reader::Typeface::Serif => ruelle_core::reader::Typeface::Sans,
-                        ruelle_core::reader::Typeface::Sans => ruelle_core::reader::Typeface::Serif,
+                        Typeface::Serif => Typeface::Sans,
+                        Typeface::Sans => Typeface::Serif,
                     };
                 });
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::SetTypeface(face) => {
+                self.adjust_typography(display, |t| t.typeface = face);
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::SetBrightness(percent) => {
+                let next = percent.min(100);
+                if self.state.frontlight_percent != next {
+                    self.state.frontlight_percent = next;
+                    self.push_frontlight_signal();
+                    self.render_typing(display);
+                }
+            }
+            Action::SetWarmth(percent) => {
+                let next = percent.min(100);
+                if self.state.warmth_percent != next {
+                    self.state.warmth_percent = next;
+                    self.push_frontlight_signal();
+                    self.render_typing(display);
+                }
             }
             Action::OpenStatusMenu(idx) => {
                 self.state.status_menu_book = Some(idx);
@@ -1461,14 +1717,47 @@ impl Shell {
                 self.state.status_menu_book = None;
                 self.render(display, RefreshMode::Partial);
             }
-            Action::SetPageChrome(shown) => {
-                self.state.set_page_chrome(shown);
-                self.render(display, RefreshMode::Full);
+            Action::SelectEdition(book_id) => {
+                if self.state.select_edition(&book_id) {
+                    self.state.status_menu_book = None;
+                    let download = self
+                        .state
+                        .books
+                        .iter()
+                        .find(|b| b.id == book_id && b.needs_download)
+                        .map(|b| (b.id.clone(), b.title.clone()));
+                    if let Some((id, title)) = download {
+                        self.state.set_status(format!("Downloading {title}…"));
+                        self.pending_signals
+                            .push(ShellSignal::RequestDownloadBook { book_id: id });
+                    }
+                    self.render(display, RefreshMode::Partial);
+                }
             }
             Action::SetFullRefreshInterval(pages) => {
                 self.state.set_full_refresh_interval(pages);
                 self.partial_count = 0;
                 self.render_typing(display);
+            }
+            Action::CycleFullRefreshInterval => {
+                let next = match self.state.typography.full_refresh_interval {
+                    1 => 6,
+                    6 => 12,
+                    12 => 0,
+                    _ => 1,
+                };
+                self.state.set_full_refresh_interval(next);
+                self.partial_count = 0;
+                self.render_typing(display);
+            }
+            Action::SetNightMode(dark) => {
+                self.state.set_night_mode(dark);
+                self.render(display, RefreshMode::Full);
+            }
+            Action::ToggleNightMode => {
+                let next = !self.state.typography.night_mode;
+                self.state.set_night_mode(next);
+                self.render(display, RefreshMode::Full);
             }
             Action::ToggleHighlightsPanel => {
                 self.state.highlights_page = 0;
@@ -1723,19 +2012,13 @@ impl Shell {
                 let next =
                     (self.state.frontlight_percent as i16 + delta as i16).clamp(0, 100) as u8;
                 self.state.frontlight_percent = next;
-                self.pending_signals.push(ShellSignal::FrontlightChanged {
-                    brightness: self.state.frontlight_percent,
-                    warmth: self.state.warmth_percent,
-                });
+                self.push_frontlight_signal();
                 self.render_typing(display);
             }
             Action::WarmthDelta(delta) => {
                 let next = (self.state.warmth_percent as i16 + delta as i16).clamp(0, 100) as u8;
                 self.state.warmth_percent = next;
-                self.pending_signals.push(ShellSignal::FrontlightChanged {
-                    brightness: self.state.frontlight_percent,
-                    warmth: self.state.warmth_percent,
-                });
+                self.push_frontlight_signal();
                 self.render_typing(display);
             }
             Action::ExportMarkdown => {
@@ -2046,6 +2329,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::TAP_H;
     use ruelle_platform::{DeviceProfile, DisplaySpec};
 
     struct TestDisplay {
@@ -2180,31 +2464,115 @@ mod tests {
     }
 
     #[test]
-    fn hidden_header_and_footer_give_the_text_more_lines() {
+    fn reading_is_full_screen_and_centre_tap_opens_menu_without_reflowing() {
         let fonts = FontPack::load_default().expect("fonts embedded");
-        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut state = AppState::sample();
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..30 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Paragraph {i}: Tranquillity is nothing else than the good ordering of the mind, kept steady on every page."
+                ));
+            }
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        let mut shell = Shell::new(state, fonts);
         let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
         shell.apply_action(Action::OpenBook(0), &mut display);
-        let text_height = |shell: &Shell| {
-            let f = shell.state.page_frame.expect("frame set by render");
-            f.last_baseline - f.first_baseline
-        };
-        let with_chrome = text_height(&shell);
-        assert!(shell.hit_center(&Action::ToggleFooterProgress).is_some());
+        let w = 1072i32;
+        let h = 1448i32;
 
-        shell.apply_action(Action::SetPageChrome(false), &mut display);
-        assert!(!shell.state.typography.page_chrome);
-        assert!(shell.hit_center(&Action::ToggleFooterProgress).is_none());
-        assert!(
-            text_height(&shell) > with_chrome + 100.0,
-            "text height {with_chrome} with header and footer, {} without",
-            text_height(&shell)
+        // Pure page: no running head or footer, the text frame uses the
+        // whole screen and no footer toggle exists.
+        let frame = shell.state.page_frame.expect("frame set by render");
+        assert!(frame.first_baseline < 120.0);
+        assert!(frame.last_baseline > 1380.0);
+        assert!(shell.hit_center(&Action::ToggleTypography).is_none());
+
+        let before_total = shell.state.active_book().unwrap().total_pages;
+        let before_locators: Vec<_> = shell
+            .state
+            .active_book()
+            .unwrap()
+            .pages
+            .iter()
+            .map(|p| p.locator.clone())
+            .collect();
+        let before_first = shell.state.active_book().unwrap().pages[0]
+            .paragraphs
+            .first()
+            .map(|p| p.text.clone())
+            .unwrap();
+        assert!(before_total >= 3);
+
+        // Centre third opens the reader menu.
+        assert!(shell.handle_input(InputEvent::TouchUp { x: w / 2, y: h / 2 }, &mut display));
+        assert!(shell.state.reader_overlay_open);
+        assert!(shell.hit_center(&Action::OpenBookSearch).is_some());
+        assert!(shell.hit_center(&Action::ToggleToc).is_some());
+        assert!(shell.hit_center(&Action::ToggleHighlightsPanel).is_some());
+        assert!(shell.hit_center(&Action::ToggleTypography).is_some());
+        assert!(shell.hit_center(&Action::OpenGoToPage).is_some());
+        // Opening the menu does not change pagination or the visible text.
+        let book = shell.state.active_book().unwrap();
+        assert_eq!(book.total_pages, before_total);
+        assert_eq!(book.current_page, 0);
+        assert_eq!(
+            book.pages
+                .iter()
+                .map(|p| p.locator.clone())
+                .collect::<Vec<_>>(),
+            before_locators
         );
-        // The reader menu still opens from the top of the page.
-        assert!(shell.hit_center(&Action::ToggleReaderOverlay).is_some());
+        assert_eq!(
+            book.pages[0]
+                .paragraphs
+                .first()
+                .map(|p| p.text.clone())
+                .unwrap(),
+            before_first
+        );
 
-        shell.apply_action(Action::SetPageChrome(true), &mut display);
-        assert_eq!(text_height(&shell), with_chrome);
+        // A second centre tap on the free page hides the menu.
+        assert!(shell.handle_input(InputEvent::TouchUp { x: w / 2, y: h / 2 }, &mut display));
+        assert!(!shell.state.reader_overlay_open);
+
+        // Side taps turn pages; the centre is not a page-turn zone.
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: w * 5 / 6,
+                y: h / 2
+            },
+            &mut display
+        ));
+        assert_eq!(shell.state.active_book().unwrap().current_page, 1);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: w / 6, y: h / 2 }, &mut display));
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: w / 2, y: h / 2 }, &mut display));
+        assert!(shell.state.reader_overlay_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+    }
+
+    #[test]
+    fn old_typography_json_with_page_chrome_loads() {
+        let old = r#"{
+            "font_size_px": 52.0,
+            "line_height": 1.6,
+            "margin_px": 88,
+            "typeface": "sans",
+            "full_refresh_interval": 12,
+            "night_mode": false,
+            "footer_progress": "chapter",
+            "page_chrome": true
+        }"#;
+        let typo: ruelle_core::reader::TypographySettings =
+            serde_json::from_str(old).expect("old settings load");
+        assert_eq!(typo.font_size_px, 52.0);
+        assert_eq!(typo.line_height, 1.6);
+        assert_eq!(typo.margin_px, 88);
+        assert_eq!(typo.typeface, ruelle_core::reader::Typeface::Sans);
+        assert_eq!(typo.full_refresh_interval, 12);
+        assert!(!typo.night_mode);
     }
 
     #[test]
@@ -2519,98 +2887,85 @@ mod tests {
     }
 
     #[test]
-    fn footer_tap_toggles_book_and_chapter_progress_and_persists() {
-        use ruelle_core::reader::FooterProgressMode;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = dir.path().join("ruelle.db");
+    fn reading_position_keeps_the_same_text_across_typography_changes() {
         let fonts = FontPack::load_default().expect("fonts embedded");
-        let mut state = AppState::open(&db, 1072, 1448).expect("open");
-        // Seed a two-chapter book with multiple pages in chapter 1.
-        let mut doc = ruelle_core::reader::BookDocument::from_paragraphs(
-            "Test Book",
-            "Author",
-            "Chapter One",
-            (0..14)
-                .map(|i| {
-                    format!(
-                        "Chapter one paragraph {i}: A calm sea never made a skilled sailor, so read on through many lines of prose."
-                    )
-                })
-                .collect(),
-        );
-        doc.chapters.push(ruelle_core::reader::Chapter {
-            index: 1,
-            spine_index: 1,
-            title: "Chapter Two".into(),
-            href: "ch2.xhtml".into(),
-            paragraphs: vec!["Chapter two begins cleanly on a fresh page.".into()],
-        });
-        doc.toc.push(ruelle_core::reader::TocEntry {
-            title: "Chapter Two".into(),
-            chapter_index: 1,
-        });
-        let mut book = ruelle_core::Book {
-            id: "b-footer".into(),
-            title: doc.title.clone(),
-            author: doc.author.clone(),
-            format: ruelle_core::reader::BookFormat::Epub,
-            file_path: None,
-            file_size: 1024,
-            reading_status: "unread".into(),
-            shelf_tags: Vec::new(),
-            percent: 0,
-            current_page: 0,
-            total_pages: 1,
-            chapter_title: "Chapter One".into(),
-            remote_percent: None,
-            remote_locator: None,
-            last_opened_at: "2026-12-06T12:00:00Z".into(),
-            document: std::sync::Arc::new(doc),
-            pages: std::sync::Arc::new(Vec::new()),
-            chapter_page_ranges: std::sync::Arc::new(Vec::new()),
-            jump_back_page: None,
-            loaded: true,
-            saved_progress: None,
-            reflow_anchor: None,
-            open_failed: false,
-            needs_download: false,
-        };
-        book.repaginate(1072, 1448, &state.typography);
-        state.books.push(book);
-
+        let mut state = AppState::sample();
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..20 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Paragraph {i}: The first visible words should stay on the screen when the type changes size or measure."
+                ));
+            }
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
         let mut shell = Shell::new(state, fonts);
         let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
         shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+        let start_words: Vec<String> = {
+            let book = shell.state.active_book().unwrap();
+            let text = book
+                .active_page()
+                .unwrap()
+                .paragraphs
+                .iter()
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+                .join(" ");
+            text.split_whitespace()
+                .take(5)
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(start_words.len(), 5);
+        for action in [
+            Action::FontLarger,
+            Action::CycleMargin,
+            Action::CycleLineHeight,
+            Action::ToggleTypeface,
+        ] {
+            shell.apply_action(action, &mut display);
+            let book = shell.state.active_book().unwrap();
+            let page_text = book
+                .active_page()
+                .unwrap()
+                .paragraphs
+                .iter()
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                page_text.contains(&start_words.join(" ")),
+                "first words {:?} moved off the page after typography change: {:?}",
+                start_words,
+                page_text
+            );
+        }
+    }
 
-        assert_eq!(
-            shell.state.typography.footer_progress,
-            FooterProgressMode::Book
-        );
-        let (first, last) = shell.state.active_book().unwrap().current_chapter_bounds();
-        assert_eq!(first, 0);
-        assert!(last >= 1, "chapter one should span multiple pages");
-        assert_eq!(
-            shell.state.active_book().unwrap().chapter_progress().0,
-            last
-        );
-
-        // Tap the footer -> switches to Chapter progress without turning page.
-        let (fx, fy) = shell
-            .hit_center(&Action::ToggleFooterProgress)
-            .expect("footer tap zone");
-        assert!(shell.handle_input(InputEvent::TouchUp { x: fx, y: fy }, &mut display));
-        assert_eq!(
-            shell.state.typography.footer_progress,
-            FooterProgressMode::Chapter
-        );
-        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
-
-        // Persists across restart.
-        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
-        assert_eq!(
-            reopened.typography.footer_progress,
-            FooterProgressMode::Chapter
-        );
+    #[test]
+    fn menu_bars_show_book_title_chapter_and_percent() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        assert!(shell.state.reader_overlay_open);
+        // The top bar still has all five actions.
+        for action in [
+            Action::OpenLibrary,
+            Action::OpenBookSearch,
+            Action::ToggleToc,
+            Action::ToggleHighlightsPanel,
+            Action::ToggleTypography,
+        ] {
+            assert!(shell.hit_center(&action).is_some(), "missing {action:?}");
+        }
+        // The bottom bar carries the page scrubber and Go to page.
+        assert!(shell.scrubber_track.is_some());
+        assert!(shell.hit_center(&Action::OpenGoToPage).is_some());
     }
 
     #[test]
@@ -2644,6 +2999,8 @@ mod tests {
         });
         let mut book = ruelle_core::Book {
             id: "b-refresh".into(),
+            work_id: None,
+            has_file: true,
             title: doc.title.clone(),
             author: doc.author.clone(),
             format: ruelle_core::reader::BookFormat::Epub,
@@ -3022,6 +3379,95 @@ mod tests {
     }
 
     #[test]
+    fn book_menu_lists_editions_and_selecting_a_remote_one_starts_download() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        state.books[0].work_id = Some("w-shared".into());
+        state.books[0].has_file = true;
+        state.books[0].format = ruelle_core::reader::BookFormat::Pdf;
+        state.books[0].title = "Postmodern Ethics".into();
+        state.books[0].file_path = Some("/non/local.pdf".into());
+        state.books[0].needs_download = false;
+        let mut remote = state.books[0].clone();
+        remote.id = "b-remote-epub".into();
+        remote.format = ruelle_core::reader::BookFormat::Epub;
+        remote.file_path = None;
+        remote.needs_download = true;
+        remote.loaded = false;
+        state.books.push(remote);
+
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenLibrary, &mut display);
+
+        shell.apply_action(Action::OpenStatusMenu(0), &mut display);
+        assert!(
+            shell
+                .hit_center(&Action::SelectEdition("b-remote-epub".into()))
+                .is_some(),
+            "edition row shown for a two-edition work"
+        );
+        assert!(shell
+            .hit_center(&Action::SelectEdition("b-meditations".into()))
+            .is_some());
+
+        let (x, y) = shell
+            .hit_center(&Action::SelectEdition("b-remote-epub".into()))
+            .unwrap();
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.status_menu_book, None);
+        assert_eq!(
+            shell.state.books[shell
+                .state
+                .preferred_edition_of_book("b-meditations")
+                .unwrap()]
+            .id,
+            "b-remote-epub"
+        );
+        assert!(shell
+            .take_signals()
+            .iter()
+            .any(|s| matches!(s, ShellSignal::RequestDownloadBook { book_id } if book_id == "b-remote-epub")));
+        assert!(shell
+            .state
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.starts_with("Downloading")));
+        assert!(shell
+            .state
+            .store
+            .get_kv("edition_choices")
+            .unwrap()
+            .unwrap_or_default()
+            .contains("b-remote-epub"));
+
+        // Choosing the local edition switches the shown entry without downloading.
+        shell.apply_action(Action::OpenStatusMenu(0), &mut display);
+        let (x, y) = shell
+            .hit_center(&Action::SelectEdition("b-meditations".into()))
+            .unwrap();
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(
+            shell.state.books[shell
+                .state
+                .preferred_edition_of_book("b-meditations")
+                .unwrap()]
+            .id,
+            "b-meditations"
+        );
+        assert!(!shell
+            .take_signals()
+            .iter()
+            .any(|s| matches!(s, ShellSignal::RequestDownloadBook { .. })));
+
+        // A single-edition work shows no edition row.
+        shell.apply_action(Action::OpenStatusMenu(1), &mut display);
+        assert!(shell
+            .hit_center(&Action::SelectEdition("b-meditations".into()))
+            .is_none());
+    }
+
+    #[test]
     fn library_sort_persists_and_recent_follows_opened_books() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("ruelle.db");
@@ -3059,6 +3505,8 @@ mod tests {
                     reading_status: "unread".into(),
                     updated_at: ts.into(),
                     deleted: false,
+                    work_id: None,
+                    has_file: true,
                 })
                 .expect("upsert");
         }
@@ -3193,6 +3641,88 @@ mod tests {
     }
 
     #[test]
+    fn dark_mode_uses_full_refresh_persists_and_keeps_covers_and_sleep_same() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let state = AppState::open(&db, 1072, 1448).expect("open");
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        assert!(!shell.state.typography.night_mode);
+        display.log.clear();
+        shell.apply_action(Action::SetNightMode(true), &mut display);
+        assert!(shell.state.typography.night_mode);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Full),
+            "switching the page palette must use a Full refresh"
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert!(reopened.typography.night_mode, "dark mode persists");
+
+        // The sleep screen and typographic covers are drawn with the light
+        // palette in both themes, so their pixels are identical.
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        state.typography.night_mode = false;
+        let mut light_shell = Shell::new(state, fonts);
+        let mut light_display = TestDisplay::new(DeviceProfile::ClaraBw);
+        light_shell.render_sleep_screen(&mut light_display);
+        let light_pixels = light_display.pixels.clone();
+        light_shell.state.typography.night_mode = true;
+        light_shell.render_sleep_screen(&mut light_display);
+        assert_eq!(light_display.pixels, light_pixels, "sleep screen unchanged");
+
+        let m = Metrics::for_dpi(300);
+        let blank = || {
+            let mut pm = Pixmap::new(300, 400).unwrap();
+            pm.fill(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+            pm
+        };
+        for style in [
+            crate::ui::CoverStyle::Cloth,
+            crate::ui::CoverStyle::Framed,
+            crate::ui::CoverStyle::Linen,
+            crate::ui::CoverStyle::Banded,
+            crate::ui::CoverStyle::Wash,
+        ] {
+            let mut light_cover = blank();
+            draw::set_dark_mode(false);
+            light_shell.cover(
+                &mut light_cover,
+                m,
+                20.0,
+                20.0,
+                200.0,
+                300.0,
+                "Meditations",
+                "Marcus Aurelius",
+                style,
+            );
+            let mut dark_cover = blank();
+            draw::set_dark_mode(true);
+            light_shell.cover(
+                &mut dark_cover,
+                m,
+                20.0,
+                20.0,
+                200.0,
+                300.0,
+                "Meditations",
+                "Marcus Aurelius",
+                style,
+            );
+            draw::set_dark_mode(false);
+            assert_eq!(
+                light_cover.data(),
+                dark_cover.data(),
+                "cover {style:?} changed"
+            );
+        }
+    }
+
+    #[test]
     fn sleep_screen_shows_book_cover_by_default_toggles_and_full_refreshes() {
         use ruelle_core::SleepScreenMode;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3293,6 +3823,8 @@ mod tests {
                         reading_status: status.into(),
                         updated_at: "2026-12-06T12:00:00Z".into(),
                         deleted: false,
+                        work_id: None,
+                        has_file: true,
                     })
                     .expect("upsert book");
             };
@@ -3459,6 +3991,346 @@ mod tests {
             .find(|b| b.id == "b-unread")
             .expect("unread row preserved");
         assert!(unread.needs_download);
+    }
+
+    #[test]
+    fn display_sheet_fits_below_forty_percent_with_large_touch_targets() {
+        for profile in [DeviceProfile::ClaraBw, DeviceProfile::LibraColour] {
+            let mut shell = Shell::new(AppState::sample(), fonts_for());
+            let mut display = TestDisplay::new(profile);
+            shell.apply_action(Action::OpenBook(0), &mut display);
+            shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+            shell.apply_action(Action::ToggleTypography, &mut display);
+            assert!(shell.state.typography_sheet_open);
+            let h = display.spec().height as f32;
+            let m = Metrics::for_dpi(display.spec().dpi);
+            for tab in [DisplayTab::Text, DisplayTab::Light] {
+                shell.apply_action(Action::SetDisplayTab(tab), &mut display);
+                let sheet = shell
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.action == Action::Noop && z.rect.y as f32 > h * 0.5)
+                    .expect("sheet hit zone")
+                    .rect;
+                assert_eq!(sheet.y + sheet.height, display.spec().height);
+                assert!(
+                    (sheet.height as f32) <= (h * 0.40).floor() + 1.0,
+                    "{profile:?} {tab:?} sheet height {} > 40% of {h}",
+                    sheet.height
+                );
+                // Every interactive target drawn on the sheet is at least
+                // TAP_H (~9 mm) in both directions.
+                for zone in &shell.hit_zones {
+                    if zone.rect.y >= sheet.y && !matches!(zone.action, Action::Noop) {
+                        assert!(
+                            zone.rect.height as f32 >= m.px(TAP_H) - 1.0,
+                            "{profile:?} {tab:?} {:?} height {} < TAP_H",
+                            zone.action,
+                            zone.rect.height
+                        );
+                        assert!(
+                            zone.rect.width as f32 >= m.px(TAP_H) - 1.0,
+                            "{profile:?} {tab:?} {:?} width {} < TAP_H",
+                            zone.action,
+                            zone.rect.width
+                        );
+                    }
+                }
+                for zone in &shell.slider_zones {
+                    assert!(zone.touch.height as f32 >= m.px(TAP_H) - 1.0);
+                    assert!(zone.touch.width as f32 >= m.px(TAP_H) - 1.0);
+                }
+            }
+        }
+    }
+
+    fn fonts_for() -> FontPack {
+        FontPack::load_default().expect("fonts embedded")
+    }
+
+    #[test]
+    fn display_sheet_tabs_remember_last_used_and_slider_no_warmth_hidden() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        state.books.push(AppState::sample().books.remove(0));
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        assert_eq!(shell.state.display_tab, DisplayTab::Text);
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Light), &mut display);
+        assert_eq!(shell.state.display_tab, DisplayTab::Light);
+        shell.apply_action(Action::CloseReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        assert_eq!(
+            shell.state.display_tab,
+            DisplayTab::Light,
+            "sheet opens on the tab used last"
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.display_tab, DisplayTab::Light);
+
+        // A panel without a warm light leaves the Warmth row out.
+        display.spec.has_warmth = false;
+        shell.render(&mut display, RefreshMode::Full);
+        let m = Metrics::for_dpi(display.spec().dpi);
+        assert!(shell
+            .slider_zones
+            .iter()
+            .any(|z| z.kind == SliderKind::Brightness));
+        assert!(!shell
+            .slider_zones
+            .iter()
+            .any(|z| z.kind == SliderKind::Warmth));
+        let sheet = shell
+            .hit_zones
+            .iter()
+            .rev()
+            .find(|z| z.action == Action::Noop && z.rect.y as f32 > 700.0)
+            .unwrap()
+            .rect;
+        assert!((sheet.height as f32) <= (1448.0_f32 * 0.40).floor() + 1.0);
+        let _ = m;
+    }
+
+    #[test]
+    fn display_sliders_tap_and_drag_map_to_stops_with_fast_mono_area() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..30 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Paragraph {i}: Slider checks keep the reading place on the same words while the size moves."
+                ));
+            }
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+        let start_words: String = {
+            let b = shell.state.active_book().unwrap();
+            b.active_page()
+                .unwrap()
+                .paragraphs
+                .iter()
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        let zone = shell
+            .slider_zones
+            .iter()
+            .copied()
+            .find(|z| z.kind == SliderKind::FontSize)
+            .expect("font slider");
+        let cy = (zone.touch.y + zone.touch.height / 2) as i32;
+
+        // Tap both ends of the track: min and max fixed stops.
+        display.log.clear();
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: zone.track_x as i32,
+                y: cy,
+            },
+            &mut display
+        ));
+        assert_eq!(
+            shell.state.typography.font_size_px,
+            *ruelle_core::reader::FONT_SIZE_STOPS.first().unwrap()
+        );
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: (zone.track_x + zone.track_w) as i32,
+                y: cy,
+            },
+            &mut display
+        ));
+        assert_eq!(
+            shell.state.typography.font_size_px,
+            *ruelle_core::reader::FONT_SIZE_STOPS.last().unwrap()
+        );
+
+        // Drag: FastMono refreshes only the slider row, then one Partial page.
+        display.log.clear();
+        shell.handle_input(
+            InputEvent::TouchDown {
+                x: zone.track_x as i32,
+                y: cy,
+            },
+            &mut display,
+        );
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::FastMono)
+        );
+        let fast_rect = display.log.last().unwrap().0;
+        assert!(
+            (fast_rect.width as u64 * fast_rect.height as u64)
+                < (display.spec().width as u64 * display.spec().height as u64) / 4,
+            "FastMono must cover only the slider area: {fast_rect:?}"
+        );
+        assert_eq!(
+            (fast_rect.x, fast_rect.y, fast_rect.height),
+            (zone.row.x, zone.row.y, zone.row.height)
+        );
+        let quarter = (zone.track_x + zone.track_w * 0.25) as i32;
+        shell.handle_input(InputEvent::TouchMove { x: quarter, y: cy }, &mut display);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::FastMono)
+        );
+        display.log.clear();
+        shell.handle_input(InputEvent::TouchUp { x: quarter, y: cy }, &mut display);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+        let idx = ruelle_core::reader::nearest_stop_index(
+            0.25 * 12.0,
+            &(0..13).map(|i| i as f32).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            shell.state.typography.font_size_px,
+            ruelle_core::reader::FONT_SIZE_STOPS[idx]
+        );
+        // Reading stays on the same text.
+        let page_text = shell
+            .state
+            .active_book()
+            .unwrap()
+            .active_page()
+            .unwrap()
+            .paragraphs
+            .iter()
+            .map(|p| p.text.clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(page_text.contains(&start_words));
+
+        // Brightness drag changes the light live and releases with Partial.
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Light), &mut display);
+        let light = shell
+            .slider_zones
+            .iter()
+            .copied()
+            .find(|z| z.kind == SliderKind::Brightness)
+            .expect("brightness slider");
+        let ly = (light.touch.y + light.touch.height / 2) as i32;
+        shell.take_signals();
+        display.log.clear();
+        shell.handle_input(
+            InputEvent::TouchDown {
+                x: light.track_x as i32,
+                y: ly,
+            },
+            &mut display,
+        );
+        assert_eq!(shell.state.frontlight_percent, 0);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::FastMono)
+        );
+        let x70 = (light.track_x + light.track_w * 0.70) as i32;
+        shell.handle_input(InputEvent::TouchMove { x: x70, y: ly }, &mut display);
+        assert!((shell.state.frontlight_percent as i16 - 70).abs() <= 1);
+        assert!(shell.take_signals().iter().any(|s| matches!(
+            s,
+            ShellSignal::FrontlightChanged {
+                brightness: 0..=75,
+                ..
+            }
+        )));
+        display.log.clear();
+        shell.handle_input(InputEvent::TouchUp { x: x70, y: ly }, &mut display);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+        shell.handle_input(
+            InputEvent::TouchUp {
+                x: (light.track_x + light.track_w) as i32,
+                y: ly,
+            },
+            &mut display,
+        );
+        assert_eq!(shell.state.frontlight_percent, 100);
+    }
+
+    #[test]
+    fn old_values_between_stops_load_unchanged_and_snap_only_when_changed() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut state = AppState::sample();
+        state.typography.font_size_px = 47.0;
+        state.typography.line_height = 1.56;
+        state.typography.margin_px = 88;
+        let mut shell = Shell::new(state, fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(shell.state.typography.font_size_px, 47.0);
+        assert_eq!(shell.state.typography.line_height, 1.56);
+        assert_eq!(shell.state.typography.margin_px, 88);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        assert_eq!(shell.state.typography.font_size_px, 47.0);
+        assert_eq!(shell.state.typography.line_height, 1.56);
+        assert_eq!(shell.state.typography.margin_px, 88);
+
+        // Tapping a letter moves one stop from the saved value.
+        let (x, y) = shell
+            .hit_center(&Action::FontLarger)
+            .expect("large A control");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.typography.font_size_px, 48.0);
+        let (x, y) = shell
+            .hit_center(&Action::SetLineHeightStop(0))
+            .expect("spacing icon");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.typography.line_height, 1.30);
+        let (x, y) = shell
+            .hit_center(&Action::SetMarginStop(2))
+            .expect("margin icon");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.typography.margin_px, 80);
+    }
+
+    #[test]
+    fn settings_display_rows_share_names_and_cycle_full_refresh() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        assert!(shell.hit_center(&Action::ToggleNightMode).is_some());
+        assert!(shell
+            .hit_center(&Action::CycleFullRefreshInterval)
+            .is_some());
+        assert!(shell.hit_center(&Action::ReindexBooks).is_none());
+        shell.apply_action(Action::OpenStorage, &mut display);
+        assert!(shell.hit_center(&Action::ReindexBooks).is_some());
+        assert_eq!(shell.state.typography.full_refresh_interval, 6);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::CycleFullRefreshInterval, &mut display);
+        assert_eq!(shell.state.typography.full_refresh_interval, 12);
+        shell.apply_action(Action::CycleFullRefreshInterval, &mut display);
+        assert_eq!(shell.state.typography.full_refresh_interval, 0);
+        shell.apply_action(Action::CycleFullRefreshInterval, &mut display);
+        assert_eq!(shell.state.typography.full_refresh_interval, 1);
     }
 
     #[test]

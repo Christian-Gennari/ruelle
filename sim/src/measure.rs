@@ -501,6 +501,8 @@ fn generate_dataset(dir: &Path) -> Result<(), String> {
         };
         store
             .upsert_book(&StoredBook {
+                work_id: None,
+                has_file: true,
                 id: id.clone(),
                 title: title.clone(),
                 author: author.clone(),

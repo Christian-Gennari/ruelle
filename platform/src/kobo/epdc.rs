@@ -150,7 +150,12 @@ pub enum PixelFormat {
 
 /// Map logical Ruelle `RefreshMode` to the exact hardware waveform ID for each
 /// Kobo SoC family (including Kaleido 3 color waveforms on Clara/Libra Colour).
-pub fn select_waveform(epdc: EpdcFamily, is_kaleido3: bool, mode: RefreshMode) -> (u32, u32) {
+pub fn select_waveform(
+    epdc: EpdcFamily,
+    is_kaleido3: bool,
+    dark: bool,
+    mode: RefreshMode,
+) -> (u32, u32) {
     // Returns (waveform_mode, update_mode: 0 = partial, 1 = full)
     match epdc {
         EpdcFamily::Imx6Mxcfb => match mode {
@@ -167,7 +172,10 @@ pub fn select_waveform(epdc: EpdcFamily, is_kaleido3: bool, mode: RefreshMode) -
             (_, RefreshMode::FastMono) => (1, 0), // HWTCON_WAVEFORM_MODE_DU (fast mono)
             (true, RefreshMode::Partial) => (10, 0), // HWTCON_WAVEFORM_MODE_GCC16 partial color
             (true, RefreshMode::Full) => (10, 1), // HWTCON_WAVEFORM_MODE_GCC16 full color
-            (false, RefreshMode::Partial) => (2, 0), // HWTCON_WAVEFORM_MODE_GC16 partial
+            // GLKW16 only redraws black areas when it is sent as a full update.
+            (false, RefreshMode::Partial) if dark => (9, 1), // HWTCON_WAVEFORM_MODE_GLKW16
+            (false, RefreshMode::Full) if dark => (8, 1),    // HWTCON_WAVEFORM_MODE_GCK16
+            (false, RefreshMode::Partial) => (2, 0),         // HWTCON_WAVEFORM_MODE_GC16 partial
             (false, RefreshMode::Full) => (2, 1), // HWTCON_WAVEFORM_MODE_GC16 full flashing clear
         },
     }
@@ -270,6 +278,7 @@ pub struct KoboDisplay {
     spec: DisplaySpec,
     epdc: EpdcFamily,
     is_kaleido3: bool,
+    dark: bool,
     flipped_180: bool,
     marker: u32,
     staging: Vec<u8>,
@@ -406,6 +415,7 @@ impl KoboDisplay {
             epdc,
             is_kaleido3: info.is_kaleido3,
             flipped_180: false,
+            dark: false,
             marker: 1,
             staging: vec![255u8; (width * height * 4) as usize],
         })
@@ -420,7 +430,8 @@ impl KoboDisplay {
             return;
         }
 
-        let (waveform_mode, update_mode) = select_waveform(self.epdc, self.is_kaleido3, mode);
+        let (waveform_mode, update_mode) =
+            select_waveform(self.epdc, self.is_kaleido3, self.dark, mode);
         self.marker = self.marker.wrapping_add(1).max(1);
         let fd = self.fb_file.as_raw_fd();
 
@@ -560,6 +571,10 @@ impl Display for KoboDisplay {
         );
         self.dispatch_epdc_update(rect, mode);
     }
+
+    fn set_dark(&mut self, dark: bool) {
+        self.dark = dark;
+    }
 }
 
 #[cfg(test)]
@@ -576,25 +591,62 @@ mod tests {
     #[test]
     fn waveform_selection_handles_all_three_soc_families_and_kaleido3() {
         assert_eq!(
-            select_waveform(EpdcFamily::Imx6Mxcfb, false, RefreshMode::FastMono),
+            select_waveform(EpdcFamily::Imx6Mxcfb, false, false, RefreshMode::FastMono),
             (4, 0)
         );
         assert_eq!(
-            select_waveform(EpdcFamily::SunxiB300, false, RefreshMode::Full),
+            select_waveform(EpdcFamily::SunxiB300, false, false, RefreshMode::Full),
             (0x04, 1)
         );
         assert_eq!(
-            select_waveform(EpdcFamily::MediatekHwtcon, true, RefreshMode::Partial),
+            select_waveform(
+                EpdcFamily::MediatekHwtcon,
+                true,
+                false,
+                RefreshMode::Partial
+            ),
             (10, 0)
         );
         assert_eq!(
-            select_waveform(EpdcFamily::MediatekHwtcon, false, RefreshMode::Partial),
+            select_waveform(
+                EpdcFamily::MediatekHwtcon,
+                false,
+                false,
+                RefreshMode::Partial
+            ),
             (2, 0)
         );
         assert_eq!(
-            select_waveform(EpdcFamily::MediatekHwtcon, false, RefreshMode::FastMono),
+            select_waveform(
+                EpdcFamily::MediatekHwtcon,
+                false,
+                false,
+                RefreshMode::FastMono
+            ),
             (1, 0)
         );
+    }
+
+    #[test]
+    fn dark_pages_use_the_black_page_waveforms_on_mono_mediatek_only() {
+        let mtk = EpdcFamily::MediatekHwtcon;
+        assert_eq!(
+            select_waveform(mtk, false, true, RefreshMode::Partial),
+            (9, 1)
+        );
+        assert_eq!(select_waveform(mtk, false, true, RefreshMode::Full), (8, 1));
+        for (epdc, kaleido3) in [
+            (mtk, true),
+            (EpdcFamily::Imx6Mxcfb, false),
+            (EpdcFamily::SunxiB300, false),
+        ] {
+            for mode in [RefreshMode::Partial, RefreshMode::Full] {
+                assert_eq!(
+                    select_waveform(epdc, kaleido3, true, mode),
+                    select_waveform(epdc, kaleido3, false, mode)
+                );
+            }
+        }
     }
 
     #[test]

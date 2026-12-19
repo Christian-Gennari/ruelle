@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Free-space reserve kept on disk before each automatic book download (#82).
 pub const MIN_FREE_SPACE_BYTES: u64 = 500 * 1024 * 1024;
@@ -42,7 +42,7 @@ pub enum SyncError {
 impl std::fmt::Display for SyncError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Http(e) => write!(f, "http error: {e}"),
+            Self::Http(e) => write!(f, "{e}"),
             Self::Unauthorized => write!(
                 f,
                 "Nostos no longer accepts this Kobo. Open Settings, unpair, and pair it again."
@@ -65,7 +65,44 @@ impl From<ureq::Error> for SyncError {
     fn from(value: ureq::Error) -> Self {
         match value {
             ureq::Error::Status(401, _) => Self::Unauthorized,
-            other => Self::Http(other.to_string()),
+            ureq::Error::Status(code, _) => {
+                Self::Http(format!("Nostos answered with error {code}"))
+            }
+            ureq::Error::Transport(_) => Self::Http("no answer from Nostos".into()),
+        }
+    }
+}
+
+/// Pauses before the second and third attempt of a request.
+const RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(6)];
+
+/// Sends a request again when the server fails for a moment (5xx), which
+/// Nostos does while its database wakes up. All sync requests are idempotent.
+fn with_retry(
+    cancel: &AtomicBool,
+    pauses: &[Duration],
+    mut send: impl FnMut() -> std::result::Result<ureq::Response, Box<ureq::Error>>,
+) -> Result<ureq::Response> {
+    let mut pauses = pauses.iter();
+    loop {
+        let error = match send() {
+            Ok(resp) => return Ok(resp),
+            Err(e) => e,
+        };
+        eprintln!("ruelled: {error}");
+        let pause = match *error {
+            ureq::Error::Status(500..=599, _) => pauses.next(),
+            _ => None,
+        };
+        let Some(pause) = pause else {
+            return Err((*error).into());
+        };
+        let end = Instant::now() + *pause;
+        while Instant::now() < end {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(SyncError::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(100).min(*pause));
         }
     }
 }
@@ -99,11 +136,19 @@ impl DiskSpace for StatvfsDiskSpace {
     }
 }
 
+pub type ForceOff = Box<dyn Fn() -> std::result::Result<(), String> + Send>;
+
 /// Abstracts Kobo Wi-Fi power-on / power-off so every sync window is strictly
 /// bounded and testable.
 pub trait RadioGate {
     fn power_on(&mut self) -> std::result::Result<(), String>;
     fn power_off(&mut self) -> std::result::Result<(), String>;
+
+    /// A handle that stops the radio at once, also while another thread uses
+    /// this gate. Needed before sleep.
+    fn force_off_handle(&self) -> ForceOff {
+        Box::new(|| Ok(()))
+    }
 
     fn saved_networks(&self) -> std::result::Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
         Ok(Vec::new())
@@ -222,6 +267,13 @@ impl SyncClient {
         if let Ok(mut g) = self.progress_label.lock() {
             *g = label;
         }
+    }
+
+    fn request(
+        &self,
+        mut send: impl FnMut(&ureq::Agent) -> std::result::Result<ureq::Response, Box<ureq::Error>>,
+    ) -> Result<ureq::Response> {
+        with_retry(&self.cancel_flag, &RETRY_PAUSES, || send(&self.agent))
     }
 
     fn api_url(server_url: &str, suffix: &str) -> String {
@@ -380,11 +432,13 @@ impl SyncClient {
             _ => Self::api_url(&server_url, "/library"),
         };
         let lib_resp: LibrarySyncResponse = self
-            .agent
-            .get(&lib_url)
-            .set("Authorization", &auth)
-            .call()
-            .map_err(SyncError::from)?
+            .request(|agent| {
+                agent
+                    .get(&lib_url)
+                    .set("Authorization", &auth)
+                    .call()
+                    .map_err(Box::new)
+            })?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
         let books_updated = lib_resp.books.len();
@@ -431,6 +485,8 @@ impl SyncClient {
                 reading_status,
                 updated_at: b.updated_at.clone(),
                 deleted: b.deleted,
+                work_id: b.work_id.clone(),
+                has_file: b.has_file,
             })?;
             if forget_file {
                 store.clear_book_file(&b.book_id)?;
@@ -447,11 +503,13 @@ impl SyncClient {
             topics_upserted: dirty_topics.iter().map(StoredTopic::to_dto).collect(),
         };
         let topics_resp: TopicsSyncResponse = self
-            .agent
-            .post(&Self::api_url(&server_url, "/topics/sync"))
-            .set("Authorization", &auth)
-            .send_json(&topics_req)
-            .map_err(SyncError::from)?
+            .request(|agent| {
+                agent
+                    .post(&Self::api_url(&server_url, "/topics/sync"))
+                    .set("Authorization", &auth)
+                    .send_json(&topics_req)
+                    .map_err(Box::new)
+            })?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
 
@@ -505,11 +563,13 @@ impl SyncClient {
             annotations: dirty_anns.iter().map(StoredAnnotation::to_dto).collect(),
         };
         let anns_resp: AnnotationsSyncResponse = self
-            .agent
-            .post(&Self::api_url(&server_url, "/annotations/sync"))
-            .set("Authorization", &auth)
-            .send_json(&anns_req)
-            .map_err(SyncError::from)?
+            .request(|agent| {
+                agent
+                    .post(&Self::api_url(&server_url, "/annotations/sync"))
+                    .set("Authorization", &auth)
+                    .send_json(&anns_req)
+                    .map_err(Box::new)
+            })?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
 
@@ -574,11 +634,13 @@ impl SyncClient {
             entries,
         };
         let prog_resp: ProgressSyncResponse = self
-            .agent
-            .post(&Self::api_url(&server_url, "/progress/sync"))
-            .set("Authorization", &auth)
-            .send_json(&prog_req)
-            .map_err(SyncError::from)?
+            .request(|agent| {
+                agent
+                    .post(&Self::api_url(&server_url, "/progress/sync"))
+                    .set("Authorization", &auth)
+                    .send_json(&prog_req)
+                    .map_err(Box::new)
+            })?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
 
@@ -619,31 +681,7 @@ impl SyncClient {
                 .as_deref()
                 .map(DownloadPolicy::from_name)
                 .unwrap_or_default();
-            let mut candidates: Vec<StoredBook> = store
-                .list_books()?
-                .into_iter()
-                .filter(|book| {
-                    if book.deleted || book.file_path.is_some() {
-                        return false;
-                    }
-                    match policy {
-                        DownloadPolicy::All => true,
-                        DownloadPolicy::ReadingOnly => {
-                            book.reading_status == "reading"
-                                || book
-                                    .shelf_tags
-                                    .iter()
-                                    .any(|t| t.eq_ignore_ascii_case("kobo"))
-                        }
-                    }
-                })
-                .collect();
-            // Newest first so recent additions arrive before backlist titles.
-            candidates.sort_by(|a, b| {
-                b.updated_at
-                    .cmp(&a.updated_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
+            let candidates = download_candidates(store.list_books()?, policy);
 
             let total = candidates.len();
             if total > 0 {
@@ -685,6 +723,8 @@ impl SyncClient {
                     reading_status: book.reading_status.clone(),
                     updated_at: book.updated_at.clone(),
                     deleted: false,
+                    work_id: book.work_id.clone(),
+                    has_file: book.has_file,
                 };
                 // One bad file (404, checksum mismatch, dropped connection)
                 // must not block every other book on every later sync. A
@@ -772,6 +812,8 @@ impl SyncClient {
             reading_status: book.reading_status.clone(),
             updated_at: book.updated_at.clone(),
             deleted: book.deleted,
+            work_id: book.work_id.clone(),
+            has_file: book.has_file,
         };
         let saved = self.download_book_inner(&server_url, &auth, &dto)?;
         let mut updated = book;
@@ -805,7 +847,7 @@ impl SyncClient {
             req = req.set("Range", &format!("bytes={existing_len}-"));
         }
 
-        let resp = req.call().map_err(|e| SyncError::Http(e.to_string()))?;
+        let resp = self.request(|_| req.clone().call().map_err(Box::new))?;
         let status = resp.status();
         let append = status == 206 && existing_len > 0;
 
@@ -872,6 +914,79 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Pick at most one automatic download per work: the preferred edition (EPUB
+/// before PDF) only when no edition of that work is already on the Kobo.
+fn download_candidates(books: Vec<StoredBook>, policy: DownloadPolicy) -> Vec<StoredBook> {
+    use std::collections::HashMap;
+    let mut groups: Vec<Vec<StoredBook>> = Vec::new();
+    let mut by_work: HashMap<String, usize> = HashMap::new();
+    for book in books {
+        if book.deleted {
+            continue;
+        }
+        let key = book
+            .work_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("w:{w}"))
+            .unwrap_or_else(|| format!("b:{}", book.id));
+        if let Some(&g) = by_work.get(&key) {
+            groups[g].push(book);
+        } else {
+            by_work.insert(key, groups.len());
+            groups.push(vec![book]);
+        }
+    }
+
+    let eligible_for_policy = |book: &StoredBook| match policy {
+        DownloadPolicy::All => true,
+        DownloadPolicy::ReadingOnly => {
+            book.reading_status == "reading"
+                || book
+                    .shelf_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("kobo"))
+        }
+    };
+
+    let mut out = Vec::new();
+    for group in groups {
+        if group.iter().any(|b| b.file_path.is_some()) {
+            continue;
+        }
+        let chosen = group
+            .into_iter()
+            .filter(|b| b.has_file && eligible_for_policy(b))
+            .min_by(|a, b| {
+                download_format_rank(a)
+                    .cmp(&download_format_rank(b))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        if let Some(book) = chosen {
+            out.push(book);
+        }
+    }
+    // Newest first so recent additions arrive before backlist titles.
+    out.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+fn download_format_rank(book: &StoredBook) -> u8 {
+    if book.format.eq_ignore_ascii_case("epub") {
+        0
+    } else if book.format.eq_ignore_ascii_case("pdf") {
+        1
+    } else {
+        2
+    }
+}
+
 /// The status pushed with a progress entry: the book's own status (set by
 /// reading, or by hand from the library), else one derived from the place.
 fn progress_status(p: &StoredProgress, book: Option<&StoredBook>) -> &'static str {
@@ -882,5 +997,51 @@ fn progress_status(p: &StoredProgress, book: Option<&StoredBook>) -> &'static st
         _ if p.percent >= 98 => "finished",
         _ if p.percent > 0 || p.page_index > 0 => "reading",
         _ => "unread",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(answers: &[u16], cancel: bool) -> (Result<u16>, usize) {
+        let mut sent = 0;
+        let result = with_retry(
+            &AtomicBool::new(cancel),
+            &[Duration::from_millis(1); 2],
+            || {
+                let resp = ureq::Response::new(answers[sent], "x", "").unwrap();
+                sent += 1;
+                if resp.status() < 400 {
+                    Ok(resp)
+                } else {
+                    Err(Box::new(ureq::Error::Status(resp.status(), resp)))
+                }
+            },
+        );
+        (result.map(|r| r.status()), sent)
+    }
+
+    #[test]
+    fn retries_server_errors_twice_and_nothing_else() {
+        assert!(matches!(run(&[504, 500, 200], false), (Ok(200), 3)));
+        let (failed, sent) = run(&[504, 500, 503, 200], false);
+        assert_eq!(sent, 3);
+        assert_eq!(
+            failed.unwrap_err().to_string(),
+            "Nostos answered with error 503"
+        );
+        assert!(matches!(
+            run(&[401, 200], false),
+            (Err(SyncError::Unauthorized), 1)
+        ));
+        assert!(matches!(
+            run(&[404, 200], false),
+            (Err(SyncError::Http(_)), 1)
+        ));
+        assert!(matches!(
+            run(&[500, 200], true),
+            (Err(SyncError::Cancelled), 1)
+        ));
     }
 }

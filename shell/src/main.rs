@@ -67,24 +67,49 @@ fn heartbeat(alive_for_secs: u64) {
 const PRE_SLEEP_SYNC_LIMIT: Duration = Duration::from_secs(15);
 /// Suspend attempts before the shell gives up and stays awake.
 const SUSPEND_ATTEMPTS: u32 = 3;
+/// Time without a touch or button press before the Kobo goes to sleep.
+const AUTO_SLEEP: Duration = Duration::from_secs(15 * 60);
+/// Pause between checks whether the cable is still connected.
+const POWER_CHECK: Duration = Duration::from_secs(2);
 /// Pause between refused suspend attempts.
 const SUSPEND_RETRY_DELAY: Duration = Duration::from_secs(3);
 
-/// Pushes reading progress before sleep, waiting at most `limit`. A sync that
-/// takes longer keeps running in ruelled; the shell does not wait for it.
-fn pre_sleep_sync(socket: &Path, limit: Duration) {
+/// Longest wait for ruelled to power Wi-Fi off before sleep.
+const RADIO_OFF_LIMIT: Duration = Duration::from_secs(20);
+
+/// Sends `req` and waits at most `limit` for the answer.
+fn send_with_limit(
+    socket: &Path,
+    req: DaemonRequest,
+    limit: Duration,
+) -> Option<Result<DaemonResponse, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let socket = socket.to_path_buf();
     thread::spawn(move || {
-        let _ = tx.send(send_daemon_ipc(
-            &socket,
-            &DaemonRequest::SyncNow {
-                reason: SyncReason::PreSleep,
-            },
-        ));
+        let _ = tx.send(send_daemon_ipc(&socket, &req));
     });
-    if rx.recv_timeout(limit).is_err() {
-        eprintln!("ruelle-shell: pre-sleep sync still running after {limit:?}; sleeping anyway");
+    rx.recv_timeout(limit).ok()
+}
+
+/// Pushes reading progress before sleep, waiting at most `limit`.
+fn pre_sleep_sync(socket: &Path, limit: Duration) {
+    let req = DaemonRequest::SyncNow {
+        reason: SyncReason::PreSleep,
+    };
+    if send_with_limit(socket, req, limit).is_none() {
+        eprintln!("ruelle-shell: pre-sleep sync still running after {limit:?}; stopping it");
+    }
+}
+
+/// Powers Wi-Fi off before sleep, whatever still uses it. With Wi-Fi on, the
+/// kernel wakes at once, and the chip can be left in a broken state.
+fn radio_off_before_sleep(socket: &Path) {
+    match send_with_limit(socket, DaemonRequest::RadioOff, RADIO_OFF_LIMIT) {
+        Some(Ok(DaemonResponse::Error { message })) | Some(Err(message)) => {
+            eprintln!("ruelle-shell: Wi-Fi off before sleep failed: {message}");
+        }
+        Some(Ok(_)) => {}
+        None => eprintln!("ruelle-shell: Wi-Fi still not off after {RADIO_OFF_LIMIT:?}"),
     }
 }
 
@@ -104,6 +129,72 @@ fn wake_requested(input: &mut KoboInput, delay: Duration) -> bool {
         thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// Shows the sleep screen and suspends. Returns when the reader wakes the Kobo,
+/// with the active screen drawn again. While the hardware cannot suspend (a
+/// MediaTek Kobo on a cable) it stays on behind the sleep screen, and suspends
+/// as soon as the cable is gone.
+fn sleep_until_woken(
+    shell: &mut Shell,
+    display: &mut KoboDisplay,
+    controls: &mut KoboControls,
+    input: &mut KoboInput,
+    socket: &Path,
+) {
+    // Show the sleep screen and turn the light off first, so the button
+    // answers at once whatever the sync does.
+    shell.render_sleep_screen(display);
+    controls.set_frontlight(0, 0);
+    if shell.state.auto_sync_progress && shell.state.nostos_connected {
+        pre_sleep_sync(socket, PRE_SLEEP_SYNC_LIMIT);
+    }
+    radio_off_before_sleep(socket);
+    let _ = shell.state.store.checkpoint_and_integrity_check();
+    // Presses made while the sleep screen was being prepared must not wake the
+    // Kobo again or put it back to sleep.
+    let _ = input.poll_events();
+    heartbeat(30 * 24 * 3600); // asleep is not hung
+    let mut refused = 0;
+    loop {
+        if !controls.can_suspend() {
+            controls.update_indicator_led();
+            if wake_requested(input, POWER_CHECK) {
+                break;
+            }
+            continue;
+        }
+        match controls.suspend() {
+            Ok(()) => {
+                // Connecting a cable also wakes the Kobo: keep the sleep
+                // screen unless the button or cover was used.
+                let cable = !controls.can_suspend();
+                if cable && !wake_requested(input, Duration::from_millis(500)) {
+                    continue;
+                }
+                // The press that woke the Kobo is still queued; drop it so it
+                // does not start another sleep.
+                thread::sleep(Duration::from_millis(300));
+                let _ = input.poll_events();
+                break;
+            }
+            Err(_) if !controls.can_suspend() => {}
+            Err(e) => {
+                refused += 1;
+                eprintln!("ruelle-shell: {e} (attempt {refused})");
+                // A press while retrying means the reader wants the Kobo
+                // awake: stop trying.
+                if wake_requested(input, SUSPEND_RETRY_DELAY) || refused >= SUSPEND_ATTEMPTS {
+                    break;
+                }
+            }
+        }
+    }
+    heartbeat(120);
+    // Awake again: light, battery and the active screen.
+    controls.set_frontlight(shell.state.frontlight_percent, shell.state.warmth_percent);
+    shell.state.battery_percent = controls.battery_percent();
+    shell.render(display, RefreshMode::Full);
 }
 
 fn send_daemon_ipc(socket: &PathBuf, req: &DaemonRequest) -> Result<DaemonResponse, String> {
@@ -158,6 +249,25 @@ enum KoboExit {
     Relaunch,
 }
 
+/// Open the library store, or keep the screen alive with an empty in-memory
+/// store and a visible message if the database cannot be opened (read-only,
+/// locked or otherwise unavailable).
+fn open_app_state(db_path: &Path, width: u32, height: u32) -> AppState {
+    match AppState::open(db_path, width, height) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!(
+                "ruelle-shell: failed opening store {}: {e}",
+                db_path.display()
+            );
+            let mut state = AppState::empty_offline();
+            state.screen = Screen::Library;
+            state.set_status(format!("Could not open library database: {e}"));
+            state
+        }
+    }
+}
+
 fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, String> {
     let info = detect()
         .ok_or_else(|| "no Kobo hardware detected at /mnt/onboard/.kobo/version".to_string())?;
@@ -184,8 +294,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
 
     heartbeat(180); // startup deadline
     let fonts = FontPack::load_default()?;
-    let mut state = AppState::open(&db_path, display.spec().width, display.spec().height)
-        .map_err(|e| format!("failed opening store {}: {e}", db_path.display()))?;
+    let mut state = open_app_state(&db_path, display.spec().width, display.spec().height);
     state.device_name = info.model_name.clone();
     state.battery_percent = controls.battery_percent();
     controls.set_frontlight(state.frontlight_percent, state.warmth_percent);
@@ -204,6 +313,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
     let mut manual_sync: Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>> = None;
     let mut last_progress_poll = std::time::Instant::now();
     let mut reload_pending = false;
+    let mut last_input = std::time::Instant::now();
 
     // On first launch with an empty library, ask ruelled to index any existing
     // sideloaded EPUB/PDF books in /mnt/onboard/Books/ after the initial frame
@@ -225,50 +335,30 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
 
     loop {
         let events = input.poll_events();
+        let had_events = !events.is_empty();
+        if had_events || manual_sync.is_some() {
+            last_input = std::time::Instant::now();
+        }
+        if last_input.elapsed() >= AUTO_SLEEP {
+            sleep_until_woken(
+                &mut shell,
+                &mut display,
+                &mut controls,
+                &mut input,
+                &socket_path,
+            );
+            last_input = std::time::Instant::now();
+        }
         for ev in events {
             match ev {
                 InputEvent::CoverClosed | InputEvent::ButtonPress(HardwareButton::Power) => {
-                    // Show the sleep screen and turn the light off first, so
-                    // the button answers at once whatever the sync does.
-                    shell.render_sleep_screen(&mut display);
-                    controls.set_frontlight(0, 0);
-                    if shell.state.auto_sync_progress && shell.state.nostos_connected {
-                        pre_sleep_sync(&socket_path, PRE_SLEEP_SYNC_LIMIT);
-                    }
-                    let _ = shell.state.store.checkpoint_and_integrity_check();
-                    // Presses made while the sleep screen was being prepared
-                    // must not wake the Kobo again or put it back to sleep.
-                    let _ = input.poll_events();
-                    heartbeat(30 * 24 * 3600); // asleep is not hung
-                    let mut slept = false;
-                    for attempt in 1..=SUSPEND_ATTEMPTS {
-                        match controls.suspend() {
-                            Ok(()) => {
-                                slept = true;
-                                break;
-                            }
-                            Err(e) => {
-                                eprintln!("ruelle-shell: {e} (attempt {attempt})");
-                                // A press while retrying means the reader wants
-                                // the Kobo awake: stop trying.
-                                if wake_requested(&mut input, SUSPEND_RETRY_DELAY) {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    heartbeat(120);
-                    if slept {
-                        // The press that woke the Kobo is still queued; drop it
-                        // so it does not start another sleep.
-                        thread::sleep(Duration::from_millis(300));
-                        let _ = input.poll_events();
-                    }
-                    // Awake again: light, battery and the active screen.
-                    controls
-                        .set_frontlight(shell.state.frontlight_percent, shell.state.warmth_percent);
-                    shell.state.battery_percent = controls.battery_percent();
-                    shell.render(&mut display, RefreshMode::Full);
+                    sleep_until_woken(
+                        &mut shell,
+                        &mut display,
+                        &mut controls,
+                        &mut input,
+                        &socket_path,
+                    );
                 }
                 other => {
                     if shell.handle_input(other, &mut display) {
@@ -678,6 +768,10 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                 }
             }
         }
+        if had_events {
+            // Handling an event can take long (a USB session, for example).
+            last_input = std::time::Instant::now();
+        }
         if let Some(rx) = &manual_sync {
             match rx.try_recv() {
                 Ok(result) => {
@@ -818,4 +912,23 @@ fn main() {
         "ruelle-shell {} — run via ruelle-sim on desktop, or pass --kobo / --detect / --smoke / --version",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_database_keeps_a_usable_error_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        // A directory where the database file should be cannot be opened.
+        std::fs::create_dir(&db).unwrap();
+        let state = open_app_state(&db, 1072, 1448);
+        assert_eq!(state.screen, Screen::Library);
+        assert!(state
+            .status_banner
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Could not open library database")));
+    }
 }

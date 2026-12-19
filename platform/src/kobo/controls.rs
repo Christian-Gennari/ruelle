@@ -1,7 +1,7 @@
 //! Kobo hardware controls: Frontlight + ComfortLight PRO warmth, battery
 //! gauge, and kernel suspend-to-RAM (`/sys/power/state`).
 
-use crate::kobo::detect::{FrontlightDriver, KoboHardwareInfo};
+use crate::kobo::detect::{EpdcFamily, FrontlightDriver, KoboHardwareInfo};
 use crate::HardwareControls;
 use std::fs::{self, OpenOptions};
 use std::os::unix::io::AsRawFd;
@@ -16,6 +16,9 @@ pub struct KoboControls {
     power_state_path: PathBuf,
     state_extended_path: PathBuf,
     suspend_settle: Duration,
+    /// MediaTek kernels hang, and the Kobo then restarts, when they suspend
+    /// with a charger or computer connected. KOReader has the same guard.
+    hangs_on_external_power: bool,
     last_brightness: u8,
     last_warmth: u8,
     led_root: PathBuf,
@@ -38,6 +41,7 @@ impl KoboControls {
             // before `mem`, or suspend fails or wakes straight back up (the
             // same sequence Nickel and KOReader use).
             suspend_settle: Duration::from_secs(2),
+            hangs_on_external_power: info.epdc == EpdcFamily::MediatekHwtcon,
             last_brightness: 0,
             last_warmth: 0,
             led_root: PathBuf::from("/sys/class/leds"),
@@ -90,6 +94,12 @@ impl KoboControls {
     pub fn with_suspend_settle(mut self, settle: Duration) -> Self {
         self.suspend_settle = settle;
         self
+    }
+
+    fn battery_status(&self) -> Option<String> {
+        let dir = self.battery_dir.as_ref()?;
+        let status = fs::read_to_string(dir.join("status")).ok()?;
+        Some(status.trim().to_ascii_lowercase())
     }
 
     /// Compute white + amber channel values for ComfortLight PRO dual LEDs.
@@ -168,13 +178,15 @@ impl HardwareControls for KoboControls {
     }
 
     fn is_charging(&self) -> bool {
-        let Some(ref dir) = self.battery_dir else {
-            return false;
-        };
-        fs::read_to_string(dir.join("status"))
-            .ok()
-            .map(|s| s.trim().eq_ignore_ascii_case("charging"))
-            .unwrap_or(false)
+        self.battery_status().as_deref() == Some("charging")
+    }
+
+    fn can_suspend(&self) -> bool {
+        // A full battery on the cable reports "Full" or "Not charging".
+        !self.hangs_on_external_power
+            || self
+                .battery_status()
+                .is_none_or(|status| status == "discharging")
     }
 
     fn suspend(&mut self) -> Result<(), String> {
@@ -188,8 +200,12 @@ impl HardwareControls for KoboControls {
         std::thread::sleep(self.suspend_settle);
         // SAFETY: sync(2) takes no arguments and cannot fail.
         unsafe { libc::sync() };
-        let result =
-            fs::write(&self.power_state_path, "mem\n").map_err(|e| format!("suspend refused: {e}"));
+        // Checked last: the cable may have been connected during the pause.
+        let result = if self.can_suspend() {
+            fs::write(&self.power_state_path, "mem\n").map_err(|e| format!("suspend refused: {e}"))
+        } else {
+            Err("not suspending on external power".into())
+        };
         if extended {
             let _ = fs::write(&self.state_extended_path, "0\n");
         }
@@ -282,6 +298,11 @@ mod tests {
         assert_eq!(ctrl.battery_percent(), 73);
         assert!(ctrl.is_charging());
 
+        fs::write(
+            tmp.join("sys/class/power_supply/bat/status"),
+            "Discharging\n",
+        )
+        .unwrap();
         assert!(ctrl.suspend().is_ok());
         assert_eq!(fs::read_to_string(&pstate).unwrap().trim(), "mem");
         // The extended state is set for the suspend and cleared after waking.
@@ -300,6 +321,42 @@ mod tests {
             .with_state_extended_path(tmp.join("missing-dir/state-extended"))
             .with_suspend_settle(Duration::ZERO);
         assert!(refused.suspend().is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mediatek_kobos_never_suspend_on_external_power() {
+        let tmp = std::env::temp_dir().join("ruelle-kobo-suspend-power-test");
+        for (model, mediatek) in [("395", true), ("388", false)] {
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(tmp.join("mnt/onboard/.kobo")).unwrap();
+            fs::write(
+                tmp.join("mnt/onboard/.kobo/version"),
+                format!("N000,4.46,00000000-0000-0000-0000-000000000{model}"),
+            )
+            .unwrap();
+            let mut info = detect_from_root(&tmp).unwrap();
+            assert_eq!(info.epdc == EpdcFamily::MediatekHwtcon, mediatek);
+            info.battery_dir = Some(tmp.clone());
+            let state = tmp.join("state");
+            let mut ctrl = KoboControls::from_info(&info)
+                .with_power_state_path(state.clone())
+                .with_state_extended_path(tmp.join("missing-dir/state-extended"))
+                .with_suspend_settle(Duration::ZERO);
+            for (status, powered) in [
+                ("Discharging", false),
+                ("Charging", true),
+                ("Full", true),
+                ("Not charging", true),
+            ] {
+                fs::write(tmp.join("status"), format!("{status}\n")).unwrap();
+                let _ = fs::remove_file(&state);
+                let sleeps = !(mediatek && powered);
+                assert_eq!(ctrl.can_suspend(), sleeps, "{model} {status}");
+                assert_eq!(ctrl.suspend().is_ok(), sleeps, "{model} {status}");
+                assert_eq!(state.exists(), sleeps, "{model} {status}");
+            }
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

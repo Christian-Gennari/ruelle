@@ -13,7 +13,7 @@ use ruelle_protocol::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -63,6 +63,14 @@ pub struct StoredBook {
     pub reading_status: String,
     pub updated_at: String,
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default = "stored_book_has_file_default")]
+    pub has_file: bool,
+}
+
+fn stored_book_has_file_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,10 +207,52 @@ impl RuelleStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(&path_buf)?;
+        match Self::open_at(&path_buf) {
+            Ok(store) => Ok(store),
+            Err(err) if is_database_corruption(&err) || is_file_missing(&err) => {
+                // ruelle-shell and ruelled open the database at the same time.
+                // Only one may move the damaged file; the other must then use
+                // the new one, not move it away too. A file that vanished while
+                // it was being read is that move in progress.
+                let mut lock_path = path_buf.as_os_str().to_os_string();
+                lock_path.push(".recovery-lock");
+                let lock = std::fs::File::create(lock_path)?;
+                lock.lock()?;
+                match Self::open_at(&path_buf) {
+                    Err(err) if is_database_corruption(&err) => {
+                        preserve_damaged_database(&path_buf)?;
+                        Self::open_at(&path_buf)
+                    }
+                    result => result,
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_at(path: &Path) -> Result<Self> {
+        let existing_nonempty = match std::fs::metadata(path) {
+            Ok(meta) => meta.is_file() && meta.len() > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if existing_nonempty && !has_sqlite_header(path)? {
+            return Err(StoreError::Integrity(format!(
+                "{} is not a SQLite database",
+                path.display()
+            )));
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        if existing_nonempty {
+            let status: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            if !status.eq_ignore_ascii_case("ok") {
+                return Err(StoreError::Integrity(status));
+            }
+        }
         let store = Self {
             conn,
-            path: Some(path_buf),
+            path: Some(path.to_path_buf()),
         };
         store.configure_and_migrate()?;
         Ok(store)
@@ -241,14 +291,38 @@ impl RuelleStore {
         Ok(())
     }
 
+    /// ruelle-shell and ruelled open the database at the same time. SQLite
+    /// does not wait for the busy timeout when two connections switch to WAL
+    /// together, so wait here instead.
     fn configure_and_migrate(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.try_configure_and_migrate() {
+                Err(err) if is_database_busy(&err) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn try_configure_and_migrate(&self) -> Result<()> {
         self.conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
-
+            ",
+        )?;
+        // One writer at a time: the column check below must not race with the
+        // same migration in the other process.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        tx.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS books (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -261,7 +335,9 @@ impl RuelleStore {
                 shelf_tags_json TEXT NOT NULL DEFAULT '[]',
                 reading_status TEXT NOT NULL DEFAULT 'unread',
                 updated_at TEXT NOT NULL,
-                deleted INTEGER NOT NULL DEFAULT 0
+                deleted INTEGER NOT NULL DEFAULT 0,
+                work_id TEXT,
+                has_file INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE INDEX IF NOT EXISTS idx_books_sha256 ON books(file_sha256);
@@ -343,9 +419,27 @@ impl RuelleStore {
                 value TEXT NOT NULL
             );
 
-            PRAGMA user_version = 1;
+            PRAGMA user_version = 2;
             ",
         )?;
+
+        // Databases made before editions existed lack these columns. Adding
+        // them keeps every existing row as its own book with a file.
+        let mut columns = Vec::new();
+        {
+            let mut stmt = tx.prepare("PRAGMA table_info(books)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for row in rows {
+                columns.push(row?);
+            }
+        }
+        if !columns.iter().any(|c| c == "work_id") {
+            tx.execute_batch("ALTER TABLE books ADD COLUMN work_id TEXT;")?;
+        }
+        if !columns.iter().any(|c| c == "has_file") {
+            tx.execute_batch("ALTER TABLE books ADD COLUMN has_file INTEGER NOT NULL DEFAULT 1;")?;
+        }
+        tx.commit()?;
 
         // Seed Nostos's 6 built-in TopicKinds if the table is empty.
         let kind_count: i64 = self
@@ -403,8 +497,9 @@ impl RuelleStore {
         self.conn.execute(
             "INSERT INTO books(
                 id, title, author, format, file_path, file_sha256, file_size,
-                cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                work_id, has_file
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 author = excluded.author,
@@ -416,7 +511,9 @@ impl RuelleStore {
                 shelf_tags_json = excluded.shelf_tags_json,
                 reading_status = excluded.reading_status,
                 updated_at = excluded.updated_at,
-                deleted = excluded.deleted",
+                deleted = excluded.deleted,
+                work_id = COALESCE(excluded.work_id, books.work_id),
+                has_file = excluded.has_file",
             params![
                 book.id,
                 book.title,
@@ -430,6 +527,8 @@ impl RuelleStore {
                 book.reading_status,
                 book.updated_at,
                 if book.deleted { 1 } else { 0 },
+                book.work_id,
+                if book.has_file { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -439,7 +538,8 @@ impl RuelleStore {
         self.conn
             .query_row(
                 "SELECT id, title, author, format, file_path, file_sha256, file_size,
-                        cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+                        cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                        work_id, has_file
                  FROM books WHERE id = ?1",
                 params![id],
                 row_to_book,
@@ -455,7 +555,8 @@ impl RuelleStore {
         self.conn
             .query_row(
                 "SELECT id, title, author, format, file_path, file_sha256, file_size,
-                        cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+                        cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                        work_id, has_file
                  FROM books WHERE file_sha256 = ?1 AND deleted = 0 LIMIT 1",
                 params![sha256],
                 row_to_book,
@@ -477,7 +578,8 @@ impl RuelleStore {
     pub fn list_book_files(&self) -> Result<Vec<StoredBook>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, author, format, file_path, file_sha256, file_size,
-                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                    work_id, has_file
              FROM books WHERE file_path IS NOT NULL",
         )?;
         let rows = stmt.query_map([], row_to_book)?;
@@ -491,7 +593,8 @@ impl RuelleStore {
     pub fn list_books(&self) -> Result<Vec<StoredBook>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, author, format, file_path, file_sha256, file_size,
-                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted
+                    cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+                    work_id, has_file
              FROM books WHERE deleted = 0
              ORDER BY updated_at DESC, title ASC",
         )?;
@@ -1528,6 +1631,90 @@ impl RuelleStore {
     }
 }
 
+fn has_sqlite_header(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    let mut file = std::fs::File::open(path)?;
+    let mut read = 0usize;
+    while read < header.len() {
+        let n = file.read(&mut header[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    Ok(read == header.len() && &header == b"SQLite format 3\0")
+}
+
+fn is_file_missing(err: &StoreError) -> bool {
+    matches!(err, StoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn is_database_busy(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Sql(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn is_database_corruption(err: &StoreError) -> bool {
+    match err {
+        StoreError::Integrity(_) => true,
+        StoreError::Sql(rusqlite::Error::SqliteFailure(e, _)) => matches!(
+            e.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+/// Move a damaged database (and its WAL sidecars) next to the new one so no
+/// user data is ever deleted. SQLite can still inspect the backup if needed.
+fn preserve_damaged_database(path: &Path) -> Result<()> {
+    let mut attempt = 0usize;
+    let backup = loop {
+        let mut candidate = path.as_os_str().to_os_string();
+        if attempt == 0 {
+            candidate.push(".corrupt");
+        } else {
+            candidate.push(format!(".corrupt.{attempt}"));
+        }
+        let candidate = PathBuf::from(candidate);
+        let mut sidecar = candidate.as_os_str().to_os_string();
+        sidecar.push("-wal");
+        if !candidate.exists() && !Path::new(&sidecar).exists() {
+            break candidate;
+        }
+        attempt += 1;
+        if attempt > 1000 {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "cannot choose a backup name for the damaged database",
+            )));
+        }
+    };
+    std::fs::rename(path, &backup)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut src = path.as_os_str().to_os_string();
+        src.push(suffix);
+        let src = PathBuf::from(src);
+        if src.exists() {
+            let mut dst = backup.as_os_str().to_os_string();
+            dst.push(suffix);
+            match std::fs::rename(&src, PathBuf::from(dst)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
@@ -1659,6 +1846,8 @@ fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBook> {
         reading_status: r.get(9)?,
         updated_at: r.get(10)?,
         deleted: r.get::<_, i64>(11)? != 0,
+        work_id: r.get(12)?,
+        has_file: r.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -1795,6 +1984,8 @@ mod tests {
             reading_status: "reading".into(),
             updated_at: "2026-12-06T12:00:00Z".into(),
             deleted: false,
+            work_id: None,
+            has_file: true,
         }
     }
 
@@ -1909,5 +2100,52 @@ mod tests {
         assert_eq!(jumped.percent, 42);
         assert_eq!(jumped.locator, "epubcfi(/6/8!/4/10)");
         assert!(jumped.remote_locator.is_none());
+    }
+
+    #[test]
+    fn old_database_without_work_columns_migrates_and_keeps_books() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    file_path TEXT,
+                    file_sha256 TEXT NOT NULL DEFAULT '',
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    cover_sha256 TEXT,
+                    shelf_tags_json TEXT NOT NULL DEFAULT '[]',
+                    reading_status TEXT NOT NULL DEFAULT 'unread',
+                    updated_at TEXT NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO books(id, title, author, format, file_path, updated_at)
+                VALUES ('old-book', 'Old Book', 'An Author', 'epub', NULL, '2026-12-01T00:00:00Z');
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let store = RuelleStore::open(&db).unwrap();
+        let old = store.get_book("old-book").unwrap().unwrap();
+        assert_eq!(old.work_id, None);
+        assert!(old.has_file);
+
+        let mut updated = old;
+        updated.work_id = Some("work-42".into());
+        updated.has_file = false;
+        store.upsert_book(&updated).unwrap();
+        let reloaded = store.get_book("old-book").unwrap().unwrap();
+        assert_eq!(reloaded.work_id.as_deref(), Some("work-42"));
+        assert!(!reloaded.has_file);
+        // Re-opening an already migrated database keeps working.
+        let reopened = RuelleStore::open(&db).unwrap();
+        let again = reopened.get_book("old-book").unwrap().unwrap();
+        assert_eq!(again.work_id.as_deref(), Some("work-42"));
+        assert!(!again.has_file);
     }
 }

@@ -25,8 +25,8 @@ pub(crate) const NAV_H: f32 = 112.0;
 pub(crate) const BANNER_H: f32 = 96.0;
 /// Standard button height (~9 mm).
 pub(crate) const BUTTON_H: f32 = 104.0;
-/// Minimum touch target (~7.5 mm) for text links and tabs.
-pub(crate) const TAP_H: f32 = 88.0;
+/// Minimum touch target (~9 mm) for text links and tabs.
+pub(crate) const TAP_H: f32 = 108.0;
 
 /// Left side of a running head.
 pub(crate) enum Head<'a> {
@@ -393,8 +393,8 @@ impl Shell {
     ) -> f32 {
         let w = pixmap.width() as f32;
         let margin = m.margin(w);
-        let size = m.sp(22.0);
-        let ctrl_size = m.sp(20.0);
+        let size = m.sp(24.0);
+        let ctrl_size = m.sp(22.0);
         let row_h = m.px(TAP_H);
         let first_base = top + row_h / 2.0 + size * 0.36;
         let gap = m.px(32.0);
@@ -423,7 +423,7 @@ impl Shell {
                 limit = w - margin;
             }
             let base = row_top + row_h / 2.0 + size * 0.36;
-            let color = if *active { ink::ink() } else { ink::faint() };
+            let color = if *active { ink::ink() } else { ink::muted() };
             self.caps(pixmap, label, size, x, base, color);
             if *active {
                 fill_rect(pixmap, x, base + m.px(12.0), tw, m.px(4.0), ink::ink());
@@ -914,6 +914,33 @@ impl Shell {
         }
     }
 
+    /// Thin slider track, thick filled part and round knob, shared by the
+    /// reader scrubber and the Display sheet sliders.
+    pub(crate) fn slider_track(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        track_y: f32,
+        w: f32,
+        frac: f32,
+    ) {
+        let frac = frac.clamp(0.0, 1.0);
+        fill_rect(pixmap, x, track_y - m.px(2.0), w, m.px(4.0), ink::wash());
+        fill_rect(
+            pixmap,
+            x,
+            track_y - m.px(3.0),
+            w * frac,
+            m.px(6.0),
+            ink::ink(),
+        );
+        let knob_x = x + w * frac;
+        let knob_r = m.px(16.0);
+        fill_circle(pixmap, knob_x, track_y, knob_r, ink::paper());
+        stroke_circle(pixmap, knob_x, track_y, knob_r, ink::ink(), m.px(4.0));
+    }
+
     /// Hairline progress rule with a heavy read portion and a dot at your
     /// place.
     #[allow(clippy::too_many_arguments)]
@@ -976,7 +1003,7 @@ pub(crate) fn draw_gear(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
 
 /// One of five bookcloth cover styles, picked from the title so a book keeps
 /// its look. Used when a book has no cover image.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum CoverStyle {
     /// Dark cloth, white italic title, inner frame line.
     Cloth,
@@ -1005,6 +1032,215 @@ impl CoverStyle {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FittedText {
+    pub(crate) size: f32,
+    pub(crate) lines: Vec<String>,
+}
+
+/// Fit `text` inside `max_width` and at most `max_lines`, stepping the size
+/// down from `max_size` to `min_size` in 1 px steps.
+///
+/// Wrapping breaks at spaces and at existing hyphens first. Only when a word
+/// is still wider than the line at `min_size` is it broken with a visible
+/// hyphen, so a word is never split silently.
+pub(crate) fn fit_wrapped_text(
+    font: &FontArc,
+    text: &str,
+    max_width: f32,
+    max_lines: usize,
+    max_size: f32,
+    min_size: f32,
+    tracking_em: f32,
+) -> FittedText {
+    let min_size = min_size.min(max_size);
+    let mut size = max_size;
+    loop {
+        if let Some(lines) =
+            wrap_at_size(font, text, max_width, max_lines, size, tracking_em, false)
+        {
+            return FittedText { size, lines };
+        }
+        if size <= min_size + 0.01 {
+            break;
+        }
+        size = (size - 1.0).max(min_size);
+    }
+    let lines = wrap_at_size(
+        font,
+        text,
+        max_width,
+        max_lines,
+        min_size,
+        tracking_em,
+        true,
+    )
+    .unwrap_or_default();
+    let lines = clamp_lines_wordwise(font, lines, max_width, max_lines, min_size, tracking_em);
+    FittedText {
+        size: min_size,
+        lines,
+    }
+}
+
+fn text_width(font: &FontArc, text: &str, size: f32, tracking_em: f32) -> f32 {
+    measure_tracked(font, text, size, size * tracking_em)
+}
+
+fn hyphen_chunks(word: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut chars = word.chars().peekable();
+    while let Some(ch) = chars.next() {
+        current.push(ch);
+        if matches!(ch, '-' | '\u{2010}') && chars.peek().is_some() {
+            chunks.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Break an overlong word at character boundaries with a visible hyphen on
+/// every piece except the last.
+fn hyphenate_word(
+    font: &FontArc,
+    word: &str,
+    size: f32,
+    max_width: f32,
+    tracking_em: f32,
+) -> Vec<String> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let mut end = start + 1;
+        let mut candidate = String::new();
+        for (offset, ch) in chars[start..].iter().enumerate() {
+            candidate.push(*ch);
+            let is_last = start + offset + 1 == chars.len();
+            let test = if is_last {
+                candidate.clone()
+            } else {
+                format!("{candidate}-")
+            };
+            if text_width(font, &test, size, tracking_em) <= max_width || offset == 0 {
+                end = start + offset + 1;
+            } else {
+                break;
+            }
+        }
+        let mut piece: String = chars[start..end].iter().collect();
+        if end < chars.len() {
+            piece.push('-');
+        }
+        pieces.push(piece);
+        start = end;
+    }
+    pieces
+}
+
+/// Wrap one candidate size. Returns `None` when the size cannot fit `max_lines`
+/// (and in non-emergency mode cannot fit a word without splitting it).
+fn wrap_at_size(
+    font: &FontArc,
+    text: &str,
+    max_width: f32,
+    max_lines: usize,
+    size: f32,
+    tracking_em: f32,
+    emergency: bool,
+) -> Option<Vec<String>> {
+    let mut units: Vec<(String, bool)> = Vec::new();
+    for word in text.split_whitespace() {
+        let chunks = hyphen_chunks(word);
+        let has_existing_break = chunks.len() > 1;
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let space_before = i == 0;
+            if text_width(font, &chunk, size, tracking_em) > max_width {
+                if !emergency {
+                    return None;
+                }
+                for (j, piece) in hyphenate_word(font, &chunk, size, max_width, tracking_em)
+                    .into_iter()
+                    .enumerate()
+                {
+                    units.push((piece, space_before && j == 0));
+                }
+            } else {
+                units.push((chunk, space_before || !has_existing_break));
+            }
+        }
+    }
+    if units.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for (unit, space_before) in units {
+        let sep = if current.is_empty() {
+            ""
+        } else if space_before {
+            " "
+        } else {
+            ""
+        };
+        let candidate = format!("{current}{sep}{unit}");
+        if text_width(font, &candidate, size, tracking_em) <= max_width {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        if text_width(font, &unit, size, tracking_em) > max_width && !emergency {
+            return None;
+        }
+        current = unit;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if !emergency && max_lines > 0 && lines.len() > max_lines {
+        return None;
+    }
+    Some(lines)
+}
+
+fn clamp_lines_wordwise(
+    font: &FontArc,
+    mut lines: Vec<String>,
+    max_width: f32,
+    max_lines: usize,
+    size: f32,
+    tracking_em: f32,
+) -> Vec<String> {
+    if max_lines == 0 || lines.len() <= max_lines {
+        return lines;
+    }
+    lines.truncate(max_lines);
+    if let Some(last) = lines.last_mut() {
+        let mut text = last.clone();
+        loop {
+            let candidate = format!("{text}…");
+            if text_width(font, &candidate, size, tracking_em) <= max_width {
+                *last = candidate;
+                break;
+            }
+            if let Some(pos) = text.rfind(' ') {
+                text.truncate(pos);
+            } else {
+                *last = truncate_to_width(font, &format!("{text}…"), size, max_width);
+                break;
+            }
+        }
+    }
+    lines
+}
+
 impl Shell {
     /// Typographic bound cover with a spine strip on the left.
     #[allow(clippy::too_many_arguments)]
@@ -1020,20 +1256,22 @@ impl Shell {
         author: &str,
         style: CoverStyle,
     ) {
+        // Covers always use the light palette, never the dark page tokens.
+        let _light = crate::draw::force_light_palette();
         let spine = (w * 0.05).max(m.px(6.0));
         let pad_l = spine + w * 0.09;
         let pad_r = w * 0.08;
         let text_w = w - pad_l - pad_r;
         let (bg, spine_c, fg, sub) = match style {
             CoverStyle::Cloth => (ink::cloth(), ink::ink(), ink::paper(), ink::wash()),
-            CoverStyle::Framed => (ink::paper(), ink::ink(), ink::ink(), ink::muted()),
+            CoverStyle::Framed => (ink::paper(), ink::ink(), ink::ink(), ink::ink()),
             CoverStyle::Linen => (
                 ink::linen(),
                 Color::from_rgba8(58, 58, 58, 255),
                 ink::ink(),
                 ink::ink(),
             ),
-            CoverStyle::Banded => (ink::paper(), ink::ink(), ink::ink(), ink::muted()),
+            CoverStyle::Banded => (ink::paper(), ink::ink(), ink::ink(), ink::ink()),
             CoverStyle::Wash => (ink::wash(), ink::linen(), ink::ink(), ink::ink()),
         };
         fill_rect(pixmap, x, y, w, h, bg);
@@ -1042,23 +1280,47 @@ impl Shell {
         }
         fill_rect(pixmap, x, y, spine, h, spine_c);
 
-        let ts = (w * 0.15).clamp(m.sp(20.0), m.sp(44.0));
-        let as_ = (w * 0.062).clamp(m.sp(12.0), m.sp(20.0));
         let italic = matches!(style, CoverStyle::Cloth | CoverStyle::Linen);
         let font = if italic {
             self.fonts.serif_italic.clone()
         } else {
             self.fonts.serif.clone()
         };
-        let lines = crate::draw::wrap_clamped(&font, title, ts, text_w, 3);
+        let author_upper = author.to_uppercase();
+        let author_pref = (w * 0.068).clamp(m.sp(13.5), m.sp(21.5));
+        let author_fit = fit_wrapped_text(
+            &self.fonts.sans_bold,
+            &author_upper,
+            text_w,
+            2,
+            author_pref,
+            m.sp(11.0),
+            0.16,
+        );
+        let as_ = author_fit.size;
+        let author_lines = author_fit.lines;
+        let author_line_h = as_ * 1.4;
+        let author_span = author_line_h * author_lines.len().saturating_sub(1) as f32;
+
+        let title_pref = (w * 0.15).clamp(m.sp(20.0), m.sp(44.0));
+        let title_min = m.sp(20.0);
+        let mut max_ts = title_pref;
+        let title_fit = loop {
+            let fitted = fit_wrapped_text(&font, title, text_w, 3, max_ts, title_min, 0.0);
+            if cover_title_fits(style, h, fitted.size, fitted.lines.len(), as_, author_span)
+                || fitted.size <= title_min + 0.01
+            {
+                break fitted;
+            }
+            if max_ts <= title_min + 0.01 {
+                break fitted;
+            }
+            max_ts = (fitted.size - 1.0).max(title_min);
+        };
+        let ts = title_fit.size;
+        let lines = title_fit.lines;
         let line_h = ts * 1.08;
         let block_h = line_h * lines.len() as f32;
-        let author_caps = truncate_to_width(
-            &self.fonts.sans_bold,
-            &author.to_uppercase(),
-            as_,
-            text_w / 1.16,
-        );
 
         match style {
             CoverStyle::Cloth | CoverStyle::Framed => {
@@ -1091,15 +1353,12 @@ impl Shell {
                 }
                 let rule_y = by - line_h + ts * 0.55;
                 draw_hline(pixmap, cx - w * 0.08, rule_y, cx + w * 0.08, fg, m.px(2.0));
-                let aw = self.caps_width(&author_caps, as_);
-                self.caps(
-                    pixmap,
-                    &author_caps,
-                    as_,
-                    cx - aw / 2.0,
-                    rule_y + as_ * 1.9,
-                    sub,
-                );
+                let mut ay = rule_y + as_ * 1.9;
+                for line in &author_lines {
+                    let aw = self.caps_width(line, as_);
+                    self.caps(pixmap, line, as_, cx - aw / 2.0, ay, sub);
+                    ay += author_line_h;
+                }
             }
             CoverStyle::Linen => {
                 draw_hline(
@@ -1110,12 +1369,16 @@ impl Shell {
                     ink::ink(),
                     m.px(2.0),
                 );
-                let mut by = y + h - h * 0.10 - as_ * 1.8 - block_h + ts * 0.8;
+                let mut ay = y + h - h * 0.08 - author_span;
+                for line in &author_lines {
+                    self.caps(pixmap, line, as_, x + pad_l, ay, sub);
+                    ay += author_line_h;
+                }
+                let mut by = y + h - h * 0.10 - as_ * 1.8 - author_span - block_h + ts * 0.8;
                 for line in &lines {
                     draw_text(pixmap, &font, line, ts, x + pad_l, by, fg);
                     by += line_h;
                 }
-                self.caps(pixmap, &author_caps, as_, x + pad_l, y + h - h * 0.08, sub);
             }
             CoverStyle::Banded => {
                 fill_rect(pixmap, x + spine, y, w - spine, h * 0.34, ink::ink());
@@ -1124,30 +1387,62 @@ impl Shell {
                     draw_text(pixmap, &font, line, ts, x + pad_l, by, fg);
                     by += line_h;
                 }
-                self.caps(
-                    pixmap,
-                    &author_caps,
-                    as_,
-                    x + pad_l,
-                    by - line_h + ts * 0.3 + as_ * 1.8,
-                    sub,
-                );
+                let mut ay = by - line_h + ts * 0.3 + as_ * 1.8;
+                for line in &author_lines {
+                    self.caps(pixmap, line, as_, x + pad_l, ay, sub);
+                    ay += author_line_h;
+                }
             }
             CoverStyle::Wash => {
-                self.caps(
-                    pixmap,
-                    &author_caps,
-                    as_,
-                    x + pad_l,
-                    y + h * 0.08 + as_,
-                    sub,
-                );
+                let mut ay = y + h * 0.08 + as_;
+                for line in &author_lines {
+                    self.caps(pixmap, line, as_, x + pad_l, ay, sub);
+                    ay += author_line_h;
+                }
                 let mut by = y + h - h * 0.08 - block_h + ts * 0.8;
                 for line in &lines {
                     draw_text(pixmap, &font, line, ts, x + pad_l, by, fg);
                     by += line_h;
                 }
             }
+        }
+    }
+}
+
+/// Whether a title size and author block keep the cover furniture inside the
+/// card for the given cover style.
+fn cover_title_fits(
+    style: CoverStyle,
+    h: f32,
+    ts: f32,
+    title_lines: usize,
+    as_: f32,
+    author_span: f32,
+) -> bool {
+    let line_h = ts * 1.08;
+    let block_h = line_h * title_lines.max(1) as f32;
+    match style {
+        CoverStyle::Cloth | CoverStyle::Framed => {
+            let first = (h - block_h) / 2.0 - h * 0.04 + ts * 0.8;
+            let last = first + line_h * title_lines.saturating_sub(1) as f32;
+            let rule = last + ts * 0.55;
+            let author_bottom = rule + as_ * 1.9 + author_span + as_ * 0.2;
+            first - ts * 0.78 >= h * 0.04 && author_bottom <= h * 0.96
+        }
+        CoverStyle::Linen => {
+            let by = h - h * 0.10 - as_ * 1.8 - author_span - block_h + ts * 0.8;
+            by - ts * 0.78 >= h * 0.10 + ts * 0.30
+        }
+        CoverStyle::Banded => {
+            let first = h * 0.34 + h * 0.08 + ts * 0.8;
+            let last = first + line_h * title_lines.saturating_sub(1) as f32;
+            let author_bottom = last + ts * 0.3 + as_ * 1.8 + author_span + as_ * 0.2;
+            author_bottom <= h * 0.96
+        }
+        CoverStyle::Wash => {
+            let author_bottom = h * 0.08 + as_ + author_span;
+            let title_top = h - h * 0.08 - block_h + ts * 0.8 - ts * 0.78;
+            title_top >= author_bottom + ts * 0.20
         }
     }
 }
@@ -1190,7 +1485,8 @@ pub(crate) fn accent_variants(base: char, upper: bool) -> Vec<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::accent_variants;
+    use super::{accent_variants, fit_wrapped_text};
+    use crate::draw::{measure_text, measure_tracked, FontPack};
 
     #[test]
     fn accent_rows_cover_nordic_and_central_european_letters() {
@@ -1202,5 +1498,73 @@ mod tests {
         let upper = accent_variants('s', true);
         assert_eq!(upper, vec!['Ś', 'Š', 'Ş'], "ß has no one-letter capital");
         assert!(!accent_variants('i', true).contains(&'I'));
+    }
+
+    #[test]
+    fn long_title_word_shrinks_instead_of_splitting() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let fitted = fit_wrapped_text(&fonts.serif, "Uncontrollability", 168.0, 3, 32.4, 20.0, 0.0);
+        assert_eq!(fitted.lines, vec!["Uncontrollability"]);
+        assert!(fitted.size < 32.4 && fitted.size >= 20.0);
+        assert!(measure_text(&fonts.serif, &fitted.lines[0], fitted.size) <= 168.0);
+    }
+
+    #[test]
+    fn title_wraps_at_spaces_and_existing_hyphens_first() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let spaced = fit_wrapped_text(&fonts.serif, "Postmodern Ethics", 155.0, 3, 32.4, 20.0, 0.0);
+        assert_eq!(spaced.lines, vec!["Postmodern", "Ethics"]);
+
+        let hyphenated =
+            fit_wrapped_text(&fonts.serif, "Data-Intensive", 130.0, 3, 30.0, 20.0, 0.0);
+        assert_eq!(hyphenated.size, 30.0, "existing hyphen needs no shrink");
+        assert_eq!(hyphenated.lines, vec!["Data-", "Intensive"]);
+    }
+
+    #[test]
+    fn word_too_long_at_minimum_size_gets_a_visible_hyphen() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let fitted = fit_wrapped_text(&fonts.serif, "Uncontrollability", 50.0, 8, 20.0, 20.0, 0.0);
+        assert!(fitted.lines.len() > 1);
+        for (i, line) in fitted.lines.iter().enumerate() {
+            assert!(measure_text(&fonts.serif, line, fitted.size) <= 50.0);
+            if i + 1 < fitted.lines.len() {
+                assert!(line.ends_with('-'), "missing visible hyphen: {line:?}");
+            }
+        }
+        let joined: String = fitted
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                if i + 1 < fitted.lines.len() {
+                    line.strip_suffix('-').unwrap_or(line)
+                } else {
+                    line.as_str()
+                }
+            })
+            .collect();
+        assert_eq!(joined, "Uncontrollability");
+    }
+
+    #[test]
+    fn long_author_wraps_onto_a_second_line() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let fitted = fit_wrapped_text(
+            &fonts.sans_bold,
+            "MICHEL EYQUEM DE MONTAIGNE",
+            168.0,
+            2,
+            14.7,
+            11.0,
+            0.16,
+        );
+        assert_eq!(fitted.lines.len(), 2);
+        assert_eq!(fitted.lines.join(" "), "MICHEL EYQUEM DE MONTAIGNE");
+        for line in &fitted.lines {
+            assert!(
+                measure_tracked(&fonts.sans_bold, line, fitted.size, fitted.size * 0.16) <= 168.0
+            );
+        }
     }
 }

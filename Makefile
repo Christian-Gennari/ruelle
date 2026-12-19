@@ -22,21 +22,22 @@ arm-smoke: arm-build
 	dev/run.sh qemu-arm target/armv7-unknown-linux-musleabihf/release/ruelle-hil-tool --version
 
 dev-agent-pkg: arm-build
+	dev/run.sh kobo/dev-agent/build-dropbear.sh
 	kobo/dev-agent/build-dev-agent.sh out/dev-agent
 
 kobo-package: arm-build
 	dev/run.sh kobo/os-pkg/build-os-pkg.sh out/ruelle-os
 
 kobo-deploy:
-	kobo/dev-agent/hil.sh deploy
+	scripts/kobo/deploy.sh
 
 kobo-shot:
-	kobo/dev-agent/hil.sh shot out/kobo/shot.png
+	scripts/kobo/screenshot.sh out/kobo/shot.png
 
 kobo-logs:
-	kobo/dev-agent/hil.sh logs
+	scripts/kobo/logs.sh
 
 kobo-hil-smoke:
-	kobo/dev-agent/hil.sh smoke
+	scripts/kobo/kobo.sh smoke
 
 gate: fmt clippy test screenshots arm-smoke dev-agent-pkg kobo-package

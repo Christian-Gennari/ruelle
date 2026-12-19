@@ -323,6 +323,8 @@ fn run_shim(
         .env("RUELLE_BOOKS_DIR", dir.join("Books"))
         .env("RUELLE_SOCKET_PATH", dir.join("ruelled.sock"))
         .env("RUELLE_HEARTBEAT_FILE", heartbeat)
+        .env("RUELLE_NICKEL_FIFO", dir.join("nickel-hardware-status"))
+        .env("RUELLE_RELAUNCH_FILE", dir.join("relaunch"))
         .env("RUELLE_STARTUP_GRACE", "1")
         .env("RUELLE_WATCHDOG_INTERVAL", "1")
         .status()
@@ -426,4 +428,187 @@ fn boot_shim_never_force_restarts_while_storage_is_busy() {
     assert!(ruelle_dir.join("enabled").exists(), "Ruelle stays enabled");
     let shell_log = fs::read_to_string(ruelle_dir.join("logs/shell.log")).unwrap();
     assert!(shell_log.contains("restart skipped"), "{shell_log}");
+}
+
+/// udev writes USB plug events that nothing reads while Ruelle runs. Nickel
+/// must start with an empty pipe, not with those old events.
+#[test]
+fn boot_shim_drops_old_usb_events_before_nickel_starts() {
+    let (dir, ruelle_dir, bin_dir, heartbeat) =
+        shim_fixture("#!/bin/sh\nrm -f \"$RUELLE_DIR/enabled\"\nexit 0\n");
+    let fifo = dir.path().join("nickel-hardware-status");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let mut writers: Vec<_> = ["add", "remove", "add"]
+        .iter()
+        .map(|event| {
+            Command::new("sh")
+                .arg("-c")
+                .arg("echo usb plug \"$2\" >> \"$1\"")
+                .args(["sh", fifo.to_str().unwrap(), event])
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+
+    assert!(run_shim(dir.path(), &ruelle_dir, &bin_dir, &heartbeat).success());
+
+    for writer in &mut writers {
+        assert!(writer.try_wait().unwrap().is_some(), "writer still waits");
+    }
+    let left = Command::new("sh")
+        .arg("-c")
+        .arg("test -p \"$1\" && exec 3<>\"$1\" && timeout 1 cat <&3")
+        .args(["sh", fifo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(left.status.code(), Some(124), "the pipe must exist");
+    assert_eq!(String::from_utf8_lossy(&left.stdout), "");
+}
+
+/// A development deploy ends ruelle-shell on purpose: not a crash.
+#[test]
+fn boot_shim_relaunches_after_a_deploy() {
+    let script = "#!/bin/sh\nif [ -f \"$RUELLE_DIR/second\" ]; then rm -f \"$RUELLE_DIR/enabled\"; exit 0; fi\ntouch \"$RUELLE_DIR/second\" \"$RUELLE_RELAUNCH_FILE\"\nkill -TERM $$\n";
+    let (dir, ruelle_dir, bin_dir, heartbeat) = shim_fixture(script);
+    let shim = repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh");
+    fs::copy(shim, ruelle_dir.join("scripts/ruelle-boot.sh")).unwrap();
+
+    assert!(run_shim(dir.path(), &ruelle_dir, &bin_dir, &heartbeat).success());
+
+    assert!(ruelle_dir.join("second").exists());
+    assert!(!dir.path().join("relaunch").exists());
+    assert!(!ruelle_dir.join("crash-log").exists());
+    let log = fs::read_to_string(ruelle_dir.join("logs/shell.log")).unwrap();
+    assert!(log.contains("relaunching after an update"), "{log}");
+}
+
+/// The (check bytes, count) rows of the Kobo's own `pickel-mtk`.
+const BOOT_COUNT_ROWS: [[u8; 5]; 5] = [
+    [0x8d, 0xef, 0x02, 0xd2, 0],
+    [0x1b, 0xdf, 0x05, 0xa5, 1],
+    [0xa1, 0x8e, 0x0c, 0x3c, 2],
+    [0x37, 0xbe, 0x0b, 0x4b, 3],
+    [0x50, 0x52, 0x4f, 0x44, 4],
+];
+
+fn boot_count_disk() -> Vec<u8> {
+    let mut disk: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    disk[307..312].fill(0);
+    disk[510] = 0x55;
+    disk[511] = 0xaa;
+    disk
+}
+
+/// What `pickel should-factory-reset` does at every start.
+fn pickel_start(path: &Path) -> bool {
+    let mut disk = fs::read(path).unwrap();
+    let count = BOOT_COUNT_ROWS.iter().position(|r| disk[307..312] == *r);
+    let next = match count {
+        Some(4) | None => 0,
+        Some(n) => n + 1,
+    };
+    disk[307..312].copy_from_slice(&BOOT_COUNT_ROWS[next]);
+    fs::write(path, disk).unwrap();
+    count == Some(4)
+}
+
+fn run_boot_count(disk: &Path, action: &str) -> std::process::Output {
+    Command::new("sh")
+        .arg(repo_root().join("kobo/os-pkg/scripts/boot-count.sh"))
+        .arg(action)
+        .env("RUELLE_BOOT_COUNT_DEV", disk)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn boot_count_reset_prevents_the_factory_reset_screen() {
+    let dir = tempdir().unwrap();
+    let disk = dir.path().join("disk");
+
+    fs::write(&disk, boot_count_disk()).unwrap();
+    let starts: Vec<bool> = (0..6).map(|_| pickel_start(&disk)).collect();
+    assert_eq!(starts, [false, false, false, false, false, true]);
+
+    for skipped in 1..=5 {
+        fs::write(&disk, boot_count_disk()).unwrap();
+        (0..skipped).for_each(|_| assert!(!pickel_start(&disk)));
+        let mut expected = fs::read(&disk).unwrap();
+        assert!(run_boot_count(&disk, "reset").status.success());
+        expected[307..312].copy_from_slice(&BOOT_COUNT_ROWS[0]);
+        assert_eq!(
+            fs::read(&disk).unwrap(),
+            expected,
+            "only the counter may change"
+        );
+        (0..4).for_each(|_| assert!(!pickel_start(&disk)));
+    }
+}
+
+#[test]
+fn boot_count_reset_leaves_an_unknown_sector_alone() {
+    let dir = tempdir().unwrap();
+    let disk = dir.path().join("disk");
+    let mut no_signature = boot_count_disk();
+    no_signature[307..312].copy_from_slice(&BOOT_COUNT_ROWS[4]);
+    no_signature[510] = 0;
+    let mut wrong_pair = boot_count_disk();
+    wrong_pair[307..312].copy_from_slice(&[0x1b, 0xdf, 0x05, 0xa5, 3]);
+
+    for before in [no_signature, wrong_pair, boot_count_disk(), Vec::new()] {
+        fs::write(&disk, &before).unwrap();
+        assert!(!run_boot_count(&disk, "reset").status.success());
+        assert_eq!(fs::read(&disk).unwrap(), before);
+    }
+}
+
+#[test]
+fn boot_shim_resets_the_boot_count_only_when_the_shell_keeps_running() {
+    for (shell, expected) in [("sleep 3", "0"), ("exit 42", "3")] {
+        let dir = tempdir().unwrap();
+        let ruelle_dir = dir.path().join("ruelle");
+        let bin_dir = ruelle_dir.join("bin");
+        let scripts_dir = ruelle_dir.join("scripts");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::write(ruelle_dir.join("enabled"), "1\n").unwrap();
+        fs::copy(
+            repo_root().join("kobo/os-pkg/scripts/boot-count.sh"),
+            scripts_dir.join("boot-count.sh"),
+        )
+        .unwrap();
+        let shell_bin = bin_dir.join("ruelle-shell");
+        fs::write(
+            &shell_bin,
+            format!(
+                "#!/bin/sh\n{shell}\ntouch \"{}\"\n",
+                ruelle_dir.join("revert").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shell_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let disk = dir.path().join("disk");
+        let mut content = boot_count_disk();
+        content[307..312].copy_from_slice(&BOOT_COUNT_ROWS[3]);
+        fs::write(&disk, content).unwrap();
+
+        let status = Command::new("sh")
+            .arg(repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh"))
+            .env("RUELLE_DIR", &ruelle_dir)
+            .env("RUELLE_BIN_DIR", &bin_dir)
+            .env("RUELLE_SCRIPTS_DIR", &scripts_dir)
+            .env("RUELLE_BOOKS_DIR", dir.path().join("Books"))
+            .env("RUELLE_SOCKET_PATH", dir.path().join("ruelled.sock"))
+            .env("RUELLE_GOOD_START_SECS", "1")
+            .env("RUELLE_BOOT_COUNT_DEV", &disk)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let count = run_boot_count(&disk, "show").stdout;
+        assert_eq!(String::from_utf8_lossy(&count).trim(), expected, "{shell}");
+    }
 }
