@@ -749,7 +749,7 @@ impl Book {
         if self.current_page >= self.total_pages {
             self.current_page = self.total_pages - 1;
         }
-        if self.is_pdf() && self.pdf_anchor.is_some() {
+        if self.is_pdf() && self.pdf_anchor.is_some_and(|(tp, _)| tp != usize::MAX) {
             let current = self.current_page;
             let updated = self.pages.get(current).and_then(|page| {
                 let first = page.paragraphs.first()?;
