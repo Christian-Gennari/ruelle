@@ -721,7 +721,6 @@ impl SuperFixture {
             .env("RUELLE_HEARTBEAT_FILE", self.path("heartbeat"))
             .env("RUELLE_NICKEL_FIFO", self.path("nickel-hardware-status"))
             .env("RUELLE_RELAUNCH_FILE", self.path("relaunch"))
-            .env("RUELLE_POLL_INTERVAL", "0.05")
             .env("RUELLE_CRASH_PAUSE", "0")
             .env("RUELLE_STARTUP_GRACE", "30")
             .env("RUELLE_WATCHDOG_INTERVAL", "1")
@@ -849,7 +848,11 @@ if [ ! -f "{once}" ]; then
   : > "{once}"
   exit 4
 fi
-[ -f "{sock}" ] || exit 91
+i=0
+while [ ! -s "{pidfile}" ] || [ ! -f "{sock}" ]; do
+  sleep 0.05; i=$((i+1))
+  [ "$i" -lt 200 ] || exit 91
+done
 [ -s "{pidfile}" ] || exit 92
 pid=$(cat "{pidfile}")
 kill -0 "$pid" 2>/dev/null || exit 93
@@ -958,10 +961,6 @@ exec /bin/sleep "$@"
                     "{shell:?}: stray background sleep {pid} survived the shim"
                 );
             }
-            assert!(
-                text.trim().is_empty(),
-                "{shell:?}: long sleepers were started"
-            );
         }
         let count = run_boot_count(&disk, "show").stdout;
         assert_eq!(
@@ -1119,7 +1118,6 @@ exit 0
             "{shell:?}: {log}"
         );
         assert!(log.contains("restarting ruelled in 1s"), "{shell:?}: {log}");
-        assert!(log.contains("ruelled restarted"), "{shell:?}: {log}");
         let pid2: u32 = fs::read_to_string(d.join("daemon.2.pid"))
             .unwrap()
             .trim()
@@ -1133,10 +1131,11 @@ exit 0
 }
 
 #[test]
-fn boot_bounds_ruelled_restart_loop_and_reverts_to_nickel() {
+fn boot_keeps_the_reader_open_while_ruelled_crashes_again_and_again() {
     for shell in test_shells() {
         let fx = SuperFixture::new();
         let daemon_log = fx.path("daemon.log");
+        let survived = fx.path("survived");
         fx.write_bin(
             "ruelled",
             &format!(
@@ -1144,20 +1143,120 @@ fn boot_bounds_ruelled_restart_loop_and_reverts_to_nickel() {
                 daemon_log.display()
             ),
         );
-        fx.write_shell("#!/bin/sh\nexec sleep 1000\n");
+        fx.write_shell(&format!(
+            r#"#!/bin/sh
+i=0
+while [ "$i" -lt 200 ]; do
+  [ "$(grep -c start "{log}" 2>/dev/null || true)" -ge 8 ] 2>/dev/null && break
+  sleep 0.05; i=$((i+1))
+done
+[ "$i" -lt 200 ] || exit 90
+: > "{survived}"
+rm -f "{enabled}"
+exit 0
+"#,
+            log = daemon_log.display(),
+            survived = survived.display(),
+            enabled = fx.ruelle_dir.join("enabled").display()
+        ));
         let mut cmd = fx.command(shell);
-        cmd.env("RUELLE_DAEMON_RESTART_PAUSE", "0")
-            .env("RUELLE_DAEMON_RESTART_LIMIT", "2");
+        cmd.env("RUELLE_DAEMON_RESTART_PAUSE", "0");
         let status = run_with_timeout(cmd, Duration::from_secs(15));
         assert!(status.success(), "{shell:?}");
-        let starts = fs::read_to_string(&daemon_log).unwrap().lines().count();
-        assert_eq!(
-            starts, 3,
-            "{shell:?}: initial start plus two bounded restarts expected"
-        );
-        assert!(!fx.ruelle_dir.join("enabled").exists(), "{shell:?}");
-        assert!(fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+        assert!(survived.exists(), "{shell:?}: the shell was stopped");
+        assert!(!fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
         assert!(!fx.ruelle_dir.join("crash-log").exists(), "{shell:?}");
+        let starts = fs::read_to_string(&daemon_log).unwrap().lines().count();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            fs::read_to_string(&daemon_log).unwrap().lines().count(),
+            starts,
+            "{shell:?}: ruelled still restarts after the shim ended"
+        );
+    }
+}
+
+#[test]
+fn boot_counts_crashes_from_before_a_restart_of_the_kobo() {
+    // Two crashes a moment ago, older than any uptime the guard can assume.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let window = 1_000_000_000u64;
+        fs::write(
+            fx.ruelle_dir.join("crash-log"),
+            format!("{}\n{}\n", now - 900_000_000, now - 800_000_000),
+        )
+        .unwrap();
+        let runs = fx.path("runs");
+        fx.write_shell(&format!(
+            "#!/bin/sh\necho run >> \"{}\"\nexit 42\n",
+            runs.display()
+        ));
+        let mut cmd = fx.command(shell);
+        cmd.env("RUELLE_CRASH_LIMIT", "3")
+            .env("RUELLE_CRASH_WINDOW", window.to_string());
+        assert!(run_with_timeout(cmd, Duration::from_secs(15)).success());
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap().lines().count(),
+            1,
+            "{shell:?}: earlier crashes were forgotten"
+        );
+    }
+}
+
+#[test]
+fn boot_stops_everything_when_it_is_terminated() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        for name in ["ruelled", "ruelle-shell"] {
+            let pidfile = fx.path(&format!("{name}.pid"));
+            fx.write_bin(
+                name,
+                &format!(
+                    "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 1000\n",
+                    pidfile.display()
+                ),
+            );
+        }
+        let mut child = fx
+            .command(shell)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let pids: Vec<u32> = ["ruelled.pid", "ruelle-shell.pid"]
+            .iter()
+            .map(|name| loop {
+                if let Some(pid) = fs::read_to_string(fx.path(name))
+                    .ok()
+                    .and_then(|t| t.trim().parse().ok())
+                {
+                    break pid;
+                }
+                assert!(started.elapsed() < Duration::from_secs(10), "{shell:?}");
+                thread::sleep(Duration::from_millis(20));
+            })
+            .collect();
+        let killed = Command::new("/bin/sh")
+            .args(["-c", &format!("kill {}", child.id())])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(15) {
+                let _ = child.kill();
+                panic!("{shell:?}: the shim ignores TERM");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        for pid in pids {
+            assert!(!process_is_running(pid), "{shell:?}: {pid} still runs");
+        }
     }
 }
 

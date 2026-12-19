@@ -13,8 +13,8 @@
 #   4. If the user selects Settings -> Return to Kobo Nickel, ruelle-shell exits 0
 #      after removing `enabled`; this shim stops ruelled and hands off to Nickel.
 #   5. If ruelled dies while the shell runs (not stopped on purpose), Wi-Fi is
-#      switched off, the stale socket is removed, and ruelled restarts with an
-#      exponential pause and a bounded number of attempts.
+#      switched off, the stale socket is removed, and ruelled restarts after a
+#      pause that grows to a minute. The shell stays open.
 #   6. If ruelle-shell exits 4 (an in-app update installed new files), this
 #      shim stops ruelled and execs the new shim from storage, without
 #      restarting the Kobo. Missing new shims and relaunch loops are bounded.
@@ -48,22 +48,20 @@ CRASH_LIMIT="${RUELLE_CRASH_LIMIT:-3}"
 CRASH_WINDOW="${RUELLE_CRASH_WINDOW:-600}"
 CRASH_PAUSE="${RUELLE_CRASH_PAUSE:-1}"
 HEARTBEAT_FILE="${RUELLE_HEARTBEAT_FILE:-/tmp/ruelle-heartbeat}"
-WATCHDOG_INTERVAL="${RUELLE_WATCHDOG_INTERVAL:-10}"
-POLL_INTERVAL="${RUELLE_POLL_INTERVAL:-1}"
+WATCHDOG_INTERVAL="${RUELLE_WATCHDOG_INTERVAL:-30}"
 GOOD_START_SECS="${RUELLE_GOOD_START_SECS:-20}"
 STARTUP_GRACE="${RUELLE_STARTUP_GRACE:-180}"
 CLOCK_JUMP_SLACK="${RUELLE_CLOCK_JUMP_SLACK:-5}"
 CLOCK_GRACE="${RUELLE_CLOCK_GRACE:-60}"
-DAEMON_STOP_TIMEOUT="${RUELLE_DAEMON_STOP_TIMEOUT:-${RUELLE_STOP_TIMEOUT:-${RUELLE_DAEMON_STOP_SECS:-10}}}"
+DAEMON_STOP_TIMEOUT="${RUELLE_DAEMON_STOP_TIMEOUT:-10}"
 DAEMON_KILL_TIMEOUT="${RUELLE_DAEMON_KILL_TIMEOUT:-2}"
 SHELL_STOP_TIMEOUT="${RUELLE_SHELL_STOP_TIMEOUT:-2}"
 DAEMON_RESTART_PAUSE="${RUELLE_DAEMON_RESTART_PAUSE:-1}"
 DAEMON_MAX_PAUSE="${RUELLE_DAEMON_RESTART_MAX_PAUSE:-60}"
-DAEMON_RESTART_LIMIT="${RUELLE_DAEMON_RESTART_LIMIT:-5}"
 DAEMON_STABLE_SECS="${RUELLE_DAEMON_STABLE_SECS:-60}"
 RELAUNCH_LIMIT="${RUELLE_RELAUNCH_LIMIT:-3}"
 LOG_MAX_BYTES="${RUELLE_LOG_MAX_BYTES:-262144}"
-LOG_TRIM_INTERVAL="${RUELLE_LOG_TRIM_INTERVAL:-10}"
+LOG_TRIM_INTERVAL="${RUELLE_LOG_TRIM_INTERVAL:-600}"
 REBOOT_CMD="${RUELLE_REBOOT_CMD:-reboot -f}"
 NICKEL_FIFO="${RUELLE_NICKEL_FIFO:-/tmp/nickel-hardware-status}"
 # A deploy creates this file, then ends ruelle-shell: start the new files.
@@ -133,23 +131,15 @@ process_alive() {
   kill -0 "$_pa_pid" 2>/dev/null
 }
 
-# Seconds since boot (or a test clock), immune to wall-clock jumps from a sync.
-mono_now() {
-  if [ -n "${RUELLE_MONO_CMD:-}" ]; then
-    sh -c "$RUELLE_MONO_CMD" 2>/dev/null || date +%s
-    return 0
-  fi
-  if [ -r /proc/uptime ]; then
-    _mono_up=""
-    read -r _mono_up _ < /proc/uptime 2>/dev/null || true
-    case "$_mono_up" in
-      ''|*[!0-9.]*) date +%s ;;
-      *.*) echo "${_mono_up%%.*}" ;;
-      *) echo "$_mono_up" ;;
-    esac
-    return 0
-  fi
-  date +%s
+# Sets NOW_MONO to the seconds since boot, which a clock change cannot move.
+NOW_MONO=0
+read_mono() {
+  _up=""
+  read -r _up _ < /proc/uptime 2>/dev/null || true
+  case "$_up" in
+    ''|*[!0-9.]*) NOW_MONO="$(date +%s)" ;;
+    *) NOW_MONO="${_up%%.*}" ;;
+  esac
 }
 
 # Make /mnt/onboard safe for a forced restart: a read-only remount writes the
@@ -226,33 +216,11 @@ sync_file() {
   sync "$1" 2>/dev/null || sync 2>/dev/null || true
 }
 
-RUELLED_PID=""
 SHELL_PID=""
-DAEMON_ENABLED=0
-DAEMON_CLEANED=0
-DAEMON_STARTED_MONO=0
-DAEMON_DEATHS=0
-DAEMON_RESTART_AT=0
-DAEMON_RESTART_PENDING=0
+WATCH_PID=""
+DAEMON_PID="" # run_daemon, not ruelled itself
 MEM_LOADED=0
 MEM_CRASH_MONO=""
-
-start_daemon() {
-  [ -x "$RUN_BIN_DIR/ruelled" ] || return 1
-  # Remove a stale socket left by a crashed daemon so the new bind succeeds.
-  rm -f "$SOCKET_PATH" 2>/dev/null || true
-  "$RUN_BIN_DIR/ruelled" \
-    --data-dir "$RUELLE_DIR" \
-    --books-dir "$BOOKS_DIR" \
-    --socket "$SOCKET_PATH" \
-    --wifi-script "$RUN_SCRIPTS_DIR/wifi-ctl.sh" \
-    >> "$RUN_LOG_DIR/ruelled.log" 2>&1 &
-  RUELLED_PID="$!"
-  DAEMON_STARTED_MONO="$(mono_now)"
-  DAEMON_RESTART_PENDING=0
-  DAEMON_CLEANED=0
-  return 0
-}
 
 # Short poll for bounded stops; fractional sleep may be missing on old BusyBox.
 if sleep 0.0 2>/dev/null; then
@@ -283,9 +251,11 @@ stop_pid() {
   else
     _sp_limit="$_sp_timeout"
   fi
-  kill "$_sp_pid" 2>/dev/null || true
   _sp_waited=0
   while process_alive "$_sp_pid" && [ "$_sp_waited" -lt "$_sp_limit" ]; do
+    # Again each round: a child that has only just been forked still has the
+    # traps of this shell and loses the signal.
+    kill "$_sp_pid" 2>/dev/null || true
     poll_sleep
     _sp_waited=$((_sp_waited + 1))
   done
@@ -308,22 +278,135 @@ stop_pid() {
   return 0
 }
 
-cleanup_daemon() {
-  if [ "$DAEMON_CLEANED" -eq 1 ] && [ -z "$RUELLED_PID" ]; then
-    return 0
-  fi
-  DAEMON_RESTART_PENDING=0
-  if [ -n "$RUELLED_PID" ]; then
-    stop_pid "$RUELLED_PID" "$DAEMON_STOP_TIMEOUT"
-    RUELLED_PID=""
-  fi
-  rm -f "$SOCKET_PATH" 2>/dev/null || true
+# Sleep that a trapped signal ends at once. The trap must stop "$!".
+nap() {
+  sleep "$1" &
+  wait "$!"
+}
+
+# Background job: runs ruelled and starts it again when it dies. TERM stops
+# both. The pause grows to DAEMON_MAX_PAUSE; reading works without ruelled, so
+# it never gives up and never takes the open book away.
+run_daemon() {
+  trap 'trap "" TERM; stop_pid "$!" "$DAEMON_STOP_TIMEOUT"; exit 0' TERM
+  trap - INT HUP
+  _rd_pause="$DAEMON_RESTART_PAUSE"
+  while :; do
+    # A socket left by a dead ruelled would block the new one.
+    rm -f "$SOCKET_PATH" 2>/dev/null || true
+    read_mono
+    _rd_started="$NOW_MONO"
+    "$RUN_BIN_DIR/ruelled" \
+      --data-dir "$RUELLE_DIR" \
+      --books-dir "$BOOKS_DIR" \
+      --socket "$SOCKET_PATH" \
+      --wifi-script "$RUN_SCRIPTS_DIR/wifi-ctl.sh" \
+      >> "$RUN_LOG_DIR/ruelled.log" 2>&1 &
+    wait "$!"
+    _rd_status="$?"
+    # A sync may have had Wi-Fi on when ruelled died.
+    wifi_off
+    read_mono
+    if [ $((NOW_MONO - _rd_started)) -ge "$DAEMON_STABLE_SECS" ]; then
+      _rd_pause="$DAEMON_RESTART_PAUSE"
+    fi
+    echo "$(date) ruelled exited with status $_rd_status; restarting ruelled in ${_rd_pause}s" >> "$RUN_LOG_DIR/shell.log"
+    nap "$_rd_pause"
+    _rd_pause=$((_rd_pause * 2))
+    [ "$_rd_pause" -le "$DAEMON_MAX_PAUSE" ] || _rd_pause="$DAEMON_MAX_PAUSE"
+  done
+}
+
+start_daemon() {
+  [ -x "$RUN_BIN_DIR/ruelled" ] || return 0
+  run_daemon &
+  DAEMON_PID="$!"
+}
+
+wifi_off() {
   if [ -x "$RUN_SCRIPTS_DIR/wifi-ctl.sh" ]; then
     "$RUN_SCRIPTS_DIR/wifi-ctl.sh" off >> "$RUN_LOG_DIR/wifi.log" 2>&1 || true
   fi
+}
+
+cleanup_daemon() {
+  if [ -n "$DAEMON_PID" ]; then
+    # run_daemon limits its own wait; the rest is room for a Wi-Fi stop.
+    stop_pid "$DAEMON_PID" $((DAEMON_STOP_TIMEOUT + DAEMON_KILL_TIMEOUT + 30))
+    DAEMON_PID=""
+  fi
+  rm -f "$SOCKET_PATH" 2>/dev/null || true
+  wifi_off
   trim_logs
   flush_logs_to_onboard
-  DAEMON_CLEANED=1
+}
+
+# Background job: kills a shell that stopped responding, confirms a good start
+# and trims the logs. ruelle-shell keeps HEARTBEAT_FILE set to the Unix time
+# until which it promises to be alive (raised before sleep). That deadline is
+# kept in seconds since boot, so setting the clock cannot expire it.
+watch_shell() {
+  trap 'trap "" TERM; stop_pid "$!" 2; exit 0' TERM
+  trap - INT HUP
+  _ws_pid="$1"
+  _ws_raw_prev="$2"
+  read_mono
+  _ws_started="$NOW_MONO"
+  _ws_last_mono="$NOW_MONO"
+  _ws_last_trim="$NOW_MONO"
+  _ws_last_wall="$(date +%s)"
+  _ws_deadline=$((NOW_MONO + STARTUP_GRACE))
+  _ws_good=0
+  _ws_nap="$WATCHDOG_INTERVAL"
+  [ "$_ws_nap" -le "$GOOD_START_SECS" ] || _ws_nap="$GOOD_START_SECS"
+  while :; do
+    nap "$_ws_nap"
+    process_alive "$_ws_pid" || exit 0
+    read_mono
+    _ws_wall="$(date +%s)"
+    _ws_mono_step=$((NOW_MONO - _ws_last_mono))
+    _ws_drift=$((_ws_wall - _ws_last_wall - _ws_mono_step))
+    _ws_last_mono="$NOW_MONO"
+    _ws_last_wall="$_ws_wall"
+
+    # A start counts as good once the shell has run for a while. Nickel does
+    # the same; without it the Kobo offers to erase itself after 5 starts.
+    if [ "$_ws_good" -eq 0 ] && [ $((NOW_MONO - _ws_started)) -ge "$GOOD_START_SECS" ]; then
+      _ws_good=1
+      _ws_nap="$WATCHDOG_INTERVAL"
+      if [ -x "$RUN_SCRIPTS_DIR/boot-count.sh" ]; then
+        "$RUN_SCRIPTS_DIR/boot-count.sh" reset >> "$RUN_LOG_DIR/shell.log" 2>&1 || true
+      fi
+    fi
+
+    _ws_raw=0
+    read -r _ws_raw < "$HEARTBEAT_FILE" 2>/dev/null || true
+    case "$_ws_raw" in ''|*[!0-9]*) _ws_raw=0 ;; esac
+    if [ "$_ws_raw" -gt 0 ] && [ "$_ws_raw" != "$_ws_raw_prev" ]; then
+      _ws_raw_prev="$_ws_raw"
+      if [ "$_ws_drift" -gt "$CLOCK_JUMP_SLACK" ] || [ "$_ws_drift" -lt "-$CLOCK_JUMP_SLACK" ]; then
+        # Written before or after the clock change: unknown. Wait for the next
+        # one, and never shorten the present promise.
+        _ws_grace=$((NOW_MONO + CLOCK_GRACE))
+        [ "$_ws_deadline" -ge "$_ws_grace" ] || _ws_deadline="$_ws_grace"
+      else
+        _ws_deadline=$((NOW_MONO + _ws_raw - _ws_wall))
+      fi
+    fi
+
+    # A step much longer than the nap means the Kobo slept: give the shell one
+    # round to write again.
+    if [ "$_ws_mono_step" -le $((WATCHDOG_INTERVAL * 3)) ] && [ "$NOW_MONO" -gt "$_ws_deadline" ]; then
+      echo "$(date) watchdog: ruelle-shell unresponsive (deadline $_ws_raw, now $_ws_wall); killing" >> "$RUN_LOG_DIR/shell.log"
+      kill -9 "$_ws_pid" 2>/dev/null || true
+      exit 0
+    fi
+
+    if [ $((NOW_MONO - _ws_last_trim)) -ge "$LOG_TRIM_INTERVAL" ]; then
+      _ws_last_trim="$NOW_MONO"
+      trim_logs
+    fi
+  done
 }
 
 revert_to_nickel() {
@@ -340,7 +423,9 @@ revert_to_nickel() {
 # earlier entries. Persisted lines stay wall timestamps in the latest clock
 # frame, and the in-memory list still counts when storage writes fail.
 record_crash_and_check() {
-  _rc_now_mono="$(mono_now)"
+  read_mono
+  # The offset keeps crashes from before this boot above zero.
+  _rc_now_mono=$((NOW_MONO + CRASH_WINDOW))
   _rc_now_wall="$(date +%s)"
 
   if [ "$MEM_LOADED" -eq 0 ]; then
@@ -409,6 +494,12 @@ record_crash_and_check() {
   return 0
 }
 
+stop_watch() {
+  [ -n "$WATCH_PID" ] || return 0
+  stop_pid "$WATCH_PID" 10
+  WATCH_PID=""
+}
+
 # shellcheck disable=SC2317 # invoked through the trap below
 on_signal() {
   trap '' TERM INT HUP
@@ -417,6 +508,7 @@ on_signal() {
     stop_pid "$SHELL_PID" "$SHELL_STOP_TIMEOUT"
     SHELL_PID=""
   fi
+  stop_watch
   cleanup_daemon
   reset_nickel_events
   exit 0
@@ -424,9 +516,7 @@ on_signal() {
 trap on_signal TERM INT HUP
 
 # 2. Enforce strict radio-off at boot
-if [ -x "$RUN_SCRIPTS_DIR/wifi-ctl.sh" ]; then
-  "$RUN_SCRIPTS_DIR/wifi-ctl.sh" off >> "$RUN_LOG_DIR/wifi.log" 2>&1 || true
-fi
+wifi_off
 
 # Optional non-destructive developer HIL agent (inert unless .ruelle-dev/enabled exists)
 if [ -f /mnt/onboard/.ruelle-dev/enabled ] && [ -x /mnt/onboard/.ruelle-dev/start-dev-agent.sh ]; then
@@ -436,14 +526,10 @@ if [ -f /mnt/onboard/.ruelle-dev/enabled ] && [ -x /mnt/onboard/.ruelle-dev/star
 fi
 
 # 3. Start ruelled (sole owner of network I/O, Wi-Fi gate, USB handoff)
-if [ -x "$RUN_BIN_DIR/ruelled" ]; then
-  DAEMON_ENABLED=1
-  start_daemon || true
-fi
+start_daemon
 
-# 4. Supervise ruelle-shell in kiosk loop. Watchdog, good-start check and
-# daemon supervision run here in the foreground so shell exit stops all
-# background sleepers and leaves no descriptor on storage.
+# 4. Supervise ruelle-shell in kiosk loop. Nothing here polls: an idle Kobo
+# only wakes for the watchdog.
 while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   if [ ! -x "$RUN_BIN_DIR/ruelle-shell" ]; then
     revert_to_nickel "ruelle-shell missing; reverting to stock Nickel"
@@ -451,134 +537,22 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
   fi
 
   # Startup deadline until the shell writes its own heartbeat.
-  printf '%s\n' "$(( $(date +%s) + STARTUP_GRACE ))" > "$HEARTBEAT_FILE" 2>/dev/null || true
+  start_deadline=$(( $(date +%s) + STARTUP_GRACE ))
+  echo "$start_deadline" > "$HEARTBEAT_FILE" 2>/dev/null || true
+  read_mono
+  shell_started="$NOW_MONO"
   "$RUN_BIN_DIR/ruelle-shell" --kobo >> "$RUN_LOG_DIR/shell.log" 2>&1 &
   SHELL_PID="$!"
-  shell_started_mono="$(mono_now)"
-  shell_started_wall="$(date +%s)"
-  last_wall="$shell_started_wall"
-  last_mono="$shell_started_mono"
-  last_watch_mono="$shell_started_mono"
-  last_trim_mono="$shell_started_mono"
-  hb_deadline_mono=$((shell_started_mono + STARTUP_GRACE))
-  hb_raw_prev="$(cat "$HEARTBEAT_FILE" 2>/dev/null || echo 0)"
-  case "$hb_raw_prev" in ''|*[!0-9]*) hb_raw_prev=0 ;; esac
-  good_start_done=0
-  forced_revert=0
-
-  while :; do
-    sleep "$POLL_INTERVAL"
-    now_mono="$(mono_now)"
-    if ! process_alive "$SHELL_PID"; then
-      break
-    fi
-    now_wall="$(date +%s)"
-
-    # Heartbeat deadlines are wall-clock values written by ruelle-shell. Map a
-    # fresh deadline onto the monotonic clock; if the wall clock jumps, let the
-    # shell publish a fresh deadline within a grace window instead of killing it.
-    wall_delta=$((now_wall - last_wall))
-    mono_delta=$((now_mono - last_mono))
-    drift=$((wall_delta - mono_delta))
-    raw="$(cat "$HEARTBEAT_FILE" 2>/dev/null || echo 0)"
-    case "$raw" in ''|*[!0-9]*) raw=0 ;; esac
-    if [ "$drift" -gt "$CLOCK_JUMP_SLACK" ] || [ "$drift" -lt "-$CLOCK_JUMP_SLACK" ]; then
-      # A deadline already mapped to the monotonic clock stays valid. If a
-      # fresh heartbeat may have crossed the jump, allow a grace window and
-      # never shorten an existing promise (e.g. sleep's long deadline).
-      if [ "$raw" != "$hb_raw_prev" ]; then
-        _grace_deadline=$((now_mono + CLOCK_GRACE))
-        if [ "$hb_deadline_mono" -lt "$_grace_deadline" ]; then
-          hb_deadline_mono="$_grace_deadline"
-        fi
-      fi
-      hb_raw_prev="$raw"
-    elif [ "$raw" != "$hb_raw_prev" ]; then
-      hb_raw_prev="$raw"
-      if [ "$raw" -gt 0 ]; then
-        hb_deadline_mono=$((now_mono + raw - now_wall))
-      fi
-    fi
-    last_wall="$now_wall"
-    last_mono="$now_mono"
-
-    if [ "$good_start_done" -eq 0 ] && [ $((now_mono - shell_started_mono)) -ge "$GOOD_START_SECS" ]; then
-      good_start_done=1
-      if [ -x "$RUN_SCRIPTS_DIR/boot-count.sh" ]; then
-        "$RUN_SCRIPTS_DIR/boot-count.sh" reset >> "$RUN_LOG_DIR/shell.log" 2>&1 || true
-      fi
-      RELAUNCH_COUNT=0
-    fi
-
-    if [ "$DAEMON_ENABLED" -eq 1 ]; then
-      if [ -n "$RUELLED_PID" ]; then
-        if ! process_alive "$RUELLED_PID"; then
-          wait "$RUELLED_PID" 2>/dev/null
-          dstatus="$?"
-          RUELLED_PID=""
-          echo "$(date) ruelled exited with status $dstatus" >> "$RUN_LOG_DIR/shell.log"
-          # Strict radio-off: a sync may have had Wi-Fi powered when it died.
-          if [ -x "$RUN_SCRIPTS_DIR/wifi-ctl.sh" ]; then
-            "$RUN_SCRIPTS_DIR/wifi-ctl.sh" off >> "$RUN_LOG_DIR/wifi.log" 2>&1 || true
-          fi
-          rm -f "$SOCKET_PATH" 2>/dev/null || true
-          if [ "$DAEMON_DEATHS" -gt 0 ] && [ $((now_mono - DAEMON_STARTED_MONO)) -ge "$DAEMON_STABLE_SECS" ]; then
-            DAEMON_DEATHS=0
-          fi
-          DAEMON_DEATHS=$((DAEMON_DEATHS + 1))
-          if [ "$DAEMON_RESTART_LIMIT" -gt 0 ] && [ "$DAEMON_DEATHS" -gt "$DAEMON_RESTART_LIMIT" ]; then
-            echo "$(date) ruelled died $DAEMON_DEATHS times; reverting to stock Nickel" >> "$RUN_LOG_DIR/shell.log"
-            revert_to_nickel "auto-reverted after $DAEMON_DEATHS ruelled crashes"
-            stop_pid "$SHELL_PID" "$SHELL_STOP_TIMEOUT"
-            SHELL_PID=""
-            forced_revert=1
-            break
-          fi
-          pause="$DAEMON_RESTART_PAUSE"
-          backoff_i=1
-          while [ "$backoff_i" -lt "$DAEMON_DEATHS" ] && [ "$pause" -lt "$DAEMON_MAX_PAUSE" ]; do
-            pause=$((pause * 2))
-            backoff_i=$((backoff_i + 1))
-          done
-          if [ "$pause" -gt "$DAEMON_MAX_PAUSE" ]; then
-            pause="$DAEMON_MAX_PAUSE"
-          fi
-          DAEMON_RESTART_AT=$((now_mono + pause))
-          DAEMON_RESTART_PENDING=1
-          echo "$(date) restarting ruelled in ${pause}s" >> "$RUN_LOG_DIR/shell.log"
-        fi
-      elif [ "$DAEMON_RESTART_PENDING" -eq 1 ] && [ "$now_mono" -ge "$DAEMON_RESTART_AT" ]; then
-        if start_daemon; then
-          echo "$(date) ruelled restarted (pid $RUELLED_PID)" >> "$RUN_LOG_DIR/shell.log"
-        else
-          DAEMON_RESTART_PENDING=0
-        fi
-      fi
-    fi
-
-    if [ $((now_mono - last_watch_mono)) -ge "$WATCHDOG_INTERVAL" ]; then
-      last_watch_mono="$now_mono"
-      if [ "$hb_deadline_mono" -gt 0 ] && [ "$now_mono" -gt "$hb_deadline_mono" ]; then
-        echo "$(date) watchdog: ruelle-shell unresponsive (deadline $raw, now $now_wall); killing" >> "$RUN_LOG_DIR/shell.log"
-        kill -9 "$SHELL_PID" 2>/dev/null || true
-        break
-      fi
-      trim_logs
-      last_trim_mono="$now_mono"
-    fi
-
-    if [ $((now_mono - last_trim_mono)) -ge "$LOG_TRIM_INTERVAL" ]; then
-      trim_logs
-      last_trim_mono="$now_mono"
-    fi
-  done
-
-  if [ "$forced_revert" -eq 1 ]; then
-    break
-  fi
-
+  watch_shell "$SHELL_PID" "$start_deadline" &
+  WATCH_PID="$!"
   wait "$SHELL_PID" 2>/dev/null
   status="$?"
+  SHELL_PID=""
+  stop_watch
+  read_mono
+  if [ $((NOW_MONO - shell_started)) -ge "$GOOD_START_SECS" ]; then
+    RELAUNCH_COUNT=0
+  fi
   echo "$(date) ruelle-shell exited with status $status" >> "$RUN_LOG_DIR/shell.log"
   trim_logs
   flush_logs_to_onboard
@@ -648,11 +622,7 @@ while [ -f "$ENABLED_FILE" ] && [ ! -f "$REVERT_FILE" ]; do
     echo "$(date) relaunch shim missing; restarting daemon and shell" >> "$RUN_LOG_DIR/shell.log"
     trim_logs
     flush_logs_to_onboard
-    if [ "$DAEMON_ENABLED" -eq 1 ]; then
-      DAEMON_DEATHS=0
-      DAEMON_RESTART_PENDING=0
-      start_daemon || true
-    fi
+    start_daemon
     continue
   fi
 

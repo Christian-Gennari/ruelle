@@ -56,8 +56,8 @@ See [spec/04-hardware.md](../../spec/04-hardware.md) for the reasons behind each
   nothing on the screen.
 - **Daemon and relaunch supervision:** If `ruelled` dies while the shell runs
   (not stopped by the boot shim), Wi-Fi is powered off, the stale socket is
-  removed, and `ruelled` restarts with an exponential pause (capped at 60 s) and
-  a bounded number of attempts. A relaunch (exit 4) whose new boot shim is
+  removed, and `ruelled` restarts after a pause that grows to 60 s. The shell
+  stays open. A relaunch (exit 4) whose new boot shim is
   missing restarts `ruelled` before the next shell start, and repeated relaunch
   requests are bounded without counting as crashes.
 - **Log size cap:** `shell.log`, `ruelled.log`, and `wifi.log` in `/tmp` are
