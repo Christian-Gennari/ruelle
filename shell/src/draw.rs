@@ -1,7 +1,9 @@
 //! Low-level e-ink typography and vector drawing primitives (`tiny-skia` + `ab_glyph`).
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use ruelle_protocol::HighlightColour;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -443,46 +445,126 @@ pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
     }
 }
 
-pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
-    measure_tracked(font, text, size, 0.0)
+const MAX_METRIC_ENTRIES: usize = 16;
+const MAX_KERN_ENTRIES: usize = 2048;
+
+struct SizeMetrics {
+    advances: Vec<f32>,
+    ascii_glyphs: [Option<GlyphId>; 128],
+    other_glyphs: HashMap<char, GlyphId>,
+    kern: HashMap<u32, f32>,
 }
 
-/// Text width with `tracking` extra px after every character but the last.
-pub fn measure_tracked(font: &FontArc, text: &str, size: f32, tracking: f32) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(size));
-    let mut width = 0.0f32;
-    let mut prev = None;
-    let mut count = 0usize;
-    for ch in text.chars() {
-        let id = font.glyph_id(ch);
-        if let Some(p) = prev {
-            width += scaled.kern(p, id);
+impl SizeMetrics {
+    fn new(font: &FontArc) -> Self {
+        Self {
+            advances: vec![f32::NAN; font.glyph_count()],
+            ascii_glyphs: [None; 128],
+            other_glyphs: HashMap::new(),
+            kern: HashMap::new(),
         }
-        width += scaled.h_advance(id);
-        prev = Some(id);
-        count += 1;
     }
-    width + tracking * count.saturating_sub(1) as f32
+}
+
+struct FontMetricsCache {
+    entries: Vec<((usize, u32), SizeMetrics)>,
+}
+
+impl FontMetricsCache {
+    fn get(&mut self, font: &FontArc, size: f32) -> &mut SizeMetrics {
+        let key = (font.font_data().as_ptr() as usize, size.to_bits());
+        if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
+            return &mut self.entries[index].1;
+        }
+        if self.entries.len() >= MAX_METRIC_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, SizeMetrics::new(font)));
+        &mut self.entries.last_mut().expect("just pushed").1
+    }
+}
+
+thread_local! {
+    static FONT_METRICS: RefCell<FontMetricsCache> = RefCell::new(FontMetricsCache { entries: Vec::new() });
+}
+
+fn with_measurer<R>(
+    font: &FontArc,
+    size: f32,
+    f: impl FnOnce(&mut TextMeasurer<'_, '_>) -> R,
+) -> R {
+    FONT_METRICS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let metrics = cache.get(font, size);
+        let mut measurer = TextMeasurer {
+            font,
+            scaled: font.as_scaled(PxScale::from(size)),
+            metrics,
+        };
+        f(&mut measurer)
+    })
 }
 
 /// One scaled font reused across a whole paragraph, so wrapping adds word
 /// widths incrementally instead of re-measuring the line from its start for
 /// every word. The floating-point operations happen in the same order as
-/// `measure_text`, so line breaks and pixels stay identical.
-struct TextMeasurer<'a> {
+/// before, so line breaks and pixels stay identical. Glyph lookups, advances
+/// and kerning pairs are cached in a small bounded per-thread cache.
+struct TextMeasurer<'a, 'b> {
     font: &'a FontArc,
     scaled: ab_glyph::PxScaleFont<&'a FontArc>,
+    metrics: &'b mut SizeMetrics,
 }
 
-impl<'a> TextMeasurer<'a> {
-    fn new(font: &'a FontArc, size: f32) -> Self {
-        Self {
-            font,
-            scaled: font.as_scaled(PxScale::from(size)),
+impl<'a, 'b> TextMeasurer<'a, 'b> {
+    fn glyph_id(&mut self, ch: char) -> GlyphId {
+        if ch.is_ascii() {
+            let idx = ch as usize;
+            if let Some(id) = self.metrics.ascii_glyphs[idx] {
+                return id;
+            }
+            let id = self.font.glyph_id(ch);
+            self.metrics.ascii_glyphs[idx] = Some(id);
+            id
+        } else {
+            if let Some(&id) = self.metrics.other_glyphs.get(&ch) {
+                return id;
+            }
+            let id = self.font.glyph_id(ch);
+            if self.metrics.other_glyphs.len() < 512 {
+                self.metrics.other_glyphs.insert(ch, id);
+            }
+            id
         }
     }
 
-    fn width(&self, text: &str) -> f32 {
+    fn h_advance(&mut self, id: GlyphId) -> f32 {
+        if let Some(slot) = self.metrics.advances.get_mut(id.0 as usize) {
+            if !slot.is_nan() {
+                return *slot;
+            }
+            let advance = self.scaled.h_advance(id);
+            *slot = advance;
+            advance
+        } else {
+            self.scaled.h_advance(id)
+        }
+    }
+
+    fn kern(&mut self, first: GlyphId, second: GlyphId) -> f32 {
+        let key = ((first.0 as u32) << 16) | second.0 as u32;
+        if let Some(&kern) = self.metrics.kern.get(&key) {
+            return kern;
+        }
+        let kern = self.scaled.kern(first, second);
+        if self.metrics.kern.len() >= MAX_KERN_ENTRIES {
+            self.metrics.kern.clear();
+        }
+        self.metrics.kern.insert(key, kern);
+        kern
+    }
+
+    fn width(&mut self, text: &str) -> f32 {
         let mut width = 0.0f32;
         let mut prev = None;
         for ch in text.chars() {
@@ -494,26 +576,21 @@ impl<'a> TextMeasurer<'a> {
     }
 
     #[inline]
-    fn extend(
-        &self,
-        mut width: f32,
-        prev: Option<ab_glyph::GlyphId>,
-        ch: char,
-    ) -> (f32, ab_glyph::GlyphId) {
-        let id = self.font.glyph_id(ch);
+    fn extend(&mut self, mut width: f32, prev: Option<GlyphId>, ch: char) -> (f32, GlyphId) {
+        let id = self.glyph_id(ch);
         if let Some(p) = prev {
-            width += self.scaled.kern(p, id);
+            width += self.kern(p, id);
         }
-        width += self.scaled.h_advance(id);
+        width += self.h_advance(id);
         (width, id)
     }
 
     fn append_width(
-        &self,
+        &mut self,
         mut width: f32,
-        mut prev: Option<ab_glyph::GlyphId>,
+        mut prev: Option<GlyphId>,
         extra: &str,
-    ) -> (f32, Option<ab_glyph::GlyphId>) {
+    ) -> (f32, Option<GlyphId>) {
         for ch in extra.chars() {
             let (next, id) = self.extend(width, prev, ch);
             width = next;
@@ -521,6 +598,30 @@ impl<'a> TextMeasurer<'a> {
         }
         (width, prev)
     }
+
+    fn last_glyph(&mut self, text: &str) -> Option<GlyphId> {
+        text.chars().last().map(|ch| self.glyph_id(ch))
+    }
+}
+
+pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
+    measure_tracked(font, text, size, 0.0)
+}
+
+/// Text width with `tracking` extra px after every character but the last.
+pub fn measure_tracked(font: &FontArc, text: &str, size: f32, tracking: f32) -> f32 {
+    with_measurer(font, size, |measurer| {
+        let mut width = 0.0f32;
+        let mut prev = None;
+        let mut count = 0usize;
+        for ch in text.chars() {
+            let (next, id) = measurer.extend(width, prev, ch);
+            width = next;
+            prev = Some(id);
+            count += 1;
+        }
+        width + tracking * count.saturating_sub(1) as f32
+    })
 }
 
 /// Truncate `text` with a trailing ellipsis (`…`) if its measured pixel width
@@ -529,87 +630,89 @@ pub fn truncate_to_width(font: &FontArc, text: &str, size: f32, max_width: f32) 
     if max_width <= 0.0 {
         return String::new();
     }
-    let measurer = TextMeasurer::new(font, size);
-    if measurer.width(text) <= max_width {
-        return text.to_string();
-    }
-    let ellipsis = "…";
-    let ellipsis_w = measurer.width(ellipsis);
-    let budget = (max_width - ellipsis_w).max(0.0);
-    let mut out = String::new();
-    let mut width = 0.0f32;
-    let mut prev = None;
-    for ch in text.chars() {
-        let (next, id) = measurer.extend(width, prev, ch);
-        out.push(ch);
-        if next > budget {
-            out.pop();
-            break;
+    with_measurer(font, size, |measurer| {
+        if measurer.width(text) <= max_width {
+            return text.to_string();
         }
-        width = next;
-        prev = Some(id);
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
+        let ellipsis = "…";
+        let ellipsis_w = measurer.width(ellipsis);
+        let budget = (max_width - ellipsis_w).max(0.0);
+        let mut out = String::new();
+        let mut width = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            let (next, id) = measurer.extend(width, prev, ch);
+            out.push(ch);
+            if next > budget {
+                out.pop();
+                break;
+            }
+            width = next;
+            prev = Some(id);
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+        out
+    })
 }
 
 pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<String> {
-    let measurer = TextMeasurer::new(font, size);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_width = 0.0f32;
-    let mut current_prev = None;
-    for word in text.split_whitespace() {
-        // A word wider than the whole line (a URL, a long identifier) is
-        // broken into pieces instead of running off the edge of the screen.
-        let word_width = measurer.width(word);
-        let pieces = if word_width > max_width {
-            break_long_word(&measurer, word, max_width)
-        } else {
-            vec![word.to_string()]
-        };
-        for piece in pieces {
-            let piece_width = if piece == word {
-                word_width
+    with_measurer(font, size, |measurer| {
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        let mut current_width = 0.0f32;
+        let mut current_prev = None;
+        for word in text.split_whitespace() {
+            // A word wider than the whole line (a URL, a long identifier) is
+            // broken into pieces instead of running off the edge of the screen.
+            let word_width = measurer.width(word);
+            let pieces = if word_width > max_width {
+                break_long_word(measurer, word, max_width)
             } else {
-                measurer.width(&piece)
+                vec![word.to_string()]
             };
-            let piece_prev = piece.chars().last().map(|c| font.glyph_id(c));
-            if current.is_empty() {
-                current.push_str(&piece);
-                current_width = piece_width;
-                current_prev = piece_prev;
-                continue;
-            }
-            let (candidate_width, candidate_prev) =
-                measurer.append_width(current_width, current_prev, " ");
-            let (candidate_width, candidate_prev) =
-                measurer.append_width(candidate_width, candidate_prev, &piece);
-            if candidate_width > max_width {
-                lines.push(std::mem::take(&mut current));
-                current.push_str(&piece);
-                current_width = piece_width;
-                current_prev = piece_prev;
-            } else {
-                current.push(' ');
-                current.push_str(&piece);
-                current_width = candidate_width;
-                current_prev = candidate_prev;
+            for piece in pieces {
+                let piece_width = if piece == word {
+                    word_width
+                } else {
+                    measurer.width(&piece)
+                };
+                let piece_prev = measurer.last_glyph(&piece);
+                if current.is_empty() {
+                    current.push_str(&piece);
+                    current_width = piece_width;
+                    current_prev = piece_prev;
+                    continue;
+                }
+                let (candidate_width, candidate_prev) =
+                    measurer.append_width(current_width, current_prev, " ");
+                let (candidate_width, candidate_prev) =
+                    measurer.append_width(candidate_width, candidate_prev, &piece);
+                if candidate_width > max_width {
+                    lines.push(std::mem::take(&mut current));
+                    current.push_str(&piece);
+                    current_width = piece_width;
+                    current_prev = piece_prev;
+                } else {
+                    current.push(' ');
+                    current.push_str(&piece);
+                    current_width = candidate_width;
+                    current_prev = candidate_prev;
+                }
             }
         }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
+        if !current.is_empty() {
+            lines.push(current);
+        }
+        lines
+    })
 }
 
 /// Split one overlong word into pieces that each fit `max_width`, preferring
 /// to break after `/ - . _ ? & =` so URLs stay readable.
-fn break_long_word(measurer: &TextMeasurer<'_>, word: &str, max_width: f32) -> Vec<String> {
+fn break_long_word(measurer: &mut TextMeasurer<'_, '_>, word: &str, max_width: f32) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut rest: Vec<char> = word.chars().collect();
     while !rest.is_empty() {
