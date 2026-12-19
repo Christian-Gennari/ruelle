@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 /// Bumped whenever pagination or the cached line layout changes its meaning.
 /// Saved reading positions written with an older layout are migrated by
 /// re-paginating the old layout and matching the same words in the new pages.
-pub const PAGINATION_VERSION: u32 = 2;
+pub const PAGINATION_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Align {
@@ -60,6 +60,8 @@ pub const BLOCK_BOLD: u16 = 1 << 0;
 pub const BLOCK_ITALIC: u16 = 1 << 1;
 pub const BLOCK_CODE: u16 = 1 << 2;
 pub const BLOCK_KEEP_WITH_NEXT: u16 = 1 << 3;
+/// Paragraph inside an aside or callout box (gets a thin left rule).
+pub const BLOCK_ASIDE: u16 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockStyle {
@@ -102,6 +104,9 @@ impl BlockStyle {
     }
     pub fn keep_with_next(&self) -> bool {
         self.flags & BLOCK_KEEP_WITH_NEXT != 0
+    }
+    pub fn aside(&self) -> bool {
+        self.flags & BLOCK_ASIDE != 0
     }
     /// Text of the list marker, when this paragraph starts a list item.
     pub fn marker_text(&self) -> Option<String> {
@@ -183,6 +188,24 @@ pub enum Decoration {
     SectionBreak,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCell {
+    /// Character range inside the row paragraph's plain text.
+    pub start_char: u32,
+    pub end_char: u32,
+    pub colspan: u16,
+    pub rowspan: u16,
+    pub header: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRowMeta {
+    pub table_id: u32,
+    pub row_index: u32,
+    pub header: bool,
+    pub cells: Box<[TableCell]>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParaExtra {
     pub spans: Box<[InlineSpan]>,
@@ -191,6 +214,11 @@ pub struct ParaExtra {
     pub inline_images: Box<[InlineImage]>,
     pub before: Box<[Decoration]>,
     pub forced_breaks: Box<[u32]>,
+    /// Leading spaces per hard line of preformatted code (tabs count as 4).
+    pub pre_line_indents: Box<[u32]>,
+    pub table_row: Option<Box<TableRowMeta>>,
+    /// Icon from a `<dt>` that contained only an icon.
+    pub dd_icon: Option<Box<InlineImage>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,6 +254,18 @@ impl RichParagraph {
             .as_deref()
             .map(|e| &e.forced_breaks[..])
             .unwrap_or(&[])
+    }
+    pub fn pre_line_indents(&self) -> &[u32] {
+        self.extra
+            .as_deref()
+            .map(|e| &e.pre_line_indents[..])
+            .unwrap_or(&[])
+    }
+    pub fn table_row(&self) -> Option<&TableRowMeta> {
+        self.extra.as_deref().and_then(|e| e.table_row.as_deref())
+    }
+    pub fn dd_icon(&self) -> Option<&InlineImage> {
+        self.extra.as_deref().and_then(|e| e.dd_icon.as_deref())
     }
 }
 
@@ -316,10 +356,35 @@ pub struct RichPageLayout {
 }
 
 #[derive(Debug, Clone)]
+pub struct RichInlineImageBox {
+    pub paragraph_index: u32,
+    pub image_index: u32,
+    pub at_char: u32,
+    /// Index of the line unit this image sits in.
+    pub line_index: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Horizontal distance from the image start to the next text glyph.
+    pub advance: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RichTableLabelBox {
+    pub x: f32,
+    pub baseline: f32,
+    pub font_size: f32,
+    pub text: Box<str>,
+}
+
+#[derive(Debug, Clone)]
 pub enum RichUnit {
     Line(RichLineBox),
     Image(RichImageBox),
     Rule(RichRuleBox),
+    InlineImage(RichInlineImageBox),
+    TableLabel(RichTableLabelBox),
 }
 
 #[derive(Debug, Clone)]
@@ -340,6 +405,7 @@ pub struct RichLineBox {
 pub const LINE_HYPHEN: u8 = 1 << 0;
 pub const LINE_PARAGRAPH_END: u8 = 1 << 1;
 pub const LINE_FIRST: u8 = 1 << 2;
+pub const LINE_ASIDE: u8 = 1 << 3;
 
 #[derive(Debug, Clone)]
 pub struct RichImageBox {
@@ -414,6 +480,7 @@ pub enum FontFace {
     SerifBold,
     Sans,
     SansBold,
+    Mono,
 }
 
 pub trait GlyphMeasure {
@@ -450,8 +517,21 @@ pub struct RichLayoutRequest<'a> {
     pub paragraph: &'a RichParagraph,
     pub max_w: f32,
     pub font_size: f32,
+    /// Body line height in pixels (font size times the user line height).
+    pub line_height: f32,
     pub typeface: Typeface,
     pub language: Option<Language>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaidInlineImage {
+    pub index: u32,
+    pub at_char: u32,
+    pub offset_x: f32,
+    pub width: f32,
+    pub height: f32,
+    pub bottom_offset: f32,
+    pub advance: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -465,6 +545,7 @@ pub struct LaidLine {
     pub extra_space: f32,
     pub hyphenated: bool,
     pub first_line: bool,
+    pub inline_images: Vec<LaidInlineImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -489,11 +570,7 @@ pub fn block_base_style(block: &BlockStyle) -> InlineStyle {
 
 pub fn font_face(typeface: Typeface, style: InlineStyle) -> FontFace {
     if style.contains(InlineStyle::CODE) {
-        return if style.contains(InlineStyle::BOLD) {
-            FontFace::SansBold
-        } else {
-            FontFace::Sans
-        };
+        return FontFace::Mono;
     }
     match (
         typeface,
@@ -514,7 +591,8 @@ pub fn style_size_factor(style: InlineStyle) -> f32 {
     } else if style.contains(InlineStyle::SMALL_CAPS) {
         0.84
     } else if style.contains(InlineStyle::CODE) {
-        0.95
+        // Glyph size is set by line height, and the code face has a tall one.
+        1.08
     } else {
         1.0
     }
@@ -711,6 +789,14 @@ fn byte_of_char_in_slice(text: &str, base_byte: usize, base_char: u32, target_ch
     text.len()
 }
 
+fn inline_image_gap(text: &str, at_char: u32, space_w: f32) -> f32 {
+    let byte = byte_of_char_in_slice(text, 0, 0, at_char);
+    match text.get(byte..).and_then(|s| s.chars().next()) {
+        Some(ch) if !ch.is_whitespace() => space_w,
+        _ => 0.0,
+    }
+}
+
 fn is_breakable_space(ch: char, char_index: u32, para: &RichParagraph) -> bool {
     if ch == ' ' {
         return !is_nbsp(para, char_index);
@@ -755,8 +841,61 @@ impl Word {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SmallInlineImage {
+    index: u32,
+    at_char: u32,
+    width: f32,
+    height: f32,
+    bottom_offset: f32,
+}
+
+fn inline_image_small(
+    img: &InlineImage,
+    index: u32,
+    base_font: f32,
+    line_height: f32,
+    max_w: f32,
+) -> Option<SmallInlineImage> {
+    let iw = img.width.max(1) as f32;
+    let ih = img.height.max(1) as f32;
+    let natural_scale = (base_font / 16.0).max(0.01);
+    let natural_h = ih * natural_scale;
+    if natural_h > 2.0 * line_height.max(1.0) + 0.5 {
+        return None;
+    }
+    let alt = img.alt.to_ascii_lowercase();
+    let href = img.href.to_ascii_lowercase();
+    let is_formula = alt.contains("formula")
+        || alt.contains("equation")
+        || alt.contains("math")
+        || href.contains("formula")
+        || href.contains("equation")
+        || href.contains("math");
+    // Stay clear of the descenders of the line above. A formula may also sink
+    // below the baseline, into the space its own descenders would use.
+    let sink = if is_formula { base_font * 0.25 } else { 0.0 };
+    let max_h = (line_height - base_font * 0.28 + sink).max(1.0);
+    let mut scale = natural_scale.min(max_h / ih);
+    if iw * scale > max_w.max(1.0) {
+        scale = max_w / iw;
+    }
+    Some(SmallInlineImage {
+        index,
+        at_char: img.at_char,
+        width: (iw * scale).max(1.0),
+        height: (ih * scale).max(1.0),
+        bottom_offset: if ih * scale > base_font {
+            sink
+        } else {
+            sink * 0.4
+        },
+    })
+}
+
 struct LineState {
     has_content: bool,
+    text_started: bool,
     start_char: u32,
     end_char: u32,
     start_byte: usize,
@@ -765,12 +904,14 @@ struct LineState {
     spaces: u32,
     hyphenated: bool,
     first_line: bool,
+    inline_images: Vec<LaidInlineImage>,
 }
 
 impl LineState {
     fn new(first_line: bool) -> Self {
         Self {
             has_content: false,
+            text_started: false,
             start_char: 0,
             end_char: 0,
             start_byte: 0,
@@ -779,6 +920,7 @@ impl LineState {
             spaces: 0,
             hyphenated: false,
             first_line,
+            inline_images: Vec::new(),
         }
     }
 }
@@ -810,9 +952,18 @@ fn finalize_line(
         _ => 0.0,
     };
     let x_offset = (line_offset + align_shift).max(0.0);
+    let (start_char, end_char) = if !line.text_started && line.has_content {
+        if let Some(first) = line.inline_images.first() {
+            (first.at_char, first.at_char)
+        } else {
+            (line.start_char, line.end_char)
+        }
+    } else {
+        (line.start_char, line.end_char)
+    };
     items.push(LaidItem::Line(LaidLine {
-        start_char: line.start_char,
-        end_char: line.end_char,
+        start_char,
+        end_char,
         start_byte: line.start_byte,
         end_byte: line.end_byte,
         x_offset,
@@ -820,6 +971,7 @@ fn finalize_line(
         extra_space,
         hyphenated: line.hyphenated,
         first_line: line.first_line,
+        inline_images: line.inline_images,
     }));
     true
 }
@@ -868,6 +1020,7 @@ fn face_key(face: FontFace) -> u8 {
         FontFace::SerifBold => 2,
         FontFace::Sans => 3,
         FontFace::SansBold => 4,
+        FontFace::Mono => 5,
     }
 }
 
@@ -1048,6 +1201,7 @@ fn layout_plain_ascii(
                 extra_space: 0.0,
                 hyphenated: false,
                 first_line: true,
+                inline_images: Vec::new(),
             })];
         }
         measure.measure_batch(
@@ -1072,11 +1226,12 @@ fn layout_plain_ascii(
                 let space_before = if line.has_content { space_w } else { 0.0 };
                 let available = (avail_line - line.width - space_before).max(0.0);
                 if word.width <= available + 0.01 {
-                    if !line.has_content {
+                    if !line.text_started {
                         line.start_char = word.start as u32;
                         line.start_byte = word.start;
-                        line.has_content = true;
+                        line.text_started = true;
                     }
+                    line.has_content = true;
                     if space_before > 0.0 {
                         line.width += space_before;
                         line.spaces += 1;
@@ -1134,11 +1289,12 @@ fn layout_plain_ascii(
                             }
                         }
                         if let Some((break_chars, total_w, resume_chars)) = fit_break {
-                            if !line.has_content {
+                            if !line.text_started {
                                 line.start_char = word.start as u32;
                                 line.start_byte = word.start;
-                                line.has_content = true;
+                                line.text_started = true;
                             }
+                            line.has_content = true;
                             if space_before > 0.0 {
                                 line.width += space_before;
                                 line.spaces += 1;
@@ -1193,11 +1349,12 @@ fn layout_plain_ascii(
                     let prefix_w = measure.measure(prefix_slice, base_face, base_styled_size);
                     let extra_w = if cand.synthetic { hyphen_w } else { 0.0 };
                     if prefix_w + extra_w <= available + 0.01 {
-                        if !line.has_content {
+                        if !line.text_started {
                             line.start_char = word.start as u32;
                             line.start_byte = word.start;
-                            line.has_content = true;
+                            line.text_started = true;
                         }
+                        line.has_content = true;
                         if space_before > 0.0 {
                             line.width += space_before;
                             line.spaces += 1;
@@ -1279,6 +1436,7 @@ fn layout_plain_ascii(
                 line.end_byte = word.start + split;
                 line.width = best_w;
                 line.has_content = true;
+                line.text_started = true;
                 finalize_line(
                     std::mem::replace(&mut line, LineState::new(false)),
                     align,
@@ -1321,11 +1479,673 @@ fn layout_plain_ascii(
     })
 }
 
+/// Measure one styled range of a paragraph with the supplied glyph measurer.
+#[allow(clippy::too_many_arguments)]
+pub fn measure_rich_range(
+    request: &RichLayoutRequest<'_>,
+    byte_start: usize,
+    byte_end: usize,
+    char_start: u32,
+    measure: &mut dyn GlyphMeasure,
+) -> f32 {
+    let para = request.paragraph;
+    let base_style = block_base_style(&para.block);
+    let base_size = request.font_size * para.block.font_scale.clamp(0.4, 4.0);
+    measure_styled_range(
+        measure,
+        request.text,
+        byte_start,
+        byte_end,
+        char_start,
+        para,
+        base_style,
+        request.typeface,
+        base_size,
+    )
+}
+
+/// Line height inside a block: body text follows the user's line height;
+/// code blocks use 1.3 of the code type size.
+pub fn block_line_height(block: &BlockStyle, base_font: f32, body_line_height: f32) -> f32 {
+    let base_style = block_base_style(block);
+    let block_size = base_font * block.font_scale.clamp(0.4, 4.0);
+    if matches!(block.kind, BlockKind::Pre) || block.code() {
+        (block_size * style_size_factor(base_style) * 1.30).max(1.0)
+    } else {
+        (body_line_height * block.font_scale.clamp(0.4, 4.0)).max(1.0)
+    }
+}
+
+fn code_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '(' | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | ','
+            | ';'
+            | ':'
+            | '.'
+            | '/'
+            | '\\'
+            | '='
+            | '+'
+            | '-'
+            | '*'
+            | '&'
+            | '|'
+            | '<'
+            | '>'
+            | '!'
+            | '?'
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_range_width(
+    measure: &mut dyn GlyphMeasure,
+    text: &str,
+    byte_start: usize,
+    byte_end: usize,
+    char_start: u32,
+    char_end: u32,
+    para: &RichParagraph,
+    base_style: InlineStyle,
+    typeface: Typeface,
+    base_size: f32,
+    cell_w: f32,
+    ascii_text: bool,
+) -> f32 {
+    if byte_start >= byte_end {
+        return 0.0;
+    }
+    let slice = &text[byte_start..byte_end];
+    let size_changes = para.spans().iter().any(|s| {
+        s.start < char_end
+            && s.end > char_start
+            && (s.style.contains(InlineStyle::SUPERSCRIPT)
+                || s.style.contains(InlineStyle::SUBSCRIPT)
+                || s.style.contains(InlineStyle::SMALL_CAPS))
+    });
+    if (ascii_text || slice.is_ascii()) && !size_changes {
+        return (byte_end - byte_start) as f32 * cell_w;
+    }
+    measure_styled_range(
+        measure, text, byte_start, byte_end, char_start, para, base_style, typeface, base_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_split_chars(
+    measure: &mut dyn GlyphMeasure,
+    text: &str,
+    byte_start: usize,
+    char_start: u32,
+    remaining_chars: u32,
+    avail: f32,
+    para: &RichParagraph,
+    base_style: InlineStyle,
+    typeface: Typeface,
+    base_size: f32,
+    cell_w: f32,
+    ascii_text: bool,
+) -> u32 {
+    if remaining_chars <= 1 {
+        return remaining_chars;
+    }
+    let size_changes = para.spans().iter().any(|s| {
+        s.end > char_start
+            && s.start < char_start + remaining_chars
+            && (s.style.contains(InlineStyle::SUPERSCRIPT)
+                || s.style.contains(InlineStyle::SUBSCRIPT)
+                || s.style.contains(InlineStyle::SMALL_CAPS))
+    });
+    if !size_changes {
+        if ascii_text {
+            return ((avail / cell_w).floor() as u32).clamp(1, remaining_chars);
+        }
+        let end_byte =
+            byte_of_char_in_slice(text, byte_start, char_start, char_start + remaining_chars);
+        if text[byte_start..end_byte].is_ascii() {
+            return ((avail / cell_w).floor() as u32).clamp(1, remaining_chars);
+        }
+    }
+    let mut lo = 1u32;
+    let mut hi = remaining_chars;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let end = byte_of_char_in_slice(text, byte_start, char_start, char_start + mid);
+        let w = code_range_width(
+            measure,
+            text,
+            byte_start,
+            end,
+            char_start,
+            char_start + mid,
+            para,
+            base_style,
+            typeface,
+            base_size,
+            cell_w,
+            ascii_text,
+        );
+        if w <= avail + 0.01 {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_code_line(
+    items: &mut Vec<LaidItem>,
+    start_char: u32,
+    end_char: u32,
+    start_byte: usize,
+    end_byte: usize,
+    x_offset: f32,
+    width: f32,
+    first_line: bool,
+    inline_images: Vec<LaidInlineImage>,
+) {
+    items.push(LaidItem::Line(LaidLine {
+        start_char,
+        end_char,
+        start_byte,
+        end_byte,
+        x_offset,
+        width,
+        extra_space: 0.0,
+        hyphenated: false,
+        first_line,
+        inline_images,
+    }));
+}
+
+#[allow(clippy::too_many_arguments, unused_assignments)]
+fn layout_code_segment(
+    req: &RichLayoutRequest,
+    measure: &mut dyn GlyphMeasure,
+    seg_start_char: u32,
+    seg_end_char: u32,
+    seg_start_byte: usize,
+    seg_end_byte: usize,
+    base_x: f32,
+    cell_w: f32,
+    space_w: f32,
+    left_indent: f32,
+    right_indent: f32,
+    base_style: InlineStyle,
+    base_size: f32,
+    ascii_text: bool,
+    small_images: &[SmallInlineImage],
+    first_line: &mut bool,
+    items: &mut Vec<LaidItem>,
+) {
+    let text = req.text;
+    let para = req.paragraph;
+    let wrap_extra = (2.0 * cell_w).min((req.max_w - right_indent - base_x).max(0.0) * 0.4);
+    let wrap_x = base_x + wrap_extra;
+    let line_right = (req.max_w - right_indent).max(base_x + 1.0);
+
+    // Trim leading/trailing whitespace from the hard line segment.
+    let mut start_char = seg_start_char;
+    let mut start_byte = seg_start_byte;
+    let mut end_char = seg_end_char;
+    let mut end_byte = seg_end_byte;
+    while start_byte < end_byte {
+        let ch = text[start_byte..].chars().next().expect("non-empty slice");
+        if !ch.is_whitespace() {
+            break;
+        }
+        start_byte += ch.len_utf8();
+        start_char += 1;
+    }
+    while end_byte > start_byte {
+        let Some(ch) = text[start_byte..end_byte].chars().next_back() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        end_byte -= ch.len_utf8();
+        end_char -= 1;
+    }
+    if start_char >= end_char && small_images.is_empty() {
+        push_code_line(
+            items,
+            seg_start_char,
+            seg_start_char,
+            seg_start_byte,
+            seg_start_byte,
+            base_x.min(left_indent + (req.max_w - left_indent).max(0.0)),
+            0.0,
+            *first_line,
+            Vec::new(),
+        );
+        *first_line = false;
+        return;
+    }
+
+    let mut line_origin = base_x;
+    let mut line_active = false;
+    let mut line_text_started = false;
+    let mut line_start_char = 0u32;
+    let mut line_end_char = 0u32;
+    let mut line_start_byte = 0usize;
+    let mut line_end_byte = 0usize;
+    let mut line_width = 0.0f32;
+    let mut line_images: Vec<LaidInlineImage> = Vec::new();
+
+    macro_rules! flush_line {
+        () => {{
+            push_code_line(
+                items,
+                line_start_char,
+                line_end_char,
+                line_start_byte,
+                line_end_byte,
+                line_origin,
+                line_width,
+                *first_line,
+                std::mem::take(&mut line_images),
+            );
+            *first_line = false;
+            line_active = false;
+            line_text_started = false;
+            line_width = 0.0;
+            line_origin = wrap_x;
+            line_start_char = 0;
+            line_end_char = 0;
+            line_start_byte = 0;
+            line_end_byte = 0;
+        }};
+    }
+
+    let mut byte_pos = start_byte;
+    let mut char_pos = start_char;
+    let mut pending_space = false;
+    let mut image_i = 0usize;
+    while byte_pos < end_byte
+        || (image_i < small_images.len() && small_images[image_i].at_char <= seg_end_char)
+    {
+        if image_i < small_images.len() && small_images[image_i].at_char <= char_pos {
+            let mut image = small_images[image_i];
+            image_i += 1;
+            let gap_after = inline_image_gap(text, image.at_char, space_w);
+            let advance = image.width + gap_after;
+            let mut space_before = pending_space;
+            pending_space = false;
+            loop {
+                let avail = (line_right - line_origin).max(cell_w * 0.5);
+                let space_before_w = if line_active && space_before {
+                    space_w
+                } else {
+                    0.0
+                };
+                if line_active && line_width + space_before_w + advance <= avail + 0.01 {
+                    line_width += space_before_w;
+                    let offset_x = line_width;
+                    line_width += advance;
+                    line_images.push(LaidInlineImage {
+                        index: image.index,
+                        at_char: image.at_char,
+                        offset_x,
+                        width: image.width,
+                        height: image.height,
+                        bottom_offset: image.bottom_offset,
+                        advance,
+                    });
+                    break;
+                }
+                if line_active {
+                    flush_line!();
+                    space_before = false;
+                    continue;
+                }
+                if image.width > avail {
+                    let factor = (avail / image.width).max(0.01);
+                    image.width *= factor;
+                    image.height *= factor;
+                }
+                line_active = true;
+                line_text_started = false;
+                line_start_char = image.at_char;
+                line_end_char = image.at_char;
+                line_start_byte = byte_of_char_in_slice(text, 0, 0, image.at_char);
+                line_end_byte = line_start_byte;
+                let offset_x = line_width;
+                line_width += advance;
+                line_images.push(LaidInlineImage {
+                    index: image.index,
+                    at_char: image.at_char,
+                    offset_x,
+                    width: image.width,
+                    height: image.height,
+                    bottom_offset: image.bottom_offset,
+                    advance,
+                });
+                break;
+            }
+            continue;
+        }
+        if byte_pos >= end_byte {
+            break;
+        }
+        let ch = text[byte_pos..].chars().next().expect("non-empty slice");
+        if ch.is_whitespace() || ch == '\u{ad}' || ch == '\u{200b}' {
+            if ch.is_whitespace() {
+                pending_space = true;
+            }
+            byte_pos += ch.len_utf8();
+            char_pos += 1;
+            continue;
+        }
+        let tok_byte_start = byte_pos;
+        let tok_char_start = char_pos;
+        let space_before = pending_space;
+        pending_space = false;
+        while byte_pos < end_byte {
+            if image_i < small_images.len() && small_images[image_i].at_char <= char_pos {
+                break;
+            }
+            let c = text[byte_pos..].chars().next().expect("non-empty slice");
+            if c.is_whitespace() {
+                break;
+            }
+            byte_pos += c.len_utf8();
+            char_pos += 1;
+            if c == '\u{ad}' || c == '\u{200b}' {
+                continue;
+            }
+            if code_punctuation(c) {
+                break;
+            }
+        }
+        let tok_byte_end = byte_pos;
+        let tok_char_end = char_pos;
+
+        let mut piece_byte_start = tok_byte_start;
+        let mut piece_char_start = tok_char_start;
+        let mut piece_space_before = space_before;
+        loop {
+            let piece_byte_end = tok_byte_end;
+            let piece_char_end = tok_char_end;
+            let remaining = piece_char_end - piece_char_start;
+            if remaining == 0 {
+                break;
+            }
+            let avail = (line_right - line_origin).max(cell_w * 0.5);
+            let piece_width = code_range_width(
+                measure,
+                text,
+                piece_byte_start,
+                piece_byte_end,
+                piece_char_start,
+                piece_char_end,
+                para,
+                base_style,
+                req.typeface,
+                base_size,
+                cell_w,
+                ascii_text,
+            );
+            let space_before_w = if line_active && piece_space_before {
+                space_w
+            } else {
+                0.0
+            };
+            if line_width + space_before_w + piece_width <= avail + 0.01 {
+                if !line_active {
+                    line_active = true;
+                    line_text_started = true;
+                    line_start_char = piece_char_start;
+                    line_start_byte = piece_byte_start;
+                    line_width = 0.0;
+                } else if !line_text_started {
+                    line_text_started = true;
+                }
+                if space_before_w > 0.0 {
+                    line_width += space_before_w;
+                }
+                line_width += piece_width;
+                line_end_char = piece_char_end;
+                line_end_byte = piece_byte_end;
+                break;
+            }
+            if line_active && line_width > 0.0 {
+                flush_line!();
+                piece_space_before = false;
+                continue;
+            }
+            // The token is wider than a whole line: split it at characters.
+            let split_chars = code_split_chars(
+                measure,
+                text,
+                piece_byte_start,
+                piece_char_start,
+                remaining,
+                avail,
+                para,
+                base_style,
+                req.typeface,
+                base_size,
+                cell_w,
+                ascii_text,
+            );
+            if split_chars >= remaining {
+                // A single character wider than the line still makes progress.
+                line_active = true;
+                if !line_text_started {
+                    line_start_char = piece_char_start;
+                    line_start_byte = piece_byte_start;
+                    line_text_started = true;
+                }
+                line_width = piece_width;
+                line_end_char = piece_char_end;
+                line_end_byte = piece_byte_end;
+                break;
+            }
+            let split_bytes = if ascii_text {
+                piece_byte_start + split_chars as usize
+            } else {
+                byte_of_char_in_slice(
+                    text,
+                    piece_byte_start,
+                    piece_char_start,
+                    piece_char_start + split_chars,
+                )
+            };
+            let prefix_w = code_range_width(
+                measure,
+                text,
+                piece_byte_start,
+                split_bytes,
+                piece_char_start,
+                piece_char_start + split_chars,
+                para,
+                base_style,
+                req.typeface,
+                base_size,
+                cell_w,
+                ascii_text,
+            );
+            line_active = true;
+            if !line_text_started {
+                line_start_char = piece_char_start;
+                line_start_byte = piece_byte_start;
+                line_text_started = true;
+            }
+            line_width = prefix_w;
+            line_end_char = piece_char_start + split_chars;
+            line_end_byte = split_bytes;
+            flush_line!();
+            piece_byte_start = split_bytes;
+            piece_char_start += split_chars;
+            piece_space_before = false;
+        }
+    }
+    if line_active {
+        flush_line!();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_code_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure) -> Vec<LaidItem> {
+    let para = req.paragraph;
+    let block = &para.block;
+    let base_style = block_base_style(block);
+    let base_size = req.font_size * block.font_scale.clamp(0.4, 4.0);
+    let base_face = font_face(req.typeface, base_style);
+    let base_styled_size = base_size * style_size_factor(base_style);
+    let (space_w, _) = measure.space_and_hyphen(base_face, base_styled_size);
+    let cell_w = measure.measure("0", base_face, base_styled_size).max(0.1);
+    let left_indent = block.indent_left_em * base_size;
+    let right_indent = block.indent_right_em * base_size;
+    let full_avail = (req.max_w - left_indent - right_indent).max(20.0);
+    let text = req.text;
+    let ascii_text = text.is_ascii();
+    let forced = para.forced_breaks();
+    let indents = para.pre_line_indents();
+    let code_line_h = block_line_height(block, req.font_size, req.line_height);
+    let small_specs: Vec<SmallInlineImage> = para
+        .inline_images()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, img)| {
+            inline_image_small(img, i as u32, req.font_size, code_line_h, req.max_w)
+        })
+        .collect();
+    let mut items: Vec<LaidItem> = Vec::new();
+    let mut first_line = true;
+
+    let mut byte_pos = 0usize;
+    let mut char_pos = 0u32;
+    let mut seg_start_char = 0u32;
+    let mut seg_start_byte = 0usize;
+    let mut force_i = 0usize;
+    let mut line_idx = 0u32;
+    let mut any_line = false;
+    let total_chars = text.chars().count() as u32;
+
+    #[allow(clippy::too_many_arguments)]
+    let emit_segment = |seg_start_char: u32,
+                        seg_end_char: u32,
+                        seg_start_byte: usize,
+                        seg_end_byte: usize,
+                        include_end: bool,
+                        line_idx: u32,
+                        items: &mut Vec<LaidItem>,
+                        first_line: &mut bool,
+                        measure: &mut dyn GlyphMeasure| {
+        let indent_cells = indents.get(line_idx as usize).copied().unwrap_or(0);
+        let max_indent = (full_avail * 0.6).max(0.0);
+        let indent_px = (indent_cells as f32 * cell_w).min(max_indent);
+        let base_x = left_indent + indent_px;
+        let segment_images: Vec<SmallInlineImage> = small_specs
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.at_char >= seg_start_char
+                    && (s.at_char < seg_end_char || (include_end && s.at_char == seg_end_char))
+            })
+            .collect();
+        layout_code_segment(
+            req,
+            measure,
+            seg_start_char,
+            seg_end_char,
+            seg_start_byte,
+            seg_end_byte,
+            base_x,
+            cell_w,
+            space_w,
+            left_indent,
+            right_indent,
+            base_style,
+            base_size,
+            ascii_text,
+            &segment_images,
+            first_line,
+            items,
+        );
+    };
+
+    loop {
+        let at_break = forced.get(force_i).copied() == Some(char_pos);
+        let at_end = byte_pos >= text.len();
+        if at_break {
+            let empty = seg_start_char == char_pos;
+            let leading_forced = line_idx == 0 && empty && !any_line;
+            if !leading_forced {
+                emit_segment(
+                    seg_start_char,
+                    char_pos,
+                    seg_start_byte,
+                    byte_pos,
+                    false,
+                    line_idx,
+                    &mut items,
+                    &mut first_line,
+                    measure,
+                );
+                any_line = true;
+            }
+            line_idx += 1;
+            seg_start_char = char_pos;
+            seg_start_byte = byte_pos;
+            force_i += 1;
+            continue;
+        }
+        if at_end {
+            if seg_start_char < char_pos || (!any_line && total_chars > 0 && forced.is_empty()) {
+                emit_segment(
+                    seg_start_char,
+                    char_pos,
+                    seg_start_byte,
+                    byte_pos,
+                    true,
+                    line_idx,
+                    &mut items,
+                    &mut first_line,
+                    measure,
+                );
+            }
+            break;
+        }
+        let ch = text[byte_pos..].chars().next().expect("non-empty slice");
+        byte_pos += ch.len_utf8();
+        char_pos += 1;
+    }
+    if items.is_empty() {
+        items.push(LaidItem::Line(LaidLine {
+            start_char: 0,
+            end_char: 0,
+            start_byte: 0,
+            end_byte: 0,
+            x_offset: left_indent,
+            width: 0.0,
+            extra_space: 0.0,
+            hyphenated: false,
+            first_line: true,
+            inline_images: Vec::new(),
+        }));
+    }
+    items
+}
+
 /// Break one rich paragraph into positioned lines (and inline image events).
 #[allow(unused_assignments)]
 pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure) -> Vec<LaidItem> {
     let para = req.paragraph;
     let block = &para.block;
+    if matches!(block.kind, BlockKind::Pre) {
+        return layout_code_paragraph(req, measure);
+    }
     let base_style = block_base_style(block);
     let base_size = req.font_size * block.font_scale.clamp(0.4, 4.0);
     let base_face = font_face(req.typeface, base_style);
@@ -1364,6 +2184,17 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
             measure,
         );
     }
+    let image_specs: Vec<Option<SmallInlineImage>> = if has_images {
+        images
+            .iter()
+            .enumerate()
+            .map(|(i, img)| {
+                inline_image_small(img, i as u32, req.font_size, req.line_height, req.max_w)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let measure_word_width =
         |measure: &mut dyn GlyphMeasure, bytes: (usize, usize), chars: (u32, u32)| -> (f32, bool) {
@@ -1430,13 +2261,23 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
     let mut forced_cursor = 0usize;
     let mut image_cursor = 0usize;
     let mut pending_images: Vec<(u32, u32)> = Vec::new(); // (image index, at_char)
+    let mut pending_small: Vec<SmallInlineImage> = Vec::new();
 
     let text_len = text.len();
 
-    // Queue trailing inline images whose at_char is at/after the final char.
-    let queue_images_at = |char_at: u32, cursor: &mut usize, pending: &mut Vec<(u32, u32)>| {
+    // Queue images whose at_char is at/after the current character.
+    let queue_images_at = |char_at: u32,
+                           cursor: &mut usize,
+                           pending_large: &mut Vec<(u32, u32)>,
+                           pending_small: &mut Vec<SmallInlineImage>,
+                           specs: &[Option<SmallInlineImage>]| {
         while *cursor < images.len() && images[*cursor].at_char <= char_at {
-            pending.push((*cursor as u32, images[*cursor].at_char));
+            let idx = *cursor as u32;
+            if let Some(spec) = specs.get(*cursor).copied().flatten() {
+                pending_small.push(spec);
+            } else {
+                pending_large.push((idx, images[*cursor].at_char));
+            }
             *cursor += 1;
         }
     };
@@ -1444,6 +2285,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
     'outer: while byte_pos < text_len
         || pending_word.is_some()
         || !pending_images.is_empty()
+        || !pending_small.is_empty()
         || forced_cursor < forced_breaks.len()
         || image_cursor < images.len()
     {
@@ -1469,11 +2311,14 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
                 w
             };
             if word_width <= available + 0.01 {
-                if !line.has_content {
-                    line.start_char = word.char_start;
-                    line.start_byte = word.byte_start;
-                    line.has_content = true;
+                if !line.text_started {
+                    if !line.has_content {
+                        line.start_char = word.char_start;
+                        line.start_byte = word.byte_start;
+                    }
+                    line.text_started = true;
                 }
+                line.has_content = true;
                 if space_before > 0.0 {
                     line.width += space_before;
                     line.spaces += 1;
@@ -1585,11 +2430,14 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
                     let extra_w = if synthetic { hyphen_w } else { 0.0 };
                     if prefix_w + extra_w <= available + 0.01 {
                         // Place prefix on the line and queue the rest.
-                        if !line.has_content {
-                            line.start_char = word.char_start;
-                            line.start_byte = word.byte_start;
-                            line.has_content = true;
+                        if !line.text_started {
+                            if !line.has_content {
+                                line.start_char = word.char_start;
+                                line.start_byte = word.byte_start;
+                            }
+                            line.text_started = true;
                         }
+                        line.has_content = true;
                         if space_before > 0.0 {
                             line.width += space_before;
                             line.spaces += 1;
@@ -1812,6 +2660,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
             line.end_byte = split_byte;
             line.width = prefix_w;
             line.has_content = true;
+            line.text_started = true;
             pending_space = false;
             finalize_line(
                 std::mem::replace(&mut line, LineState::new(false)),
@@ -1865,6 +2714,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
                     extra_space: 0.0,
                     hyphenated: false,
                     first_line: first_line_pending,
+                    inline_images: Vec::new(),
                 }));
                 first_line_pending = false;
             }
@@ -1887,7 +2737,107 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
         }
         // Inline image events at the current character boundary.
         if has_images {
-            queue_images_at(char_pos, &mut image_cursor, &mut pending_images);
+            queue_images_at(
+                char_pos,
+                &mut image_cursor,
+                &mut pending_images,
+                &mut pending_small,
+                &image_specs,
+            );
+        }
+        if let Some(small) = pending_small.first().copied() {
+            if pending_images
+                .first()
+                .is_none_or(|&(large_idx, _)| small.index < large_idx)
+            {
+                let mut image = small;
+                let mut advance = image.width + inline_image_gap(text, image.at_char, space_w);
+                loop {
+                    let avail_line =
+                        (full_avail - if line.first_line { first_indent } else { 0.0 }).max(1.0);
+                    let space_before = if pending_space && line.has_content {
+                        space_w
+                    } else {
+                        0.0
+                    };
+                    let available = (avail_line - line.width - space_before).max(0.0);
+                    if image.width > avail_line && !line.has_content {
+                        let factor = (avail_line / image.width).max(0.01);
+                        image.width *= factor;
+                        image.height *= factor;
+                        advance = image.width + inline_image_gap(text, image.at_char, space_w);
+                    }
+                    if space_before + advance <= available + 0.01
+                        || (!line.has_content && image.width > 0.0)
+                    {
+                        if line.has_content && space_before > 0.0 {
+                            line.width += space_before;
+                            line.spaces += 1;
+                        }
+                        let offset_x = line.width;
+                        line.width += advance;
+                        let was_empty = !line.has_content;
+                        line.has_content = true;
+                        if was_empty && !line.text_started {
+                            line.start_char = image.at_char;
+                            line.end_char = image.at_char;
+                            let at_byte = byte_of_char_in_slice(text, 0, 0, image.at_char);
+                            line.start_byte = at_byte;
+                            line.end_byte = at_byte;
+                        }
+                        line.inline_images.push(LaidInlineImage {
+                            index: image.index,
+                            at_char: image.at_char,
+                            offset_x,
+                            width: image.width,
+                            height: image.height,
+                            bottom_offset: image.bottom_offset,
+                            advance,
+                        });
+                        pending_small.remove(0);
+                        pending_space = false;
+                        break;
+                    }
+                    if line.has_content {
+                        finalize_line(
+                            std::mem::replace(&mut line, LineState::new(false)),
+                            align,
+                            full_avail,
+                            left_indent,
+                            first_indent,
+                            true,
+                            space_w,
+                            space_stretch_limit,
+                            &mut items,
+                        );
+                        first_line_pending = false;
+                        pending_space = false;
+                        continue;
+                    }
+                    // An empty line always takes a scaled image; avoid a loop.
+                    let offset_x = line.width;
+                    line.width += advance;
+                    line.has_content = true;
+                    line.start_char = image.at_char;
+                    line.end_char = image.at_char;
+                    let at_byte = byte_of_char_in_slice(text, 0, 0, image.at_char);
+                    line.start_byte = at_byte;
+                    line.end_byte = at_byte;
+                    line.inline_images.push(LaidInlineImage {
+                        index: image.index,
+                        at_char: image.at_char,
+                        offset_x,
+                        width: image.width,
+                        height: image.height,
+                        bottom_offset: image.bottom_offset,
+                        advance,
+                    });
+                    pending_small.remove(0);
+                    pending_space = false;
+                    break;
+                }
+                continue 'outer;
+            }
         }
         if let Some(&(img_idx, at_char)) = pending_images.first() {
             if line.has_content {
@@ -1983,7 +2933,13 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
         );
     }
     // Trailing inline images at the paragraph end.
-    queue_images_at(total_chars, &mut image_cursor, &mut pending_images);
+    queue_images_at(
+        total_chars,
+        &mut image_cursor,
+        &mut pending_images,
+        &mut pending_small,
+        &image_specs,
+    );
     for (img_idx, at_char) in pending_images {
         items.push(LaidItem::Image {
             index: img_idx,
@@ -2001,6 +2957,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
             extra_space: 0.0,
             hyphenated: false,
             first_line: true,
+            inline_images: Vec::new(),
         }));
     }
     items
@@ -2018,6 +2975,8 @@ struct PageAccum {
     anchor_char: u32,
     units: Vec<RichUnit>,
     chunks: Vec<(usize, u32, u32, usize, usize)>,
+    line_count: u32,
+    has_aside: bool,
 }
 
 impl PageAccum {
@@ -2030,6 +2989,8 @@ impl PageAccum {
             anchor_char: 0,
             units: Vec::with_capacity(20),
             chunks: Vec::with_capacity(4),
+            line_count: 0,
+            has_aside: false,
         }
     }
     fn is_empty(&self) -> bool {
@@ -2102,13 +3063,853 @@ fn flush_page(
         locator,
         paragraphs,
     });
-    layouts.push(RichPageLayout {
-        units: std::mem::take(&mut acc.units),
-    });
+    let mut units = std::mem::take(&mut acc.units);
+    let mut aside_groups: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut active_aside: Option<(f32, f32, f32, f32)> = None;
+    if acc.has_aside {
+        for unit in &units {
+            if let RichUnit::Line(line) = unit {
+                if line.flags & LINE_ASIDE != 0 {
+                    let fs = line.font_size;
+                    let top = line.baseline - fs * 0.95;
+                    let bottom = line.baseline + fs * 0.42;
+                    let x = (line.x - fs * 0.50).max(0.0);
+                    if let Some((ax, atop, abot, afs)) = active_aside {
+                        if (ax - x).abs() < 2.0 && top <= abot + fs * 0.55 {
+                            active_aside = Some((ax, atop, abot.max(bottom), afs));
+                            continue;
+                        }
+                        aside_groups.push((ax, atop, abot, afs));
+                    }
+                    active_aside = Some((x, top, bottom, fs));
+                } else if let Some(group) = active_aside.take() {
+                    aside_groups.push(group);
+                }
+            }
+        }
+    }
+    if let Some(group) = active_aside {
+        aside_groups.push(group);
+    }
+    for (x, top, bottom, fs) in aside_groups {
+        units.push(RichUnit::Rule(RichRuleBox {
+            x,
+            y: top,
+            width: (fs * 0.05).max(1.5),
+            height: (bottom - top).max(1.0),
+        }));
+    }
+    layouts.push(RichPageLayout { units });
     acc.units = Vec::with_capacity(20);
     acc.chunks.clear();
+    acc.line_count = 0;
+    acc.has_aside = false;
     acc.anchor_para = None;
     acc.anchor_char = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+struct TableModel {
+    ncols: usize,
+    widths: Vec<f32>,
+    col_x: Vec<f32>,
+    table_left: f32,
+    total_width: f32,
+    stacked: bool,
+    header_para: Option<usize>,
+    numeric: Vec<bool>,
+    /// Starting column for each cell of a row (keyed by row index).
+    placements: HashMap<u32, Vec<usize>>,
+}
+
+#[derive(Clone)]
+struct LaidTableRow {
+    lines: Vec<(u32, LaidLine)>,
+    labels: Vec<(u32, f32, Box<str>)>, // vertical line, label width, text (with colon)
+    line_count: u32,
+    line_height: f32,
+    block_size: f32,
+    para_index: usize,
+    header: bool,
+}
+
+fn char_byte_offsets(text: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    for (b, _) in text.char_indices() {
+        out.push(b);
+    }
+    out.push(text.len());
+    out
+}
+
+fn trimmed_cell_range(
+    text: &str,
+    offsets: &[usize],
+    cell: &TableCell,
+) -> Option<(u32, u32, usize, usize)> {
+    let total = offsets.len().saturating_sub(1) as u32;
+    let sc = cell.start_char.min(total);
+    let ec = cell.end_char.min(total).max(sc);
+    let mut start_char = sc;
+    let mut start_byte = offsets[sc as usize];
+    let mut end_char = ec;
+    let mut end_byte = offsets[ec as usize];
+    while start_byte < end_byte {
+        let ch = text[start_byte..].chars().next()?;
+        if !ch.is_whitespace() {
+            break;
+        }
+        start_byte += ch.len_utf8();
+        start_char += 1;
+    }
+    while end_byte > start_byte {
+        let ch = text[start_byte..end_byte].chars().next_back()?;
+        if !ch.is_whitespace() {
+            break;
+        }
+        end_byte -= ch.len_utf8();
+        end_char -= 1;
+    }
+    if start_char >= end_char {
+        None
+    } else {
+        Some((start_char, end_char, start_byte, end_byte))
+    }
+}
+
+fn cell_image_indices(para: &RichParagraph, cell: &TableCell) -> Vec<usize> {
+    let sc = cell.start_char;
+    let ec = cell.end_char;
+    para.inline_images()
+        .iter()
+        .enumerate()
+        .filter(|(_, img)| img.at_char >= sc && img.at_char <= ec && (img.at_char > sc || sc == 0))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn looks_numeric(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let mut digits = false;
+    for ch in t.chars() {
+        if ch.is_ascii_digit() {
+            digits = true;
+        } else if !matches!(
+            ch,
+            '.' | ',' | '+' | '-' | '%' | '/' | '$' | '€' | '£' | ' ' | '\u{a0}'
+        ) {
+            return false;
+        }
+    }
+    digits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_table_models(
+    paragraphs: &[String],
+    rich_chapter: &RichChapter,
+    base_font: f32,
+    base_line_h: f32,
+    max_w: f32,
+    typeface: Typeface,
+    language: Option<Language>,
+    measure: &dyn LineMeasure,
+) -> HashMap<u32, TableModel> {
+    struct RowRef<'a> {
+        p_idx: usize,
+        para: &'a RichParagraph,
+        row: &'a TableRowMeta,
+    }
+    let mut grouped: HashMap<u32, Vec<RowRef>> = HashMap::new();
+    for (p_idx, para) in rich_chapter.paragraphs.iter().enumerate() {
+        if let Some(row) = para.table_row() {
+            if paragraphs.get(p_idx).is_some() {
+                grouped
+                    .entry(row.table_id)
+                    .or_default()
+                    .push(RowRef { p_idx, para, row });
+            }
+        }
+    }
+    let mut models = HashMap::new();
+    for (table_id, rows) in grouped {
+        let row_count = rows.len();
+        let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); row_count];
+        let mut placements_map: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut ncols = 0usize;
+        for (ri, row) in rows.iter().enumerate() {
+            let mut col = 0usize;
+            let mut row_placements = Vec::with_capacity(row.row.cells.len());
+            for cell in row.row.cells.iter() {
+                let span = cell.colspan.max(1) as usize;
+                while col < occupied[ri].len() && occupied[ri][col] {
+                    col += 1;
+                }
+                row_placements.push(col);
+                let end = col.saturating_add(span);
+                if end > ncols {
+                    ncols = end;
+                    for slots in occupied.iter_mut() {
+                        slots.resize(ncols, false);
+                    }
+                }
+                let row_span = (cell.rowspan.max(1) as usize).min(row_count - ri);
+                for slots in occupied.iter_mut().skip(ri).take(row_span) {
+                    if slots.len() < end {
+                        slots.resize(end, false);
+                    }
+                    for slot in slots.iter_mut().take(end).skip(col) {
+                        *slot = true;
+                    }
+                }
+                col = end;
+            }
+            placements_map.insert(row.row.row_index, row_placements);
+        }
+        if ncols == 0 {
+            continue;
+        }
+        let first = &rows[0];
+        let first_base_size = base_font * first.para.block.font_scale.clamp(0.4, 4.0);
+        let table_left = first.para.block.indent_left_em * first_base_size;
+        let right_indent = first.para.block.indent_right_em * first_base_size;
+        let max_w = max_w.max(200.0);
+        let avail_w = (max_w - table_left - right_indent).max(40.0);
+        let body_style = block_base_style(&first.para.block);
+        let body_face = font_face(typeface, body_style);
+        let body_size = first_base_size * style_size_factor(body_style);
+        let six_chars = measure
+            .measure_face("000000", body_face, body_size)
+            .max(body_size * 1.5);
+        let gap = (base_font * 0.8).max(8.0);
+        let avail_cols = (avail_w - gap * (ncols.saturating_sub(1) as f32)).max(1.0);
+        if ncols > 1 && (avail_cols / ncols as f32) < six_chars {
+            let header_para = rows.iter().find(|r| r.row.header).map(|r| r.p_idx);
+            models.insert(
+                table_id,
+                TableModel {
+                    ncols,
+                    widths: Vec::new(),
+                    col_x: Vec::new(),
+                    table_left,
+                    total_width: avail_w,
+                    stacked: true,
+                    header_para,
+                    numeric: vec![false; ncols],
+                    placements: placements_map.clone(),
+                },
+            );
+            continue;
+        }
+        let mut natural = vec![0.0f32; ncols];
+        let mut min_word = vec![0.0f32; ncols];
+        let mut numeric = vec![true; ncols];
+        let mut has_numeric_data = vec![false; ncols];
+        let mut constraints: Vec<(usize, usize, f32)> = Vec::new();
+        for row in &rows {
+            let text = &paragraphs[row.p_idx];
+            let offsets = char_byte_offsets(text);
+            let req = RichLayoutRequest {
+                text,
+                paragraph: row.para,
+                max_w: f32::MAX / 4.0,
+                font_size: base_font,
+                line_height: base_line_h,
+                typeface,
+                language,
+            };
+            let row_line_h = block_line_height(&row.para.block, base_font, base_line_h);
+            let row_placements = placements_map
+                .get(&row.row.row_index)
+                .cloned()
+                .unwrap_or_default();
+            for (cell_idx, cell) in row.row.cells.iter().enumerate() {
+                let span = cell.colspan.max(1) as usize;
+                let col = row_placements.get(cell_idx).copied().unwrap_or(0);
+                let col_end = (col + span).min(ncols);
+                if col >= ncols {
+                    break;
+                }
+                let trimmed = trimmed_cell_range(text, &offsets, cell);
+                let mut width = 0.0f32;
+                let mut word_w = 0.0f32;
+                if let Some((cs, ce, bs, be)) = trimmed {
+                    width += measure.measure_rich(&req, bs, be, cs, ce);
+                    let slice = &text[bs..be];
+                    let mut word_start: Option<(usize, u32)> = None;
+                    let mut local_char = cs;
+                    for (rel_b, ch) in slice.char_indices() {
+                        if ch.is_whitespace() {
+                            if let Some((wb, wc)) = word_start.take() {
+                                let end_b = bs + rel_b;
+                                let w = measure.measure_rich(&req, wb, end_b, wc, local_char);
+                                word_w = word_w.max(w);
+                            }
+                        } else if word_start.is_none() {
+                            word_start = Some((bs + rel_b, local_char));
+                        }
+                        local_char += 1;
+                    }
+                    if let Some((wb, wc)) = word_start {
+                        let w = measure.measure_rich(&req, wb, be, wc, local_char);
+                        word_w = word_w.max(w);
+                    }
+                    if !row.para.block.bold() && !row.row.header && col_end == col + 1 {
+                        has_numeric_data[col] = true;
+                        numeric[col] = numeric[col] && looks_numeric(slice);
+                    }
+                }
+                let cell_images = cell_image_indices(row.para, cell);
+                for &img_idx in &cell_images {
+                    if let Some(img) = row.para.inline_images().get(img_idx) {
+                        if let Some(spec) =
+                            inline_image_small(img, img_idx as u32, base_font, row_line_h, avail_w)
+                        {
+                            width += spec.width;
+                        }
+                    }
+                }
+                if !cell_images.is_empty() {
+                    let natural_lines = layout_cell(
+                        text,
+                        row.para,
+                        &offsets,
+                        cell,
+                        0.0,
+                        1_000_000.0,
+                        Align::Left,
+                        base_font,
+                        base_line_h,
+                        typeface,
+                        language,
+                        measure,
+                    );
+                    let natural_w = natural_lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
+                    width = width.max(natural_w);
+                }
+                if span == 1 {
+                    natural[col] = natural[col].max(width);
+                    min_word[col] = min_word[col].max(word_w.min(width));
+                } else {
+                    constraints.push((col, col_end, width));
+                }
+            }
+        }
+        for &(col, col_end, need) in &constraints {
+            let gaps = gap * col_end.saturating_sub(col + 1) as f32;
+            let cur: f32 = natural[col..col_end].iter().sum::<f32>() + gaps;
+            if need > cur && col_end > col {
+                let extra = (need - cur) / (col_end - col) as f32;
+                for w in &mut natural[col..col_end] {
+                    *w += extra;
+                }
+            }
+        }
+        let natural_sum: f32 = natural.iter().sum();
+        let mins: Vec<f32> = (0..ncols)
+            .map(|i| {
+                if natural[i] <= six_chars {
+                    natural[i]
+                } else {
+                    natural[i].min(six_chars.max(min_word[i])).min(avail_cols)
+                }
+            })
+            .collect();
+        let min_sum: f32 = mins.iter().sum();
+        let stacked =
+            ncols > 1 && (min_sum > avail_cols || (avail_cols / ncols as f32) < six_chars);
+        if stacked {
+            let header_para = rows.iter().find(|r| r.row.header).map(|r| r.p_idx);
+            models.insert(
+                table_id,
+                TableModel {
+                    ncols,
+                    widths: Vec::new(),
+                    col_x: Vec::new(),
+                    table_left,
+                    total_width: avail_w,
+                    stacked: true,
+                    header_para,
+                    numeric,
+                    placements: placements_map.clone(),
+                },
+            );
+            continue;
+        }
+        let widths: Vec<f32> = if natural_sum <= avail_cols {
+            natural
+        } else {
+            let scale = if natural_sum > min_sum {
+                ((avail_cols - min_sum) / (natural_sum - min_sum)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (0..ncols)
+                .map(|i| mins[i] + (natural[i] - mins[i]) * scale)
+                .collect()
+        };
+        let mut col_x = Vec::with_capacity(ncols);
+        let mut x = table_left;
+        for (i, w) in widths.iter().enumerate() {
+            col_x.push(x);
+            x += *w;
+            if i + 1 < ncols {
+                x += gap;
+            }
+        }
+        let total_width = (x - table_left).max(1.0);
+        let header_para = rows.iter().find(|r| r.row.header).map(|r| r.p_idx);
+        let numeric = (0..ncols)
+            .map(|i| has_numeric_data[i] && numeric[i])
+            .collect();
+        models.insert(
+            table_id,
+            TableModel {
+                ncols,
+                widths,
+                col_x,
+                table_left,
+                total_width,
+                stacked: false,
+                header_para,
+                numeric,
+                placements: placements_map,
+            },
+        );
+    }
+    models
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_cell(
+    row_text: &str,
+    row_para: &RichParagraph,
+    row_offsets: &[usize],
+    cell: &TableCell,
+    cell_x: f32,
+    cell_width: f32,
+    align: Align,
+    base_font: f32,
+    base_line_h: f32,
+    typeface: Typeface,
+    language: Option<Language>,
+    measure: &dyn LineMeasure,
+) -> Vec<LaidLine> {
+    let total = row_offsets.len().saturating_sub(1) as u32;
+    let sc = cell.start_char.min(total);
+    let ec = cell.end_char.min(total).max(sc);
+    let raw_byte_start = row_offsets[sc as usize];
+    let raw_byte_end = row_offsets[ec as usize];
+    let cell_text = &row_text[raw_byte_start..raw_byte_end];
+    let image_indices = cell_image_indices(row_para, cell);
+    if cell_text.trim().is_empty() && image_indices.is_empty() {
+        return Vec::new();
+    }
+    let mut temp_spans: Vec<InlineSpan> = Vec::new();
+    for span in row_para.spans() {
+        let s = span.start.max(sc);
+        let e = span.end.min(ec);
+        if s < e {
+            temp_spans.push(InlineSpan {
+                start: s - sc,
+                end: e - sc,
+                style: span.style,
+            });
+        }
+    }
+    let nbsp: Vec<u32> = row_para
+        .nbsp()
+        .iter()
+        .filter(|&&o| o >= sc && o < ec)
+        .map(|&o| o - sc)
+        .collect();
+    let soft: Vec<u32> = row_para
+        .soft_breaks()
+        .iter()
+        .filter(|&&o| o > sc && o < ec)
+        .map(|&o| o - sc)
+        .collect();
+    let mut temp_images: Vec<InlineImage> = Vec::new();
+    let mut image_map: Vec<u32> = Vec::new();
+    for img_idx in image_indices {
+        if let Some(img) = row_para.inline_images().get(img_idx) {
+            let adjusted = img.at_char.saturating_sub(sc);
+            temp_images.push(InlineImage {
+                at_char: adjusted,
+                href: img.href.clone(),
+                alt: img.alt.clone(),
+                width: img.width,
+                height: img.height,
+            });
+            image_map.push(img_idx as u32);
+        }
+    }
+    let forced: Vec<u32> = row_para
+        .forced_breaks()
+        .iter()
+        .filter(|&&o| o > sc && o < ec)
+        .map(|&o| o - sc)
+        .collect();
+    let has_extra = !temp_spans.is_empty()
+        || !nbsp.is_empty()
+        || !soft.is_empty()
+        || !temp_images.is_empty()
+        || !forced.is_empty();
+    let mut block = row_para.block;
+    block.kind = BlockKind::Body;
+    block.align = align;
+    block.indent_left_em = 0.0;
+    block.indent_right_em = 0.0;
+    block.indent_first_em = 0.0;
+    block.space_before_em = 0.0;
+    block.space_after_em = 0.0;
+    let temp_para = RichParagraph {
+        block,
+        extra: has_extra.then(|| {
+            Box::new(ParaExtra {
+                spans: temp_spans.into_boxed_slice(),
+                nbsp: nbsp.into_boxed_slice(),
+                soft_breaks: soft.into_boxed_slice(),
+                inline_images: temp_images.into_boxed_slice(),
+                before: Box::new([]),
+                forced_breaks: forced.into_boxed_slice(),
+                pre_line_indents: Box::new([]),
+                table_row: None,
+                dd_icon: None,
+            })
+        }),
+    };
+    let req = RichLayoutRequest {
+        text: cell_text,
+        paragraph: &temp_para,
+        max_w: cell_width.max(1.0),
+        font_size: base_font,
+        line_height: base_line_h,
+        typeface,
+        language,
+    };
+    let items = measure.layout_rich(&req).unwrap_or_default();
+    let mut out = Vec::new();
+    for item in items {
+        if let LaidItem::Line(mut line) = item {
+            line.start_char += sc;
+            line.end_char += sc;
+            line.start_byte += raw_byte_start;
+            line.end_byte += raw_byte_start;
+            line.x_offset += cell_x;
+            for img in &mut line.inline_images {
+                if let Some(&orig) = image_map.get(img.index as usize) {
+                    img.index = orig;
+                }
+            }
+            out.push(line);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_table_row_at(
+    p_idx: usize,
+    paragraphs: &[String],
+    rich_chapter: &RichChapter,
+    model: &TableModel,
+    base_font: f32,
+    base_line_h: f32,
+    typeface: Typeface,
+    language: Option<Language>,
+    measure: &dyn LineMeasure,
+) -> Option<LaidTableRow> {
+    let row_text = paragraphs.get(p_idx)?;
+    let para = rich_chapter.paragraphs.get(p_idx)?;
+    let row = para.table_row()?;
+    let block_size = base_font * para.block.font_scale.clamp(0.4, 4.0);
+    let line_height = block_line_height(&para.block, base_font, base_line_h);
+    if model.stacked {
+        let mut lines: Vec<(u32, LaidLine)> = Vec::new();
+        let mut labels: Vec<(u32, f32, Box<str>)> = Vec::new();
+        let mut vertical = 0u32;
+        let header_para = model.header_para;
+        let row_placements = model
+            .placements
+            .get(&row.row_index)
+            .cloned()
+            .unwrap_or_default();
+        for (cell_idx, cell) in row.cells.iter().enumerate() {
+            let col_start = row_placements.get(cell_idx).copied().unwrap_or(0);
+            if row.header {
+                continue;
+            }
+            let mut label_text: Option<String> = None;
+            if let Some(hp) = header_para {
+                if let Some(h_text) = paragraphs.get(hp) {
+                    if let Some(h_para) = rich_chapter.paragraphs.get(hp) {
+                        if let Some(h_row) = h_para.table_row() {
+                            let h_placements = model
+                                .placements
+                                .get(&h_row.row_index)
+                                .cloned()
+                                .unwrap_or_default();
+                            for (h_idx, h_cell) in h_row.cells.iter().enumerate() {
+                                let h_col = h_placements.get(h_idx).copied().unwrap_or(h_idx);
+                                if h_col == col_start {
+                                    let offsets = char_byte_offsets(h_text);
+                                    if let Some((cs, ce, bs, be)) =
+                                        trimmed_cell_range(h_text, &offsets, h_cell)
+                                    {
+                                        label_text = Some(format!("{}: ", h_text[bs..be].trim()));
+                                        let _ = (cs, ce);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let label = label_text.unwrap_or_default();
+            let label_style = FontFace::SerifBold;
+            let label_size = block_size;
+            let label_w = if label.is_empty() {
+                0.0
+            } else {
+                measure.measure_face(&label, label_style, label_size)
+            };
+            // A long label gets a line of its own.
+            let own_line = label_w > model.total_width * 0.5;
+            let inset = if own_line { 0.0 } else { label_w };
+            let value_w = (model.total_width - inset).max(block_size * 4.0);
+            let cell_x = model.table_left + inset;
+            let cell_lines = layout_cell(
+                row_text,
+                para,
+                &char_byte_offsets(row_text),
+                cell,
+                cell_x,
+                value_w,
+                Align::Left,
+                base_font,
+                base_line_h,
+                typeface,
+                language,
+                measure,
+            );
+            if cell_lines.is_empty() {
+                continue;
+            }
+            if !label.is_empty() {
+                let mut label = label;
+                while measure.measure_face(&label, label_style, label_size) > model.total_width
+                    && label.chars().count() > 4
+                {
+                    let keep = label.chars().count() - 4;
+                    label = label.chars().take(keep).collect::<String>() + "…: ";
+                }
+                labels.push((vertical, label_w, label.into_boxed_str()));
+                if own_line {
+                    vertical += 1;
+                }
+            }
+            for (i, mut line) in cell_lines.into_iter().enumerate() {
+                line.first_line = i == 0;
+                lines.push((vertical, line));
+                vertical += 1;
+            }
+        }
+        let line_count = vertical.max(1);
+        return Some(LaidTableRow {
+            lines,
+            labels,
+            line_count,
+            line_height,
+            block_size,
+            para_index: p_idx,
+            header: row.header,
+        });
+    }
+    let offsets = char_byte_offsets(row_text);
+    let mut lines: Vec<(u32, LaidLine)> = Vec::new();
+    let mut max_lines = 0u32;
+    let row_placements = model
+        .placements
+        .get(&row.row_index)
+        .cloned()
+        .unwrap_or_default();
+    for (cell_idx, cell) in row.cells.iter().enumerate() {
+        let span = cell.colspan.max(1) as usize;
+        let col = row_placements.get(cell_idx).copied().unwrap_or(cell_idx);
+        let col_end = (col + span).min(model.ncols);
+        if col >= model.ncols {
+            break;
+        }
+        let cell_x = model.col_x.get(col).copied().unwrap_or(model.table_left);
+        let mut cell_w = 0.0f32;
+        for c in col..col_end {
+            cell_w += model.widths.get(c).copied().unwrap_or(0.0);
+        }
+        if col_end > col + 1 {
+            cell_w += (base_font * 0.8).max(8.0) * (col_end - col - 1) as f32;
+        }
+        let align = if col_end == col + 1 && model.numeric.get(col).copied().unwrap_or(false) {
+            Align::Right
+        } else {
+            Align::Left
+        };
+        let cell_lines = layout_cell(
+            row_text,
+            para,
+            &offsets,
+            cell,
+            cell_x,
+            cell_w.max(1.0),
+            align,
+            base_font,
+            base_line_h,
+            typeface,
+            language,
+            measure,
+        );
+        max_lines = max_lines.max(cell_lines.len() as u32);
+        for (line_no, line) in cell_lines.into_iter().enumerate() {
+            lines.push((line_no as u32, line));
+        }
+    }
+    Some(LaidTableRow {
+        lines,
+        labels: Vec::new(),
+        line_count: max_lines,
+        line_height,
+        block_size,
+        para_index: p_idx,
+        header: row.header,
+    })
+}
+
+fn slice_table_row(row: &LaidTableRow, from: u32, to: u32) -> LaidTableRow {
+    let lines = row
+        .lines
+        .iter()
+        .filter(|(v, _)| *v >= from && *v < to)
+        .map(|(v, l)| (v - from, l.clone()))
+        .collect();
+    let labels = row
+        .labels
+        .iter()
+        .filter(|(v, _, _)| *v >= from && *v < to)
+        .map(|(v, w, t)| (v - from, *w, t.clone()))
+        .collect();
+    LaidTableRow {
+        lines,
+        labels,
+        line_count: to.saturating_sub(from),
+        line_height: row.line_height,
+        block_size: row.block_size,
+        para_index: row.para_index,
+        header: row.header,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_table_row_layout(
+    row: &LaidTableRow,
+    repeat: bool,
+    draw_rule: bool,
+    start_y: f32,
+    acc: &mut PageAccum,
+    pages: &mut Vec<RenderedPage>,
+    layouts: &mut Vec<RichPageLayout>,
+    chapter_paragraphs: &[String],
+    margin: f32,
+    model: &TableModel,
+    base_font: f32,
+) -> f32 {
+    let mut dummy_y = start_y;
+    for (line_no, line) in &row.lines {
+        let baseline = start_y + *line_no as f32 * row.line_height;
+        place_text_line(
+            line,
+            row.para_index,
+            acc,
+            baseline,
+            margin,
+            row.block_size,
+            false,
+            !repeat,
+            false,
+            &mut dummy_y,
+        );
+    }
+    for (line_no, _label_w, text) in &row.labels {
+        let baseline = start_y + *line_no as f32 * row.line_height;
+        acc.units.push(RichUnit::TableLabel(RichTableLabelBox {
+            x: margin + model.table_left,
+            baseline,
+            font_size: row.block_size,
+            text: text.clone(),
+        }));
+    }
+    let last_baseline = start_y + row.line_count.saturating_sub(1) as f32 * row.line_height;
+    let rule_x = margin + model.table_left;
+    let rule_w = model.total_width;
+    // Keep the row units on one page when the row fits; callers flush pages.
+    let _ = pages;
+    let _ = layouts;
+    let _ = chapter_paragraphs;
+    if draw_rule && (!row.lines.is_empty() || !row.labels.is_empty()) {
+        let rule_y = last_baseline + row.block_size * 0.62;
+        let rule_h = if row.header {
+            (base_font * 0.06).max(2.0)
+        } else {
+            (base_font * 0.025).max(1.0)
+        };
+        acc.units.push(RichUnit::Rule(RichRuleBox {
+            x: rule_x,
+            y: rule_y,
+            width: rule_w,
+            height: rule_h,
+        }));
+    }
+    last_baseline + row.line_height + row.block_size * 0.30
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_dd_icon(
+    para: &RichParagraph,
+    acc: &mut PageAccum,
+    baseline: f32,
+    margin: f32,
+    block_size: f32,
+    base_font: f32,
+    base_line_h: f32,
+) {
+    let Some(icon) = para.dd_icon() else {
+        return;
+    };
+    let indent = para.block.indent_left_em * block_size;
+    if indent <= 1.0 {
+        return;
+    }
+    let gap = base_font * 0.20;
+    let Some(spec) = inline_image_small(icon, 0, base_font, base_line_h, (indent - gap).max(1.0))
+    else {
+        return;
+    };
+    let x = (margin + indent - spec.width - gap).max(margin);
+    let y = baseline + spec.bottom_offset - spec.height;
+    acc.units.push(RichUnit::Image(RichImageBox {
+        href: icon.href.clone(),
+        alt: icon.alt.clone(),
+        x,
+        y,
+        width: spec.width,
+        height: spec.height,
+    }));
 }
 
 /// Paginate a rich EPUB and cache the page line boxes for the shell renderer.
@@ -2144,6 +3945,19 @@ pub fn paginate_rich(
         let empty_chapter = RichChapter::default();
         let rich_chapter = rich.chapters.get(ch_idx).unwrap_or(&empty_chapter);
         let language = rich_chapter.language.or(rich.language);
+        let table_models = build_table_models(
+            &chapter.paragraphs,
+            rich_chapter,
+            base_font,
+            base_line_h,
+            max_w,
+            typo.typeface,
+            language,
+            measure,
+        );
+        let mut table_headers: HashMap<usize, LaidTableRow> = HashMap::new();
+        let mut header_page: HashMap<u32, usize> = HashMap::new();
+        let mut stacked_header_recorded: HashMap<u32, bool> = HashMap::new();
         let mut acc = PageAccum::new(ch_idx, chapter.title.clone(), chapter.spine_index);
         let mut y = frame.first_baseline;
 
@@ -2152,7 +3966,8 @@ pub fn paginate_rich(
             let para = rich_chapter.paragraphs.get(p_idx).unwrap_or(&default_para);
             let block = &para.block;
             let block_size = base_font * block.font_scale.clamp(0.4, 4.0);
-            let block_line_h = (block_size * typo.line_height).max(1.0);
+            let block_line_h = block_line_height(block, base_font, base_line_h);
+            let mut dd_icon_placed = false;
 
             // Decorations before this paragraph (images, section breaks).
             for dec in para.before() {
@@ -2177,6 +3992,11 @@ pub fn paginate_rich(
                         width,
                         height,
                     } => {
+                        let reserve_below = if matches!(block.kind, BlockKind::Caption) {
+                            base_line_h * 1.1
+                        } else {
+                            0.0
+                        };
                         if !flow_block_image(
                             href,
                             alt,
@@ -2195,6 +4015,7 @@ pub fn paginate_rich(
                             body_top,
                             body_bottom,
                             body_h,
+                            reserve_below,
                         ) {
                             return None;
                         }
@@ -2202,11 +4023,276 @@ pub fn paginate_rich(
                 }
             }
 
+            if let Some(row_meta) = para.table_row() {
+                let table_id = row_meta.table_id;
+                if let Some(model) = table_models.get(&table_id) {
+                    if model.stacked && row_meta.header {
+                        continue;
+                    }
+                    if let Some(row_layout) = layout_table_row_at(
+                        p_idx,
+                        &chapter.paragraphs,
+                        rich_chapter,
+                        model,
+                        base_font,
+                        base_line_h,
+                        typo.typeface,
+                        language,
+                        measure,
+                    ) {
+                        let next_same = rich_chapter
+                            .paragraphs
+                            .get(p_idx + 1)
+                            .and_then(|p| p.table_row())
+                            .is_some_and(|r| r.table_id == table_id);
+                        // A row taller than a page is cut like a stacked one.
+                        let page_lines = ((frame.last_baseline - frame.first_baseline)
+                            / row_layout.line_height)
+                            .floor()
+                            .max(0.0) as u32
+                            + 1;
+                        if model.stacked || row_layout.line_count > page_lines {
+                            let mut pending_row = Some(row_layout.clone());
+                            while let Some(part) = pending_row.take() {
+                                if y > frame.last_baseline + 0.5 && !acc.is_empty() {
+                                    flush_page(
+                                        &mut acc,
+                                        &mut pages,
+                                        &mut layouts,
+                                        &chapter.paragraphs,
+                                    );
+                                    y = frame.first_baseline;
+                                }
+                                let fit_lines = if y <= frame.last_baseline + 0.5 {
+                                    (((frame.last_baseline - y) / part.line_height).floor() as u32
+                                        + 1)
+                                    .max(1)
+                                } else {
+                                    1
+                                };
+                                if part.line_count > fit_lines {
+                                    if !acc.is_empty() {
+                                        flush_page(
+                                            &mut acc,
+                                            &mut pages,
+                                            &mut layouts,
+                                            &chapter.paragraphs,
+                                        );
+                                        y = frame.first_baseline;
+                                        pending_row = Some(part);
+                                        continue;
+                                    }
+                                    let take = fit_lines
+                                        .max(1)
+                                        .min(part.line_count.saturating_sub(1).max(1));
+                                    let prefix = slice_table_row(&part, 0, take);
+                                    let rest = slice_table_row(&part, take, part.line_count);
+                                    if model.stacked
+                                        && !stacked_header_recorded
+                                            .get(&table_id)
+                                            .copied()
+                                            .unwrap_or(false)
+                                    {
+                                        if let Some(hp) = model.header_para {
+                                            if let Some(h_text) = chapter.paragraphs.get(hp) {
+                                                let nchars = h_text.chars().count() as u32;
+                                                if nchars > 0 {
+                                                    acc.add_line(hp, 0, nchars, 0, h_text.len());
+                                                    acc.note_anchor(hp, 0);
+                                                }
+                                            }
+                                        }
+                                        stacked_header_recorded.insert(table_id, true);
+                                    }
+                                    let start_y = y.max(frame.first_baseline);
+                                    let _ = place_table_row_layout(
+                                        &prefix,
+                                        false,
+                                        true,
+                                        start_y,
+                                        &mut acc,
+                                        &mut pages,
+                                        &mut layouts,
+                                        &chapter.paragraphs,
+                                        margin,
+                                        model,
+                                        base_font,
+                                    );
+                                    flush_page(
+                                        &mut acc,
+                                        &mut pages,
+                                        &mut layouts,
+                                        &chapter.paragraphs,
+                                    );
+                                    y = frame.first_baseline;
+                                    pending_row = Some(rest);
+                                    continue;
+                                }
+                                if model.stacked
+                                    && !stacked_header_recorded
+                                        .get(&table_id)
+                                        .copied()
+                                        .unwrap_or(false)
+                                {
+                                    if let Some(hp) = model.header_para {
+                                        if let Some(h_text) = chapter.paragraphs.get(hp) {
+                                            let nchars = h_text.chars().count() as u32;
+                                            if nchars > 0 {
+                                                acc.add_line(hp, 0, nchars, 0, h_text.len());
+                                                acc.note_anchor(hp, 0);
+                                            }
+                                        }
+                                    }
+                                    stacked_header_recorded.insert(table_id, true);
+                                }
+                                let start_y = if acc.is_empty() {
+                                    y.max(frame.first_baseline)
+                                } else {
+                                    y
+                                };
+                                let next_y = place_table_row_layout(
+                                    &part,
+                                    false,
+                                    next_same,
+                                    start_y,
+                                    &mut acc,
+                                    &mut pages,
+                                    &mut layouts,
+                                    &chapter.paragraphs,
+                                    margin,
+                                    model,
+                                    base_font,
+                                );
+                                y = if next_same {
+                                    next_y
+                                } else {
+                                    next_y + block.space_after_em.max(0.0) * base_font
+                                };
+                            }
+                            continue;
+                        }
+                        let last_baseline = y + row_layout.line_count.saturating_sub(1) as f32
+                            * row_layout.line_height;
+                        let mut needs_flush = last_baseline > frame.last_baseline + 0.5
+                            || y > frame.last_baseline + 0.5;
+                        if row_layout.header && next_same && !needs_flush {
+                            if let Some(next_row) = layout_table_row_at(
+                                p_idx + 1,
+                                &chapter.paragraphs,
+                                rich_chapter,
+                                model,
+                                base_font,
+                                base_line_h,
+                                typo.typeface,
+                                language,
+                                measure,
+                            ) {
+                                let header_next = last_baseline
+                                    + row_layout.line_height
+                                    + row_layout.block_size * 0.30
+                                    + next_row.line_count.saturating_sub(1) as f32
+                                        * next_row.line_height;
+                                if header_next > frame.last_baseline + 0.5 {
+                                    needs_flush = true;
+                                }
+                            }
+                        }
+                        if needs_flush && !acc.is_empty() {
+                            flush_page(&mut acc, &mut pages, &mut layouts, &chapter.paragraphs);
+                            y = frame.first_baseline;
+                        }
+                        if !row_layout.header {
+                            if let Some(hp) = model.header_para {
+                                let current_page = pages.len();
+                                if header_page.get(&table_id).copied() != Some(current_page) {
+                                    let h = match table_headers.entry(hp) {
+                                        std::collections::hash_map::Entry::Occupied(o) => {
+                                            Some(o.into_mut())
+                                        }
+                                        std::collections::hash_map::Entry::Vacant(v) => {
+                                            layout_table_row_at(
+                                                hp,
+                                                &chapter.paragraphs,
+                                                rich_chapter,
+                                                model,
+                                                base_font,
+                                                base_line_h,
+                                                typo.typeface,
+                                                language,
+                                                measure,
+                                            )
+                                            .map(|h| v.insert(h))
+                                        }
+                                    };
+                                    if let Some(h) = h {
+                                        let h_last = y + h.line_count.saturating_sub(1) as f32
+                                            * h.line_height;
+                                        if h_last > frame.last_baseline + 0.5 && !acc.is_empty() {
+                                            flush_page(
+                                                &mut acc,
+                                                &mut pages,
+                                                &mut layouts,
+                                                &chapter.paragraphs,
+                                            );
+                                            y = frame.first_baseline;
+                                        }
+                                        y = place_table_row_layout(
+                                            h,
+                                            true,
+                                            true,
+                                            y,
+                                            &mut acc,
+                                            &mut pages,
+                                            &mut layouts,
+                                            &chapter.paragraphs,
+                                            margin,
+                                            model,
+                                            base_font,
+                                        );
+                                        header_page.insert(table_id, pages.len());
+                                    }
+                                }
+                            }
+                        }
+                        let row_start = if acc.is_empty() {
+                            y.max(frame.first_baseline)
+                        } else {
+                            y
+                        };
+                        let next_y = place_table_row_layout(
+                            &row_layout,
+                            false,
+                            next_same || row_layout.header,
+                            row_start,
+                            &mut acc,
+                            &mut pages,
+                            &mut layouts,
+                            &chapter.paragraphs,
+                            margin,
+                            model,
+                            base_font,
+                        );
+                        if row_layout.header {
+                            header_page.insert(table_id, pages.len());
+                            if model.header_para == Some(p_idx) {
+                                table_headers.insert(p_idx, row_layout);
+                            }
+                        }
+                        y = if next_same {
+                            next_y
+                        } else {
+                            next_y + block.space_after_em.max(0.0) * base_font
+                        };
+                        continue;
+                    }
+                }
+            }
             let req = RichLayoutRequest {
                 text,
                 paragraph: para,
                 max_w,
                 font_size: base_font,
+                line_height: base_line_h,
                 typeface: typo.typeface,
                 language,
             };
@@ -2275,15 +4361,31 @@ pub fn paginate_rich(
                     }
                     let remaining = total - idx;
                     if take < remaining {
-                        if take == 1 && !acc.is_empty() {
-                            // Orphan: start the paragraph on a fresh page.
-                            flush_page(&mut acc, &mut pages, &mut layouts, &chapter.paragraphs);
-                            y = frame.first_baseline;
-                            continue;
-                        }
-                        if remaining - take == 1 && take >= 2 {
-                            // Widow: leave at least two lines for the next page.
-                            take -= 1;
+                        let code_block = matches!(block.kind, BlockKind::Pre);
+                        if code_block {
+                            // Keep at least two code lines on each side of a
+                            // page break whenever the block can fit that way.
+                            let too_few_first = take < 2;
+                            let too_few_last = remaining - take < 2;
+                            if (too_few_first || too_few_last) && !acc.is_empty() {
+                                flush_page(&mut acc, &mut pages, &mut layouts, &chapter.paragraphs);
+                                y = frame.first_baseline;
+                                continue;
+                            }
+                            if too_few_last && take >= 3 {
+                                take -= 1;
+                            }
+                        } else {
+                            if take == 1 && !acc.is_empty() {
+                                // Orphan: start the paragraph on a fresh page.
+                                flush_page(&mut acc, &mut pages, &mut layouts, &chapter.paragraphs);
+                                y = frame.first_baseline;
+                                continue;
+                            }
+                            if remaining - take == 1 && take >= 2 {
+                                // Widow: leave at least two lines for the next page.
+                                take -= 1;
+                            }
                         }
                     }
                     for k in 0..take {
@@ -2291,7 +4393,30 @@ pub fn paginate_rich(
                             continue;
                         };
                         let last = idx + k + 1 == total;
-                        place_text_line(line, p_idx, &mut acc, y, margin, block_size, last, &mut y);
+                        place_text_line(
+                            line,
+                            p_idx,
+                            &mut acc,
+                            y,
+                            margin,
+                            block_size,
+                            last,
+                            true,
+                            block.aside(),
+                            &mut y,
+                        );
+                        if !dd_icon_placed {
+                            place_dd_icon(
+                                para,
+                                &mut acc,
+                                y,
+                                margin,
+                                block_size,
+                                base_font,
+                                base_line_h,
+                            );
+                            dd_icon_placed = true;
+                        }
                         y += block_line_h;
                     }
                     idx += take;
@@ -2324,8 +4449,29 @@ pub fn paginate_rich(
                                     .iter()
                                     .any(|i| matches!(i, LaidItem::Line(_)));
                             place_text_line(
-                                line, p_idx, &mut acc, y, margin, block_size, last, &mut y,
+                                line,
+                                p_idx,
+                                &mut acc,
+                                y,
+                                margin,
+                                block_size,
+                                last,
+                                true,
+                                block.aside(),
+                                &mut y,
                             );
+                            if !dd_icon_placed {
+                                place_dd_icon(
+                                    para,
+                                    &mut acc,
+                                    y,
+                                    margin,
+                                    block_size,
+                                    base_font,
+                                    base_line_h,
+                                );
+                                dd_icon_placed = true;
+                            }
                             y += block_line_h;
                             remaining_lines = remaining_lines.saturating_sub(1);
                         }
@@ -2398,6 +4544,7 @@ pub fn paginate_rich(
                         body_top,
                         body_bottom,
                         body_h,
+                        0.0,
                     );
                 }
             }
@@ -2433,6 +4580,8 @@ fn place_text_line(
     margin: f32,
     font_size: f32,
     last_in_para: bool,
+    record: bool,
+    aside: bool,
     _y: &mut f32,
 ) {
     let mut flags = 0u8;
@@ -2445,13 +4594,22 @@ fn place_text_line(
     if line.first_line {
         flags |= LINE_FIRST;
     }
-    acc.add_line(
-        para_idx,
-        line.start_char,
-        line.end_char,
-        line.start_byte,
-        line.end_byte,
-    );
+    if aside {
+        flags |= LINE_ASIDE;
+        acc.has_aside = true;
+    }
+    if record {
+        acc.note_anchor(para_idx, line.start_char);
+        acc.add_line(
+            para_idx,
+            line.start_char,
+            line.end_char,
+            line.start_byte,
+            line.end_byte,
+        );
+    }
+    let line_index = acc.line_count;
+    acc.line_count = acc.line_count.saturating_add(1);
     acc.units.push(RichUnit::Line(RichLineBox {
         paragraph_index: para_idx as u32,
         start_char: line.start_char,
@@ -2465,6 +4623,19 @@ fn place_text_line(
         font_size,
         flags,
     }));
+    for img in &line.inline_images {
+        acc.units.push(RichUnit::InlineImage(RichInlineImageBox {
+            paragraph_index: para_idx as u32,
+            image_index: img.index,
+            at_char: img.at_char,
+            line_index,
+            x: margin + line.x_offset + img.offset_x,
+            y: baseline + img.bottom_offset - img.height,
+            width: img.width,
+            height: img.height,
+            advance: img.advance,
+        }));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2488,6 +4659,7 @@ fn place_image_box(
     body_h: f32,
     anchor_para: usize,
     left_offset: f32,
+    reserve_below: f32,
 ) -> bool {
     let max_h = body_h;
     let (mut w, mut h) = if full_fit {
@@ -2513,15 +4685,16 @@ fn place_image_box(
             h *= s;
         }
     }
+    let reserve = reserve_below.max(0.0);
     let mut top = *y - base_font * 0.85;
-    if !acc.is_empty() && top + h > body_bottom {
+    if !acc.is_empty() && top + h + reserve > body_bottom {
         flush_page(acc, pages, layouts, chapter_paragraphs);
         *y = frame.first_baseline;
         top = frame.first_baseline - base_font * 0.85;
         acc.clear_anchor();
     }
-    if top + h > body_bottom {
-        let s = (body_bottom - top).max(4.0) / h.max(1.0);
+    if top + h + reserve > body_bottom {
+        let s = (body_bottom - top - reserve).max(4.0) / h.max(1.0);
         h *= s;
         w *= s;
     }
@@ -2562,6 +4735,7 @@ fn flow_block_image(
     _body_top: f32,
     body_bottom: f32,
     body_h: f32,
+    reserve_below: f32,
 ) -> bool {
     let base_font = _typo.font_size_px;
     place_image_box(
@@ -2584,6 +4758,7 @@ fn flow_block_image(
         body_h,
         anchor_para,
         0.0,
+        reserve_below,
     )
 }
 
@@ -2611,7 +4786,7 @@ fn flow_inline_image(
         &img.alt,
         img.width,
         img.height,
-        false,
+        true,
         acc,
         y,
         pages,
@@ -2626,6 +4801,7 @@ fn flow_inline_image(
         body_h,
         anchor_para,
         left_offset,
+        0.0,
     )
 }
 

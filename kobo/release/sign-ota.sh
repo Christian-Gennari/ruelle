@@ -17,6 +17,23 @@ version="$1"
 package="$2"
 key="${3:-$HOME/.config/ruelle/ota-signing-ed25519.pem}"
 
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "error: version must be x.y.z (got: $version)" >&2
+  exit 2
+fi
+if [[ ! -f "$package" ]]; then
+  echo "error: package not found: $package" >&2
+  exit 1
+fi
+if [[ ! -f "$key" ]]; then
+  echo "error: signing key not found: $key" >&2
+  exit 1
+fi
+
+hex() {
+  od -An -v -tx1 | tr -d ' \n' | tr 'A-F' 'a-f'
+}
+
 sha=$(sha256sum "$package" | cut -d' ' -f1)
 size=$(stat -c %s "$package")
 statement=$(mktemp)
@@ -28,7 +45,7 @@ openssl pkeyutl -sign -inkey "$key" -rawin -in "$statement" -out "$sig"
 # Check the signature against the public key that ships in ruelled.
 expected=$(grep -A1 'pub const OTA_PUBLIC_KEY_HEX' \
   "$(dirname "$0")/../../daemon/src/update.rs" | grep -o '"[0-9a-f]\{64\}"' | tr -d '"')
-actual=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 64)
+actual=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | hex)
 if [ "$expected" != "$actual" ]; then
   echo "this key does not match OTA_PUBLIC_KEY_HEX in daemon/src/update.rs" >&2
   exit 1
@@ -37,4 +54,4 @@ fi
 echo "version:       $version"
 echo "sha256:        $sha"
 echo "size_bytes:    $size"
-echo "ota_signature: $(xxd -p -c 256 "$sig")"
+echo "ota_signature: $(hex < "$sig")"

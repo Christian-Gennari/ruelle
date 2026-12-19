@@ -479,6 +479,7 @@ impl GlyphMeasure for FixedGlyphMeasure {
             FontFace::SerifBold => 0.52,
             FontFace::Sans => 0.52,
             FontFace::SansBold => 0.56,
+            FontFace::Mono => 0.60,
         };
         text.chars()
             .map(|c| if c == ' ' { size * 0.30 } else { size * factor })
@@ -548,6 +549,21 @@ impl LineMeasure for TestMeasure {
         let mut m = FixedGlyphMeasure;
         Some(layout::layout_paragraph(request, &mut m))
     }
+    fn measure_rich(
+        &self,
+        request: &RichLayoutRequest<'_>,
+        byte_start: usize,
+        byte_end: usize,
+        char_start: u32,
+        _char_end: u32,
+    ) -> f32 {
+        let mut m = FixedGlyphMeasure;
+        layout::measure_rich_range(request, byte_start, byte_end, char_start, &mut m)
+    }
+    fn measure_face(&self, text: &str, face: FontFace, size_px: f32) -> f32 {
+        let mut m = FixedGlyphMeasure;
+        m.measure(text, face, size_px)
+    }
 }
 
 fn default_frame(typo: &TypographySettings, height: u32) -> PageFrame {
@@ -578,6 +594,7 @@ fn layout_hyphenates_by_language_only_when_justified_and_respects_margins() {
             paragraph: &para,
             max_w,
             font_size: 48.0,
+            line_height: 48.0 * 1.48,
             typeface: Typeface::Serif,
             language: Some(lang),
         };
@@ -614,6 +631,7 @@ fn layout_hyphenates_by_language_only_when_justified_and_respects_margins() {
             paragraph: &para,
             max_w,
             font_size: 48.0,
+            line_height: 48.0 * 1.48,
             typeface: Typeface::Serif,
             language: Some(lang),
         };
@@ -636,6 +654,7 @@ fn layout_hyphenates_by_language_only_when_justified_and_respects_margins() {
         paragraph: &para,
         max_w,
         font_size: 48.0,
+        line_height: 48.0 * 1.48,
         typeface: Typeface::Serif,
         language: None,
     };
@@ -707,6 +726,7 @@ fn rich_pagination_has_no_lost_or_doubled_words_and_stays_in_margins() {
                     assert!(rule.x >= margin);
                     assert!(rule.x + rule.width <= width as f32 - margin + 0.5);
                 }
+                layout::RichUnit::InlineImage(_) | layout::RichUnit::TableLabel(_) => {}
             }
         }
     }

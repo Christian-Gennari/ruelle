@@ -2597,10 +2597,39 @@ impl Shell {
         let mut paragraph_zones: Vec<(usize, f32, f32)> = Vec::new();
         let dark = self.state.typography.night_mode;
         let _ = (w, h);
+        let has_inline_units = page
+            .units
+            .iter()
+            .any(|u| matches!(u, ruelle_core::layout::RichUnit::InlineImage(_)));
+        let mut inline_by_line: Vec<Vec<ruelle_core::layout::RichInlineImageBox>> = Vec::new();
+        if has_inline_units {
+            let line_count = page
+                .units
+                .iter()
+                .filter(|u| matches!(u, ruelle_core::layout::RichUnit::Line(_)))
+                .count();
+            inline_by_line.resize_with(line_count, Vec::new);
+            for unit in &page.units {
+                if let ruelle_core::layout::RichUnit::InlineImage(img) = unit {
+                    if let Some(slot) = inline_by_line.get_mut(img.line_index as usize) {
+                        slot.push(img.clone());
+                    }
+                }
+            }
+        }
+        let mut line_cursor = 0usize;
 
         for unit in &page.units {
             match unit {
                 ruelle_core::layout::RichUnit::Line(line) => {
+                    let line_imgs: &[ruelle_core::layout::RichInlineImageBox] = if has_inline_units
+                    {
+                        let idx = line_cursor;
+                        line_cursor += 1;
+                        inline_by_line.get(idx).map(Vec::as_slice).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
                     let Some(para) = rich_chapter.paragraphs.get(line.paragraph_index as usize)
                     else {
                         continue;
@@ -2630,24 +2659,26 @@ impl Shell {
                         || live_span.is_some_and(|(p, span)| intersects(p, Some(span)));
                     let (metrics, draw_after_marks) = if has_pen {
                         (
-                            crate::draw::rich_line_positions(
+                            crate::draw::rich_line_positions_with_images(
                                 &self.fonts,
                                 typo.typeface,
                                 para,
                                 text,
                                 line,
+                                line_imgs,
                             ),
                             true,
                         )
                     } else {
                         (
-                            crate::draw::draw_rich_line(
+                            crate::draw::draw_rich_line_with_images(
                                 pixmap,
                                 &self.fonts,
                                 typo.typeface,
                                 para,
                                 text,
                                 line,
+                                line_imgs,
                             ),
                             false,
                         )
@@ -2792,14 +2823,31 @@ impl Shell {
                     }
 
                     if draw_after_marks {
-                        crate::draw::draw_rich_line(
+                        crate::draw::draw_rich_line_with_images(
                             pixmap,
                             &self.fonts,
                             typo.typeface,
                             para,
                             text,
                             line,
+                            line_imgs,
                         );
+                    }
+                    for img in line_imgs {
+                        if let Some(orig) = para.inline_images().get(img.image_index as usize) {
+                            crate::draw::draw_epub_image_at(
+                                pixmap,
+                                &book.document,
+                                &orig.href,
+                                img.x,
+                                img.y,
+                                img.width,
+                                img.height,
+                                &self.fonts,
+                                dark,
+                                is_color,
+                            );
+                        }
                     }
                     if let Some(zone) = paragraph_zones
                         .iter_mut()
@@ -2826,6 +2874,18 @@ impl Shell {
                 }
                 ruelle_core::layout::RichUnit::Rule(rule) => {
                     fill_rect(pixmap, rule.x, rule.y, rule.width, rule.height, ink::rule());
+                }
+                ruelle_core::layout::RichUnit::InlineImage(_) => {}
+                ruelle_core::layout::RichUnit::TableLabel(label) => {
+                    draw_text(
+                        pixmap,
+                        &self.fonts.display,
+                        &label.text,
+                        label.font_size,
+                        label.x,
+                        label.baseline,
+                        ink::ink(),
+                    );
                 }
             }
         }

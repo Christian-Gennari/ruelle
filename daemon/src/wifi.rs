@@ -2,8 +2,9 @@
 //! at boot and torn down immediately after every sync/pairing session.
 
 use crate::sync::{ForceOff, RadioGate};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Controls the Kobo Wi-Fi radio through a single platform script
 /// (`/mnt/onboard/.adds/ruelle/scripts/wifi-ctl.sh`) that supports Mark 6–11
@@ -50,6 +51,15 @@ impl KoboWifiGate {
     }
 
     fn invoke_output(&self, action: &str, extra_args: &[&str]) -> Result<String, String> {
+        self.invoke_output_with_input(action, extra_args, None)
+    }
+
+    fn invoke_output_with_input(
+        &self,
+        action: &str,
+        extra_args: &[&str],
+        input: Option<&str>,
+    ) -> Result<String, String> {
         if !self.script_path.is_file() {
             return Err(format!(
                 "wifi control script missing at {}",
@@ -61,9 +71,28 @@ impl KoboWifiGate {
         for arg in extra_args {
             cmd.arg(arg);
         }
-        let output = cmd.output().map_err(|e| {
+        cmd.env("RUELLE_WIFI_PARENT_PID", std::process::id().to_string());
+        cmd.stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| {
             format!(
                 "failed spawning {} {action}: {e}",
+                self.script_path.display()
+            )
+        })?;
+        if let Some(input) = input {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(input.as_bytes());
+                let _ = stdin.write_all(b"\n");
+            }
+        }
+        let output = child.wait_with_output().map_err(|e| {
+            format!(
+                "failed waiting for {} {action}: {e}",
                 self.script_path.display()
             )
         })?;
@@ -98,10 +127,20 @@ impl RadioGate for KoboWifiGate {
         if self.active {
             return Ok(());
         }
-        self.invoke("on")?;
-        self.active = true;
-        self.power_on_count += 1;
-        Ok(())
+        match self.invoke("on") {
+            Ok(()) => {
+                self.active = true;
+                self.power_on_count += 1;
+                Ok(())
+            }
+            Err(err) => {
+                // A failed or killed bring-up must never leave the radio on.
+                self.active = false;
+                let _ = self.invoke("off");
+                self.power_off_count += 1;
+                Err(err)
+            }
+        }
     }
 
     fn power_off(&mut self) -> Result<(), String> {
@@ -164,11 +203,13 @@ impl RadioGate for KoboWifiGate {
                 secured,
             });
         }
+        let _ = self.power_off();
         Ok(nets)
     }
 
     fn connect_network(&mut self, ssid: &str, password: &str) -> Result<String, String> {
-        let res = self.invoke_output("connect", &[ssid, password]);
+        // Pass the password on stdin: process arguments are visible in ps.
+        let res = self.invoke_output_with_input("connect", &[ssid], Some(password));
         // Always power radio right back off after testing Wi-Fi credentials (Rule 3)
         let _ = self.power_off();
         let out = res?;
@@ -276,6 +317,148 @@ mod tests {
             .collect();
         assert_eq!(lines, vec!["saved", "scan", "off"]);
         assert!(!gate.is_active());
+    }
+
+    #[test]
+    fn connect_network_sends_the_password_on_stdin_and_powers_off() {
+        let dir = tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let args = dir.path().join("args.log");
+        let pass_file = dir.path().join("pass.txt");
+        let script = dir.path().join("wifi-ctl.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$1\" >> \"{calls}\"\n\
+                 echo \"$*\" >> \"{args}\"\n\
+                 if [ \"$1\" = connect ]; then\n\
+                   pass=\"\"\n\
+                   IFS= read -r pass || true\n\
+                   printf '%s' \"$pass\" > \"{pass_file}\"\n\
+                   echo \"connected:Studio:10.0.0.2\"\n\
+                 fi\n\
+                 exit 0\n",
+                calls = calls.display(),
+                args = args.display(),
+                pass_file = pass_file.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut gate = KoboWifiGate::new(&script);
+        let msg = gate.connect_network("Studio", "s3cr3t-pass").unwrap();
+        assert!(msg.contains("Studio"), "{msg}");
+        assert!(!gate.is_active());
+        let calls: Vec<String> = fs::read_to_string(&calls)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls, vec!["connect", "off"]);
+        let args = fs::read_to_string(&args).unwrap();
+        assert!(
+            !args.contains("s3cr3t-pass"),
+            "password leaked into arguments: {args}"
+        );
+        assert!(args.contains("connect Studio"), "{args}");
+        assert_eq!(fs::read_to_string(&pass_file).unwrap(), "s3cr3t-pass");
+    }
+
+    #[test]
+    fn a_failed_connect_still_powers_off_and_keeps_the_password_out_of_errors() {
+        let dir = tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let args = dir.path().join("args.log");
+        let script = dir.path().join("wifi-ctl.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$1\" >> \"{calls}\"\n\
+                 echo \"$*\" >> \"{args}\"\n\
+                 if [ \"$1\" = connect ]; then\n\
+                   IFS= read -r pass || true\n\
+                   echo \"wrong password\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 exit 0\n",
+                calls = calls.display(),
+                args = args.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut gate = KoboWifiGate::new(&script);
+        let err = gate
+            .connect_network("Studio", "never-print-me")
+            .unwrap_err();
+        assert!(err.contains("wrong password"), "{err}");
+        assert!(!err.contains("never-print-me"), "{err}");
+        let calls: Vec<String> = fs::read_to_string(&calls)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls, vec!["connect", "off"]);
+        let args = fs::read_to_string(&args).unwrap();
+        assert!(
+            !args.contains("never-print-me"),
+            "password leaked into arguments: {args}"
+        );
+    }
+
+    #[test]
+    fn a_failed_power_on_always_calls_off() {
+        let dir = tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let script = dir.path().join("wifi-ctl.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$1\" >> \"{}\"\n[ \"$1\" = on ] && {{ echo timeout >&2; exit 1; }}\nexit 0\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut gate = KoboWifiGate::new(&script);
+        let err = gate.power_on().unwrap_err();
+        assert!(err.contains("timeout"), "{err}");
+        assert!(!gate.is_active());
+        let calls: Vec<String> = fs::read_to_string(&calls)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls, vec!["on", "off"]);
+    }
+
+    #[test]
+    fn a_successful_scan_still_powers_the_radio_off() {
+        let dir = tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let script = dir.path().join("wifi-ctl.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$1\" >> \"{}\"\n[ \"$1\" = scan ] && printf 'Studio\\t-50\\t1\\n'\nexit 0\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut gate = KoboWifiGate::new(&script);
+        let nets = gate.scan_networks().unwrap();
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].ssid, "Studio");
+        assert!(!gate.is_active());
+        let calls: Vec<String> = fs::read_to_string(&calls)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(calls, vec!["saved", "scan", "off"]);
     }
 
     #[test]
