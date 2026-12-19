@@ -1,20 +1,38 @@
-# Universal Kobo Hardware Specification
+# Kobo Hardware Specification
 
-One universal ARMv7 (`arm-unknown-linux-gnueabihf`) Ruelle binary supports the
-entire modern and legacy Kobo lineup via **runtime hardware detection** — no
-device-specific builds or manual model configuration.
+One ARMv7 (`armv7-unknown-linux-musleabihf`) Ruelle binary uses **runtime hardware
+detection**, with no device-specific builds or manual model configuration.
 
-## 1. Supported Hardware Generations
+## 1. Kobo Models
 
-| Generation | SoC Family | Example Models | Display / Notes |
-|---|---|---|---|
-| **Mark 6 / 7** | NXP i.MX6 (SoloLite / SLL) | Glo HD, Touch 2.0, Aura ONE, Aura H2O Ed. 2, Clara HD, Forma, Libra H2O, Nia | Grayscale EPDC (`mxcfb` v1/v2); Forma/Libra H2O have physical page buttons |
-| **Mark 8** | Allwinner B300 (`sunxi`) | Elipsa, Sage, Libra 2 | Grayscale EPDC (`sunxi` disp2/eink2); Libra 2 & Sage have physical page buttons |
-| **Mark 9 / 10 / 11** | MediaTek (`mt8113t` / `mt8113t-ntx`) | Clara 2E, Elipsa 2E, Clara BW, Clara Colour, Libra Colour | Grayscale & **Kaleido 3 color** EPDC (`mtk` / `hwtcon`); Secure Boot enforced on stock firmware |
+This table is the one model list. `README.md`, `kobo/os-pkg/README.md`, and
+ruelle.nostos.page repeat it. Change all of them together, and move a model to
+"Tested on hardware" only after Ruelle has run on a real one.
 
-Because Ruelle runs as a userspace kiosk takeover on top of Kobo's stock signed
-Linux kernel, **Secure Boot and soldered eMMC on Mark 9–11 devices work out of
-the box** with zero bootloader modification.
+| Status | Models |
+|---|---|
+| **Tested on hardware** | Clara BW |
+| **Expected to work, not tested** | Clara HD, Clara Colour, Libra H2O, Libra Colour, Forma, Elipsa 2E |
+| **Not supported yet, do not install** | Clara 2E, Libra 2, Sage, Elipsa, Nia, Glo HD, Aura ONE, Aura H2O Edition 2, Touch 2.0 |
+
+- **Expected to work, not tested:** the model has its own profile in
+  `platform/src/kobo/detect.rs`, and that profile selects the display driver its
+  kernel uses: `hwtcon` for Clara Colour, Libra Colour, and Elipsa 2E; `mxcfb` for
+  Clara HD, Libra H2O, and Forma.
+- **Clara 2E and Libra 2** are i.MX6 (`mxcfb`) devices in KOReader's device table, but
+  their Ruelle profiles select `hwtcon` and `sunxi`.
+- **Sage and Elipsa** use the Allwinner `sunxi` display. The update call in
+  `platform/src/kobo/epdc.rs` does not match the kernel interface in FBInk's
+  `sunxi-kobo.h` (`DISP_EINK_UPDATE2`, `0x0406`).
+- **Nia, Glo HD, Aura ONE, Aura H2O Edition 2, and Touch 2.0** have no profile of their
+  own and get a generic Clara-sized one.
+
+When a display update fails, Ruelle logs the error and keeps running, so the
+crash-loop guard does not return the Kobo to Nickel.
+
+Ruelle runs as a userspace kiosk takeover on top of Kobo's stock signed Linux
+kernel and does not change the bootloader. This works on the Clara BW. It is the
+reason to expect no conflict with Secure Boot on other models, but that is not tested.
 
 ## 2. Runtime Device Detection
 
@@ -74,8 +92,10 @@ for `mxcfb`, `sunxi`, and `mtk/hwtcon`):
   / ConfigFS), and remounts + re-indexes `/mnt/onboard/Books/` on disconnect.
 - **Reversible install & emergency escape:**
   - Installed via standard `/mnt/onboard/.kobo/KoboRoot.tgz`.
-  - All Ruelle binaries and state live under `/mnt/onboard/.adds/ruelle/`.
+  - All Ruelle binaries and state live under `/mnt/onboard/.adds/ruelle/`. On the
+    stock root filesystem, Ruelle adds one udev rule and a guarded hook in
+    `/etc/init.d/rcS` (original kept as `rcS.ruelle.bak`).
   - Boot shim checks `/mnt/onboard/.adds/ruelle/enabled`. If missing, or if
     the user taps **Settings → Return to Kobo Nickel**, or if Ruelle crashes
-    3 times within 30 seconds at boot (crash-loop guard), the boot shim
+    or hangs 3 times within 10 minutes (crash-loop guard), the boot shim
     automatically disables takeover and boots straight into stock Nickel.
