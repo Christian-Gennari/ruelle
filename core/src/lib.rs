@@ -4716,6 +4716,11 @@ fn normalize_for_match(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
     for c in s.chars() {
+        if let Some(expanded) = crate::layout::ligature_expansion(c) {
+            out.push_str(expanded);
+            space = false;
+            continue;
+        }
         let c = match c {
             '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{2032}' => '\'',
             '\u{201C}' | '\u{201D}' | '\u{201F}' | '\u{2033}' => '"',
@@ -4873,6 +4878,52 @@ fn find_flexible_span(para: &str, selected: &str) -> Option<(usize, usize)> {
                 } else {
                     break;
                 }
+            }
+            i += 1;
+        }
+    }
+    // Old PDF highlights may quote a presentation ligature (`ﬁ`) while the
+    // extraction now stores its ASCII expansion (`fi`). Match the expanded
+    // letters too, keeping the original paragraph character offsets.
+    let expanded_pattern: Vec<char> = selected
+        .chars()
+        .flat_map(|ch| match crate::layout::ligature_expansion(ch) {
+            Some(exp) => exp.chars().collect::<Vec<_>>(),
+            None => vec![ch],
+        })
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if expanded_pattern.is_empty() || expanded_pattern == pattern {
+        return None;
+    }
+    let mut expanded: Vec<(char, usize)> = Vec::with_capacity(chars.len());
+    for (idx, ch) in chars.iter().enumerate() {
+        match crate::layout::ligature_expansion(*ch) {
+            Some(exp) => {
+                for letter in exp.chars() {
+                    if !letter.is_whitespace() {
+                        expanded.push((letter, idx));
+                    }
+                }
+            }
+            None if !ch.is_whitespace() => expanded.push((*ch, idx)),
+            None => {}
+        }
+    }
+    for start in 0..expanded.len() {
+        if expanded[start].0 != expanded_pattern[0] {
+            continue;
+        }
+        let mut j = 0usize;
+        let mut i = start;
+        while i < expanded.len() {
+            if expanded[i].0 == expanded_pattern[j] {
+                j += 1;
+                if j == expanded_pattern.len() {
+                    return Some((expanded[start].1, expanded[i].1 + 1));
+                }
+            } else {
+                break;
             }
             i += 1;
         }
@@ -5350,6 +5401,22 @@ mod tests {
             resolve_highlight_position(&books, &id, Some("epubcfi(/6/6!/4/4,/1:0,/1:5)"), "zzz"),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn old_pdf_ligature_highlights_resolve_to_expanded_text() {
+        let mut book = two_chapter_book_with_skipped_cover();
+        let mut doc = (*book.document).clone();
+        doc.chapters[1].paragraphs = vec!["the first line of the page".into()];
+        book.document = Arc::new(doc);
+        let books = vec![book];
+        let id = books[0].id.clone();
+        assert_eq!(
+            resolve_highlight_position(&books, &id, None, "\u{fb01}rst line"),
+            (1, 0)
+        );
+        let span = resolve_highlight_span(&books, &id, 1, 0, None, "\u{fb01}rst line");
+        assert_eq!(span, (Some(4), Some(14)));
     }
 
     #[test]

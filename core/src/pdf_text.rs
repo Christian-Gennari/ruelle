@@ -8,8 +8,11 @@ use std::rc::Rc;
 const MAX_FORM_DEPTH: usize = 32;
 const MAX_FORM_CALLS: usize = 4096;
 /// A gap wider than this fraction of an em between runs on one line is a word
-/// space. Kerning inside a word is much smaller; a word space is wider.
-const SPACE_GAP_EM: f64 = 0.22;
+/// space. Kerning inside a word is much smaller; OCR and narrow font spaces
+/// sit between the two.
+const SPACE_GAP_EM: f64 = 0.14;
+/// A horizontal jump wider than this is a column gutter, not a word space.
+const COLUMN_GAP_EM: f64 = 1.5;
 /// A baseline change larger than this fraction of an em starts a new line.
 const LINE_GAP_EM: f64 = 0.45;
 
@@ -1196,16 +1199,16 @@ impl<'a> PdfTextExtractor<'a> {
         }
     }
 
-    pub(crate) fn page_text(&mut self, page_id: ObjectId) -> String {
+    fn page_lines(&mut self, page_id: ObjectId) -> Vec<ExtractedLine> {
         let resources = Resources::for_page(self.doc, page_id);
         let Ok(data) = self
             .doc
             .get_page_content_with_limit(page_id, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
         else {
-            return String::new();
+            return Vec::new();
         };
         let Ok(content) = Content::decode(&data) else {
-            return String::new();
+            return Vec::new();
         };
         let mut renderer = PageRenderer {
             doc: self.doc,
@@ -1217,7 +1220,19 @@ impl<'a> PdfTextExtractor<'a> {
         let mut gs = GraphicsState::default();
         let mut ts = TextState::default();
         renderer.run_operations(&content.operations, &resources, &mut gs, &mut ts, 0);
-        renderer.output.text
+        order_page_lines(renderer.output.finish())
+    }
+
+    pub(crate) fn page_text(&mut self, page_id: ObjectId) -> String {
+        let lines = self.page_lines(page_id);
+        let mut out = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&line.text);
+        }
+        out
     }
 }
 
@@ -1260,36 +1275,111 @@ impl Default for TextState {
     }
 }
 
-#[derive(Default)]
-struct TextOutput {
+/// One visual text line with enough geometry to reorder columns.
+struct ExtractedLine {
     text: String,
+    x0: f64,
+    x1: f64,
+    y: f64,
+    em: f64,
+    horizontal: bool,
+    seq: usize,
+}
+
+struct TextOutput {
+    lines: Vec<ExtractedLine>,
+    current: Option<ExtractedLine>,
     has_text: bool,
     last_origin: (f64, f64),
     last_end: (f64, f64),
     last_dir: (f64, f64),
     last_em_x: f64,
     last_em_y: f64,
+    next_seq: usize,
+}
+
+impl Default for TextOutput {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            current: None,
+            has_text: false,
+            last_origin: (0.0, 0.0),
+            last_end: (0.0, 0.0),
+            last_dir: (1.0, 0.0),
+            last_em_x: 0.0,
+            last_em_y: 0.0,
+            next_seq: 0,
+        }
+    }
 }
 
 impl TextOutput {
+    fn finish_line(&mut self) {
+        if let Some(line) = self.current.take() {
+            if !line.text.is_empty() {
+                self.lines.push(line);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<ExtractedLine> {
+        self.finish_line();
+        self.lines
+    }
+
     fn before_glyph(&mut self, origin: (f64, f64), dir: (f64, f64), em_x: f64, em_y: f64) {
         if self.has_text {
             let perp = (origin.0 - self.last_origin.0) * -self.last_dir.1
                 + (origin.1 - self.last_origin.1) * self.last_dir.0;
             let line_em = em_y.max(self.last_em_y).max(1e-3);
             if perp.abs() > line_em * LINE_GAP_EM {
-                if !self.text.ends_with('\n') {
-                    self.text.push('\n');
-                }
+                self.finish_line();
             } else {
                 let advance =
                     (origin.0 - self.last_end.0) * dir.0 + (origin.1 - self.last_end.1) * dir.1;
                 let space_em = em_x.max(self.last_em_x).max(1e-3);
-                if advance > space_em * SPACE_GAP_EM
-                    && !self.text.chars().last().is_some_and(char::is_whitespace)
-                {
-                    self.text.push(' ');
+                let horizontal = dir.0.abs() > 0.9 && self.last_dir.0.abs() > 0.9;
+                if advance > space_em * COLUMN_GAP_EM && horizontal {
+                    // A wide horizontal jump on the same baseline is a column
+                    // gutter: keep the two sides as separate lines so the
+                    // page can be put back in reading order.
+                    self.finish_line();
+                } else if advance > space_em * SPACE_GAP_EM {
+                    let ends_space = self.current.as_ref().is_some_and(|line| {
+                        line.text.chars().last().is_some_and(char::is_whitespace)
+                    });
+                    if !ends_space {
+                        if let Some(line) = &mut self.current {
+                            line.text.push(' ');
+                        }
+                    }
                 }
+            }
+        }
+        match &mut self.current {
+            Some(line) => {
+                if origin.0 < line.x0 {
+                    line.x0 = origin.0;
+                }
+                if origin.0 > line.x1 {
+                    line.x1 = origin.0;
+                }
+                if em_y > line.em {
+                    line.em = em_y;
+                }
+            }
+            None => {
+                self.current = Some(ExtractedLine {
+                    text: String::new(),
+                    x0: origin.0,
+                    x1: origin.0,
+                    y: origin.1,
+                    em: em_y.max(1e-3),
+                    horizontal: dir.0.abs() > 0.9,
+                    seq: self.next_seq,
+                });
+                self.next_seq += 1;
             }
         }
         self.last_origin = origin;
@@ -1302,25 +1392,195 @@ impl TextOutput {
         if glyph.is_empty() {
             return;
         }
+        let Some(line) = &mut self.current else {
+            return;
+        };
         if self.has_text
             && glyph.chars().all(char::is_whitespace)
-            && self.text.chars().last().is_some_and(char::is_whitespace)
+            && line.text.chars().last().is_some_and(char::is_whitespace)
         {
             return;
         }
-        self.text.push_str(glyph);
+        line.text.push_str(glyph);
         self.has_text = true;
     }
 
     fn after_glyph(&mut self, end: (f64, f64)) {
         self.last_end = end;
+        if let Some(line) = &mut self.current {
+            if end.0 > line.x1 {
+                line.x1 = end.0;
+            }
+        }
     }
 
     fn ensure_newline(&mut self) {
-        if self.has_text && !self.text.ends_with('\n') {
-            self.text.push('\n');
+        self.finish_line();
+    }
+}
+
+/// Put the lines of one page into reading order. Two-column pages (drawn
+/// row by row or column by column) are detected from their x geometry and
+/// read left column first, then right column, with full-width headers and
+/// footers kept at the top and bottom.
+fn order_page_lines(lines: Vec<ExtractedLine>) -> Vec<ExtractedLine> {
+    let lines: Vec<ExtractedLine> = lines
+        .into_iter()
+        .filter(|line| !line.text.trim().is_empty())
+        .collect();
+    if lines.len() < 4 || lines.iter().any(|line| !line.horizontal) {
+        return lines;
+    }
+    let min_x = lines.iter().map(|l| l.x0).fold(f64::INFINITY, f64::min);
+    let max_x = lines.iter().map(|l| l.x1).fold(f64::NEG_INFINITY, f64::max);
+    let span = max_x - min_x;
+    if !span.is_finite() || span <= 0.0 {
+        return lines;
+    }
+    let mut intervals: Vec<(f64, f64)> = lines
+        .iter()
+        .filter(|l| l.x1 - l.x0 <= span * 0.72)
+        .map(|l| (l.x0, l.x1))
+        .collect();
+    if intervals.len() < 4 {
+        return lines;
+    }
+    intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + span * 0.002 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    let mut best_gap: Option<(f64, f64, f64)> = None;
+    for pair in merged.windows(2) {
+        let (gap_start, gap_end) = (pair[0].1, pair[1].0);
+        let width = gap_end - gap_start;
+        let center = (gap_start + gap_end) / 2.0;
+        if width <= span * 0.015 || center < min_x + span * 0.18 || center > max_x - span * 0.18 {
+            continue;
+        }
+        if best_gap.is_none_or(|(_, _, best)| width > best) {
+            best_gap = Some((gap_start, gap_end, width));
         }
     }
+    let Some((gap_start, gap_end, _)) = best_gap else {
+        return lines;
+    };
+    let split = (gap_start + gap_end) / 2.0;
+    let mut left_idx = Vec::new();
+    let mut right_idx = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.x1 <= split {
+            left_idx.push(idx);
+        } else if line.x0 >= split {
+            right_idx.push(idx);
+        }
+    }
+    if left_idx.len() < 2 || right_idx.len() < 2 {
+        return lines;
+    }
+    let y_range = |indices: &[usize]| {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for &idx in indices {
+            low = low.min(lines[idx].y);
+            high = high.max(lines[idx].y);
+        }
+        (low, high)
+    };
+    let (left_low, left_high) = y_range(&left_idx);
+    let (right_low, right_high) = y_range(&right_idx);
+    let overlap = left_high.min(right_high) - left_low.max(right_low);
+    if overlap <= 0.0 {
+        return lines;
+    }
+    let max_em = lines.iter().map(|l| l.em).fold(0.0, f64::max).max(1.0);
+    let near_y = |y: f64, indices: &[usize]| {
+        indices
+            .iter()
+            .any(|&idx| (lines[idx].y - y).abs() <= max_em * 2.0)
+    };
+    let mut paired: Vec<usize> = Vec::new();
+    for &idx in &left_idx {
+        if near_y(lines[idx].y, &right_idx) {
+            paired.push(idx);
+        }
+    }
+    for &idx in &right_idx {
+        if near_y(lines[idx].y, &left_idx) {
+            paired.push(idx);
+        }
+    }
+    if paired.is_empty() {
+        return lines;
+    }
+    let body_top = paired
+        .iter()
+        .map(|&idx| lines[idx].y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let body_bottom = paired
+        .iter()
+        .map(|&idx| lines[idx].y)
+        .fold(f64::INFINITY, f64::min);
+    let edge = max_em * 0.6;
+    let mid_y = (body_top + body_bottom) / 2.0;
+    let mut top_page = Vec::new();
+    let mut left_col = Vec::new();
+    let mut right_col = Vec::new();
+    let mut bottom_page = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.y > body_top + edge {
+            top_page.push(idx);
+        } else if line.y < body_bottom - edge {
+            bottom_page.push(idx);
+        } else if line.x1 <= split {
+            left_col.push(idx);
+        } else if line.x0 >= split {
+            right_col.push(idx);
+        } else if line.y > mid_y {
+            top_page.push(idx);
+        } else {
+            bottom_page.push(idx);
+        }
+    }
+    let sort_page = |indices: &mut Vec<usize>| {
+        indices.sort_by(|&a, &b| {
+            lines[b]
+                .y
+                .partial_cmp(&lines[a].y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(lines[a].seq.cmp(&lines[b].seq))
+        });
+    };
+    let sort_column = |indices: &mut Vec<usize>| {
+        indices.sort_by(|&a, &b| {
+            lines[b]
+                .y
+                .partial_cmp(&lines[a].y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(lines[a].seq.cmp(&lines[b].seq))
+        });
+    };
+    sort_page(&mut top_page);
+    sort_column(&mut left_col);
+    sort_column(&mut right_col);
+    sort_page(&mut bottom_page);
+    let order: Vec<usize> = top_page
+        .into_iter()
+        .chain(left_col)
+        .chain(right_col)
+        .chain(bottom_page)
+        .collect();
+    let mut slots: Vec<Option<ExtractedLine>> = lines.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|idx| slots[idx].take())
+        .collect()
 }
 
 struct PageRenderer<'a, 'b> {
@@ -1490,8 +1750,8 @@ impl<'a, 'b> PageRenderer<'a, 'b> {
             if !glyph.is_empty() {
                 output.before_glyph(origin, dir, em_x, em_y);
                 output.push_glyph(glyph);
+                output.after_glyph(end_origin);
             }
-            output.after_glyph(end_origin);
             tm.e += tm.a * advance;
             tm.f += tm.b * advance;
             origin = end_origin;

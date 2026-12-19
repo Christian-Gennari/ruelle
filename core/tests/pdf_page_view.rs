@@ -548,6 +548,149 @@ fn pdf_text_flows_across_pages_joins_paragraphs_and_keeps_page_locators() {
 }
 
 #[test]
+fn saved_progress_and_highlights_resolve_after_pdf_text_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved.pdf");
+    let mut pages = Vec::new();
+    for page in 1..=4 {
+        let mut lines = vec![
+            (280.0, 810.0, format!("{page}")),
+            (50.0, 790.0, "Running Head".to_string()),
+        ];
+        for line in 0..12 {
+            lines.push((
+                60.0,
+                760.0 - line as f32 * 24.0,
+                format!(
+                    "Page {page} line {line} carries enough readable text to fill the screen and keep the reading place clear."
+                ),
+            ));
+        }
+        lines.push((
+            60.0,
+            760.0 - 12.0 * 24.0,
+            format!("Page {page} has the target phrase alpha{page} beta{page} for the reader."),
+        ));
+        lines.push((280.0, 50.0, format!("- {page} -")));
+        pages.push(lines);
+    }
+    text_page_pdf(&path, &pages);
+    let db = dir.path().join("saved.db");
+    let mut state = book_state(dir.path(), "saved", &path);
+    state.open_book(0);
+    assert!(state.set_pdf_view_mode(PdfViewMode::Text));
+    let start = Instant::now();
+    loop {
+        state.poll_background();
+        if state.books[0].pdf_text_loaded {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            panic!("text extraction timed out");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!state.books[0]
+        .document
+        .chapters
+        .iter()
+        .flat_map(|c| c.paragraphs.iter())
+        .any(|p| p.contains("Running Head") || p.contains("- 2 -")));
+    let (chapter, para, selected, start_char, end_char) = {
+        let doc = &state.books[0].document;
+        let mut found = None;
+        for chapter in &doc.chapters {
+            for (pi, p) in chapter.paragraphs.iter().enumerate() {
+                if let Some(byte_start) = p.find("target phrase alpha3 beta3") {
+                    let start_char = p[..byte_start].chars().count();
+                    let end_char = start_char + "target phrase alpha3 beta3".chars().count();
+                    found = Some((
+                        chapter.index,
+                        pi,
+                        "target phrase alpha3 beta3".to_string(),
+                        start_char,
+                        end_char,
+                    ));
+                }
+            }
+        }
+        found.expect("target phrase paragraph")
+    };
+    let anchor = state.books[0]
+        .document
+        .build_anchor(chapter, para, start_char, end_char);
+    assert_eq!(anchor.source_anchor_value.as_deref(), Some("3"));
+    let hl_idx = state.add_highlight_span(
+        "b1".into(),
+        (chapter, para),
+        Some((start_char, end_char)),
+        selected.clone(),
+        String::new(),
+        ruelle_protocol::HighlightColour::Sage,
+        vec![],
+    );
+    assert_eq!(state.highlights[hl_idx].selected_text, selected);
+    let stored = state.store.list_highlight_rows().unwrap();
+    assert_eq!(stored[0].selected_text.as_deref(), Some(selected.as_str()));
+
+    let page3 = state.books[0].text_page_for_pdf_page(2);
+    assert!(state.jump_to_page(page3));
+    let saved_locator = state
+        .store
+        .get_progress("b1")
+        .unwrap()
+        .unwrap()
+        .locator
+        .clone();
+    assert!(saved_locator.starts_with("pdf:page:"), "{saved_locator}");
+    drop(state);
+
+    let reopened = AppState::open(&db, 1072, 1448).unwrap();
+    let mut state = reopened;
+    state.open_book(0);
+    assert_eq!(state.books[0].pdf_view_mode, PdfViewMode::Text);
+    let start = Instant::now();
+    loop {
+        state.poll_background();
+        if state.books[0].pdf_text_loaded {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            panic!("text extraction timed out");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let book = &state.books[0];
+    assert_eq!(
+        book.pages[book.current_page].locator, saved_locator,
+        "saved PDF page position stays put"
+    );
+    let saved_page = &book.pages[book.current_page];
+    let covers3 = saved_page.paragraphs.iter().any(|pp| {
+        let end = pp.start_char + pp.text.chars().count();
+        book.document
+            .pdf_pages_for_range(
+                saved_page.chapter_index,
+                pp.paragraph_index,
+                pp.start_char,
+                end,
+            )
+            .contains(&3)
+    });
+    assert!(covers3, "saved position covers source PDF page 3");
+    let hl = &state.highlights[0];
+    let para_text = &book.document.chapters[hl.chapter_index].paragraphs[hl.paragraph_index];
+    assert!(para_text.contains(&selected));
+    assert_eq!(hl.start_char, Some(start_char));
+    assert_eq!(hl.end_char, Some(end_char));
+    assert_eq!(
+        book.document
+            .pdf_page_for_char(hl.chapter_index, hl.paragraph_index, start_char),
+        Some(3)
+    );
+}
+
+#[test]
 fn switching_page_and_text_keeps_the_pdf_place_and_progress_format() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("switch.pdf");
