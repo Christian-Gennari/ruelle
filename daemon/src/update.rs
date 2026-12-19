@@ -381,9 +381,24 @@ pub fn recover_interrupted_update(data_dir: &Path, etc_root: &Path) -> Result<()
             }
         }
     }
-    fs::remove_dir_all(&rollback).map_err(|e| format!("cannot finish update rollback: {e}"))?;
+    discard_rollback(&rollback).map_err(|e| format!("cannot finish update rollback: {e}"))?;
     // SAFETY: sync(2) takes no arguments and cannot fail.
     unsafe { libc::sync() };
+    Ok(())
+}
+
+/// Ends a transaction whose live files are complete. Each step is on disk
+/// before the next: the live files, then the missing marker, then the missing
+/// backups. A marker next to a half-deleted backup would make the next start
+/// delete live files. A backup that stays behind is harmless without a marker.
+fn discard_rollback(dir: &Path) -> std::io::Result<()> {
+    // SAFETY: sync(2) takes no arguments and cannot fail.
+    unsafe { libc::sync() };
+    fs::remove_file(dir.join("prepared"))?;
+    unsafe { libc::sync() };
+    if let Err(e) = fs::remove_dir_all(dir) {
+        eprintln!("ruelled: update backup not removed: {e}");
+    }
     Ok(())
 }
 
@@ -456,13 +471,10 @@ impl<'a> UpdateTxn<'a> {
     }
 
     fn commit(mut self) -> Result<(), String> {
-        // Finish the transaction before deleting backups so a crash here keeps
-        // the new files instead of rolling them back.
-        let _ = fs::remove_file(self.dir.join("prepared"));
-        let result =
-            fs::remove_dir_all(&self.dir).map_err(|e| format!("cannot remove update backup: {e}"));
         self.committed = true;
-        result
+        discard_rollback(&self.dir)
+            .map_err(|e| format!("cannot finish the update: {e}"))
+            .inspect_err(|_| self.committed = false)
     }
 }
 

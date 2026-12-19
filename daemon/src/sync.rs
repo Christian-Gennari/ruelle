@@ -609,9 +609,11 @@ impl SyncClient {
                 self.0.cancel_flag.store(false, Ordering::SeqCst);
             }
         }
+        // Only the holder of the lock may reset the cancel flag: it can belong
+        // to the sync that still runs.
+        let _lock = self.lock_sync()?;
         self.cancel_flag.store(false, Ordering::SeqCst);
         let _cleanup = SyncCleanup(self);
-        let _lock = self.lock_sync()?;
 
         let token = self.load_token()?.ok_or(SyncError::NotPaired)?;
         let server_url = store.get_kv("server_url")?.ok_or(SyncError::NotPaired)?;
@@ -1025,8 +1027,8 @@ impl SyncClient {
         store: &RuelleStore,
         book_id: &str,
     ) -> Result<PathBuf> {
-        self.cancel_flag.store(false, Ordering::SeqCst);
         let _lock = self.lock_sync()?;
+        self.cancel_flag.store(false, Ordering::SeqCst);
         let token = self.load_token()?.ok_or(SyncError::NotPaired)?;
         let server_url = store.get_kv("server_url")?.ok_or(SyncError::NotPaired)?;
         let book = store
@@ -1141,7 +1143,7 @@ impl SyncClient {
         if append {
             if let Some(range) = resp.header("Content-Range") {
                 let start = range
-                    .strip_prefix("bytes=")
+                    .strip_prefix("bytes ")
                     .and_then(|r| r.split('-').next())
                     .and_then(|n| n.parse::<u64>().ok());
                 if start.is_some_and(|start| start != existing_len) {
@@ -1236,7 +1238,8 @@ fn verify_book_file(path: &Path, book: &LibraryBookDto) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(storage_error(e)),
     };
-    if !meta.is_file() {
+    // Without a size or a checksum nothing proves that the file is complete.
+    if !meta.is_file() || (book.file_size == 0 && book.file_sha256.is_empty()) {
         return Ok(false);
     }
     if book.file_size > 0 && meta.len() != book.file_size {

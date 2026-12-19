@@ -199,7 +199,17 @@ fn wait_ready(fds: &[RawFd], wake: Option<RawFd>, timeout: Duration) -> io::Resu
         if rc == 0 {
             return Ok(false);
         }
-        return Ok(pollfds.iter().any(|p| p.revents != 0));
+        if !pollfds.iter().any(|p| p.revents & libc::POLLIN != 0) {
+            // Only errors or a hang-up: poll returns at once every time, so
+            // pause here or the loop would spin.
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
+            return Ok(false);
+        }
+        return Ok(true);
     }
 }
 
@@ -432,20 +442,6 @@ fn send_daemon_ipc_with_timeout(
     req: &DaemonRequest,
     timeout: Duration,
 ) -> Result<DaemonResponse, String> {
-    // Long blocking daemon calls are not hangs.
-    heartbeat(match req {
-        DaemonRequest::SyncNow { .. } | DaemonRequest::DownloadBook { .. } => 3 * 3600,
-        DaemonRequest::UsbConnect => 7 * 24 * 3600,
-        DaemonRequest::WifiScan
-        | DaemonRequest::WifiConnect { .. }
-        | DaemonRequest::StartPair { .. }
-        | DaemonRequest::PollPair { .. }
-        | DaemonRequest::ExportMarkdown { .. }
-        | DaemonRequest::ReindexBooks
-        | DaemonRequest::CheckUpdate
-        | DaemonRequest::InstallUpdate { .. } => 30 * 60,
-        _ => 5 * 60,
-    });
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("ruelled unreachable: {}", ipc_error_text(&e)))?;
     stream
@@ -517,7 +513,7 @@ enum PendingKind {
     StartPair,
     PollPair,
     Unpair,
-    DownloadBook { book_id: String },
+    DownloadBook { book_id: String, from: Screen },
     UsbConnect,
     WifiListSaved,
     WifiScan,
@@ -537,11 +533,78 @@ struct PendingOp {
 
 fn same_pending(a: &PendingKind, b: &PendingKind) -> bool {
     match (a, b) {
-        (PendingKind::DownloadBook { book_id: x }, PendingKind::DownloadBook { book_id: y }) => {
+        (
+            PendingKind::DownloadBook { book_id: x, .. },
+            PendingKind::DownloadBook { book_id: y, .. },
+        ) => x == y,
+        (PendingKind::ReindexBooks { initial: x }, PendingKind::ReindexBooks { initial: y }) => {
             x == y
         }
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
+}
+
+/// Sends `req` in the background unless the same request still runs.
+fn queue_op(
+    pending: &mut Vec<PendingOp>,
+    kind: PendingKind,
+    req: DaemonRequest,
+    socket: &Path,
+    waker: &Waker,
+) {
+    if pending.iter().any(|p| same_pending(&p.kind, &kind)) {
+        return;
+    }
+    let timeout = ipc_timeout_for(&req);
+    let rx = spawn_ipc(socket, req, timeout, waker);
+    pending.push(PendingOp { kind, rx });
+}
+
+/// True while a book is open, also behind its search, topic and note screens.
+fn in_book(screen: Screen) -> bool {
+    matches!(
+        screen,
+        Screen::Reader | Screen::BookSearch | Screen::TopicPicker | Screen::NoteComposer
+    )
+}
+
+/// Reloads the library now, or after the open book is closed: a reload opens
+/// the current book again and must not happen while the user reads.
+fn reload_library(shell: &mut Shell, reload_pending: &mut bool) {
+    if in_book(shell.state.screen) {
+        *reload_pending = true;
+    } else {
+        let _ = shell.state.reload_from_store();
+    }
+}
+
+/// What the main loop waits for besides input and finished requests.
+struct Timers {
+    last_beat: Instant,
+    last_input: Instant,
+    usb: bool,
+    /// Last progress question, when the next one may be sent.
+    progress_poll: Option<Instant>,
+    reindex_at: Option<Instant>,
+    pdf_work: bool,
+}
+
+/// How long the main loop may sleep when nothing happens.
+fn loop_timeout(now: Instant, t: &Timers) -> Duration {
+    let mut deadline = t.last_beat + HEARTBEAT_EVERY;
+    if !t.usb {
+        deadline = deadline.min(t.last_input + AUTO_SLEEP);
+        if let Some(last) = t.progress_poll {
+            deadline = deadline.min(last + PROGRESS_POLL);
+        }
+        if let Some(at) = t.reindex_at {
+            deadline = deadline.min(at);
+        }
+        if t.pdf_work {
+            deadline = deadline.min(now + Duration::from_millis(30));
+        }
+    }
+    deadline.saturating_duration_since(now)
 }
 
 struct InitialReindex {
@@ -560,6 +623,7 @@ fn apply_daemon_result(
     status_rx: &mut Option<std::sync::mpsc::Receiver<Result<DaemonResponse, String>>>,
     initial_reindex: &mut InitialReindex,
     usb_pending: &mut bool,
+    reload_pending: &mut bool,
 ) -> Option<KoboExit> {
     match kind {
         PendingKind::StartPair => {
@@ -593,12 +657,14 @@ fn apply_daemon_result(
                     ..
                 }) => {
                     if poll.status == "approved" {
-                        let _ = shell.state.reload_from_store();
+                        reload_library(shell, reload_pending);
                         shell.state.nostos_connected = true;
                         shell.state.pair_code = None;
                         shell.state.pair_id = None;
                         shell.state.pair_status = None;
-                        shell.state.screen = Screen::Sync;
+                        if !in_book(shell.state.screen) {
+                            shell.state.screen = Screen::Sync;
+                        }
                         shell.state.set_status("Paired with Nostos");
                     } else {
                         shell.state.pair_status = Some(if poll.status == "pending" {
@@ -626,7 +692,7 @@ fn apply_daemon_result(
         PendingKind::Unpair => {
             match result {
                 Ok(DaemonResponse::Ok { message, .. }) => {
-                    let _ = shell.state.reload_from_store();
+                    reload_library(shell, reload_pending);
                     shell.state.set_status(message);
                 }
                 Ok(DaemonResponse::Error { message }) => {
@@ -636,9 +702,19 @@ fn apply_daemon_result(
             }
             shell.render(display, RefreshMode::Partial);
         }
-        PendingKind::DownloadBook { book_id } => {
+        PendingKind::DownloadBook { book_id, from } => {
             match result {
                 Ok(DaemonResponse::Ok { .. }) => {
+                    if shell.state.screen != from || in_book(from) {
+                        // The user went on to something else: do not pull
+                        // them into the downloaded book.
+                        reload_library(shell, reload_pending);
+                        if !in_book(shell.state.screen) {
+                            shell.state.clear_status();
+                            shell.render(display, RefreshMode::Partial);
+                        }
+                        return None;
+                    }
                     shell.state.clear_status();
                     let _ = shell.state.reload_from_store();
                     let idx = shell.state.books.iter().position(|b| b.id == book_id);
@@ -842,7 +918,7 @@ fn apply_daemon_result(
             } else {
                 match result {
                     Ok(DaemonResponse::Ok { message, .. }) => {
-                        let _ = shell.state.reload_from_store();
+                        reload_library(shell, reload_pending);
                         shell.state.set_status(message);
                     }
                     Ok(DaemonResponse::Error { message }) => {
@@ -995,7 +1071,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
     let mut initial_reindex = InitialReindex {
         done: !shell.state.books.is_empty(),
         attempts: 0,
-        retry_at: Some(Instant::now()),
+        retry_at: shell.state.books.is_empty().then(Instant::now),
     };
 
     loop {
@@ -1005,7 +1081,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
             input.poll_events()
         };
         let had_events = !events.is_empty();
-        if had_events || manual_sync.is_some() {
+        if had_events || manual_sync.is_some() || !pending.is_empty() {
             last_input = Instant::now();
         }
         if !usb_pending && last_input.elapsed() >= AUTO_SLEEP {
@@ -1019,6 +1095,9 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
             last_input = Instant::now();
         }
         for (at_ms, ev) in events {
+            if usb_pending {
+                break; // the store is detached
+            }
             match ev {
                 InputEvent::CoverClosed | InputEvent::ButtonPress(HardwareButton::Power) => {
                     sleep_until_woken(
@@ -1064,83 +1143,64 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                     }
                                 }
                                 ShellSignal::RequestCancelSync => {
-                                    let kind = PendingKind::CancelSync;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::CancelSync;
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::CancelSync,
+                                        DaemonRequest::CancelSync,
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestStartPair {
                                     server_url,
                                     device_name,
                                 } => {
-                                    let kind = PendingKind::StartPair;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::StartPair {
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::StartPair,
+                                        DaemonRequest::StartPair {
                                             server_url,
                                             device_name,
-                                        };
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                        },
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestPollPair {
                                     server_url,
                                     pair_id,
                                 } => {
-                                    let kind = PendingKind::PollPair;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::PollPair {
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::PollPair,
+                                        DaemonRequest::PollPair {
                                             server_url,
                                             pair_id,
-                                        };
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                        },
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestUnpair => {
-                                    let kind = PendingKind::Unpair;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::Unpair;
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::Unpair,
+                                        DaemonRequest::Unpair,
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestDownloadBook { book_id } => {
-                                    let kind = PendingKind::DownloadBook {
-                                        book_id: book_id.clone(),
-                                    };
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::DownloadBook { book_id };
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::DownloadBook {
+                                            book_id: book_id.clone(),
+                                            from: shell.state.screen,
+                                        },
+                                        DaemonRequest::DownloadBook { book_id },
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestUsbConnect => {
                                     if !usb_pending {
@@ -1151,122 +1211,88 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                                             );
                                         }
                                         usb_pending = true;
-                                        let kind = PendingKind::UsbConnect;
-                                        let req = DaemonRequest::UsbConnect;
-                                        let rx = spawn_ipc(
+                                        queue_op(
+                                            &mut pending,
+                                            PendingKind::UsbConnect,
+                                            DaemonRequest::UsbConnect,
                                             &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
                                             &waker,
                                         );
-                                        pending.push(PendingOp { kind, rx });
                                     }
                                 }
                                 ShellSignal::RequestWifiListSaved => {
-                                    let kind = PendingKind::WifiListSaved;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::WifiListSaved;
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::WifiListSaved,
+                                        DaemonRequest::WifiListSaved,
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestWifiScan => {
-                                    let kind = PendingKind::WifiScan;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::WifiScan;
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::WifiScan,
+                                        DaemonRequest::WifiScan,
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestWifiConnect { ssid, password } => {
-                                    let kind = PendingKind::WifiConnect;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::WifiConnect { ssid, password };
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::WifiConnect,
+                                        DaemonRequest::WifiConnect { ssid, password },
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestCheckUpdate => {
-                                    let kind = PendingKind::CheckUpdate;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::CheckUpdate;
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::CheckUpdate,
+                                        DaemonRequest::CheckUpdate,
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestInstallUpdate { version } => {
-                                    let kind = PendingKind::InstallUpdate;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::InstallUpdate { version };
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::InstallUpdate,
+                                        DaemonRequest::InstallUpdate { version },
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestReindexBooks => {
-                                    let kind = PendingKind::ReindexBooks { initial: false };
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::ReindexBooks;
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::ReindexBooks { initial: false },
+                                        DaemonRequest::ReindexBooks,
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestExportMarkdown => {
-                                    let kind = PendingKind::ExportMarkdown;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::ExportMarkdown {
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::ExportMarkdown,
+                                        DaemonRequest::ExportMarkdown {
                                             output_path: "/mnt/onboard/Ruelle-Highlights.md".into(),
-                                        };
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                        },
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                                 ShellSignal::RequestRevertToNickel => {
-                                    let kind = PendingKind::RevertToNickel;
-                                    if !pending.iter().any(|p| same_pending(&p.kind, &kind)) {
-                                        let req = DaemonRequest::RevertToNickel;
-                                        let rx = spawn_ipc(
-                                            &socket_path,
-                                            req.clone(),
-                                            ipc_timeout_for(&req),
-                                            &waker,
-                                        );
-                                        pending.push(PendingOp { kind, rx });
-                                    }
+                                    queue_op(
+                                        &mut pending,
+                                        PendingKind::RevertToNickel,
+                                        DaemonRequest::RevertToNickel,
+                                        &socket_path,
+                                        &waker,
+                                    );
                                 }
                             }
                         }
@@ -1289,19 +1315,27 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                 if Instant::now() >= at {
                     initial_reindex.retry_at = None;
                     initial_reindex.attempts += 1;
-                    let req = DaemonRequest::ReindexBooks;
-                    let rx = spawn_ipc(&socket_path, req.clone(), ipc_timeout_for(&req), &waker);
-                    pending.push(PendingOp {
-                        kind: PendingKind::ReindexBooks { initial: true },
-                        rx,
-                    });
+                    queue_op(
+                        &mut pending,
+                        PendingKind::ReindexBooks { initial: true },
+                        DaemonRequest::ReindexBooks,
+                        &socket_path,
+                        &waker,
+                    );
                 }
             }
         }
 
         // Drain finished shell IPC operations.
+        // During a USB session the store is detached and the USB screen must
+        // stay: every other result waits until the session ends.
+        let usb_before = usb_pending;
         let mut i = 0;
         while i < pending.len() {
+            if usb_pending && !matches!(pending[i].kind, PendingKind::UsbConnect) {
+                i += 1;
+                continue;
+            }
             match pending[i].rx.try_recv() {
                 Ok(result) => {
                     let op = pending.remove(i);
@@ -1314,6 +1348,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                         &mut status_rx,
                         &mut initial_reindex,
                         &mut usb_pending,
+                        &mut reload_pending,
                     ) {
                         return Ok(exit);
                     }
@@ -1330,6 +1365,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                         &mut status_rx,
                         &mut initial_reindex,
                         &mut usb_pending,
+                        &mut reload_pending,
                     ) {
                         return Ok(exit);
                     }
@@ -1337,10 +1373,16 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
             }
         }
 
+        if usb_before && !usb_pending {
+            let _ = input.poll_events(); // taps on the USB screen
+            last_input = Instant::now();
+            waker.wake(); // handle the results that waited
+        }
+
         if !usb_pending {
             shell.poll_background(&mut display);
         }
-        if let Some(rx) = &manual_sync {
+        if let Some(rx) = manual_sync.as_ref().filter(|_| !usb_pending) {
             match rx.try_recv() {
                 Ok(result) => {
                     manual_sync = None;
@@ -1351,13 +1393,13 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                             ..
                         }) => {
                             shell.state.finish_sync(&summary);
-                            let _ = shell.state.reload_from_store();
+                            reload_library(&mut shell, &mut reload_pending);
                             shell.state.last_sync_label = chrono::Utc::now().to_rfc3339();
                         }
                         Ok(DaemonResponse::Ok { .. }) => {
                             shell.state.sync_in_progress = false;
                             shell.state.sync_progress_label = None;
-                            let _ = shell.state.reload_from_store();
+                            reload_library(&mut shell, &mut reload_pending);
                         }
                         Ok(DaemonResponse::Error { message }) => {
                             shell.state.fail_sync(message);
@@ -1408,7 +1450,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                 }
             }
         }
-        if let Some(rx) = &background_sync {
+        if let Some(rx) = background_sync.as_ref().filter(|_| !usb_pending) {
             match rx.try_recv() {
                 Ok(result) => {
                     background_sync = None;
@@ -1428,7 +1470,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => background_sync = None,
             }
         }
-        if reload_pending && shell.state.screen != Screen::Reader {
+        if reload_pending && !usb_pending && !in_book(shell.state.screen) {
             reload_pending = false;
             if shell.state.reload_from_store().is_ok() {
                 shell.render(&mut display, RefreshMode::Partial);
@@ -1441,31 +1483,19 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
         }
 
         let now = Instant::now();
-        let mut deadline = last_beat + HEARTBEAT_EVERY;
-        if !usb_pending {
-            let auto = last_input + AUTO_SLEEP;
-            if auto < deadline {
-                deadline = auto;
-            }
-        }
-        if manual_sync.is_some() {
-            let next_poll = last_progress_poll + PROGRESS_POLL;
-            if next_poll < deadline {
-                deadline = next_poll;
-            }
-        }
-        if let Some(at) = initial_reindex.retry_at {
-            if at < deadline {
-                deadline = at;
-            }
-        }
-        if !usb_pending && pdf_work_pending(&shell) {
-            let next_pdf = now + Duration::from_millis(30);
-            if next_pdf < deadline {
-                deadline = next_pdf;
-            }
-        }
-        let timeout = deadline.saturating_duration_since(now);
+        let timeout = loop_timeout(
+            now,
+            &Timers {
+                last_beat,
+                last_input,
+                usb: usb_pending,
+                // An outstanding question wakes the loop with its answer.
+                progress_poll: (manual_sync.is_some() && status_rx.is_none())
+                    .then_some(last_progress_poll),
+                reindex_at: initial_reindex.retry_at.filter(|_| !initial_reindex.done),
+                pdf_work: !usb_pending && pdf_work_pending(&shell),
+            },
+        );
         let wait_fds = if usb_pending { Vec::new() } else { input.fds() };
         if wait_ready(&wait_fds, Some(wake.read_fd()), timeout).is_err() {
             thread::sleep(timeout.min(Duration::from_millis(50)));
@@ -1543,6 +1573,68 @@ mod tests {
             .status_banner
             .as_deref()
             .is_some_and(|msg| msg.contains("Could not open library database")));
+    }
+
+    fn idle_timers(now: Instant) -> Timers {
+        Timers {
+            last_beat: now,
+            last_input: now,
+            usb: false,
+            progress_poll: None,
+            reindex_at: None,
+            pdf_work: false,
+        }
+    }
+
+    #[test]
+    fn the_loop_sleeps_until_the_next_heartbeat_when_idle() {
+        let now = Instant::now();
+        assert_eq!(loop_timeout(now, &idle_timers(now)), HEARTBEAT_EVERY);
+    }
+
+    #[test]
+    fn the_loop_wakes_for_each_timer() {
+        let now = Instant::now();
+        let poll = Timers {
+            progress_poll: Some(now),
+            ..idle_timers(now)
+        };
+        assert_eq!(loop_timeout(now, &poll), PROGRESS_POLL);
+        let pdf = Timers {
+            pdf_work: true,
+            ..idle_timers(now)
+        };
+        assert_eq!(loop_timeout(now, &pdf), Duration::from_millis(30));
+        let reindex = Timers {
+            reindex_at: Some(now + Duration::from_millis(250)),
+            ..idle_timers(now)
+        };
+        assert_eq!(loop_timeout(now, &reindex), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn a_usb_session_only_keeps_the_heartbeat() {
+        let start = Instant::now();
+        let now = start + AUTO_SLEEP * 2;
+        let usb = Timers {
+            last_beat: now,
+            last_input: start,
+            usb: true,
+            progress_poll: Some(start),
+            reindex_at: Some(start),
+            pdf_work: true,
+        };
+        assert_eq!(loop_timeout(now, &usb), HEARTBEAT_EVERY);
+    }
+
+    #[test]
+    fn a_broken_descriptor_does_not_make_the_loop_spin() {
+        let wake = WakePipe::new().unwrap();
+        let (read, write) = (wake.read, wake.write);
+        drop(write); // hang-up without data
+        let started = Instant::now();
+        assert!(!wait_ready(&[read.as_raw_fd()], None, Duration::from_secs(5)).unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(45));
     }
 
     #[test]
