@@ -446,13 +446,13 @@ pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
 }
 
 const MAX_METRIC_ENTRIES: usize = 16;
-const MAX_KERN_ENTRIES: usize = 2048;
+const KERN_SLOTS: usize = 2048;
 
 struct SizeMetrics {
     advances: Vec<f32>,
     ascii_glyphs: [Option<GlyphId>; 128],
     other_glyphs: HashMap<char, GlyphId>,
-    kern: HashMap<u32, f32>,
+    kern: Vec<(u32, f32)>,
 }
 
 impl SizeMetrics {
@@ -461,7 +461,7 @@ impl SizeMetrics {
             advances: vec![f32::NAN; font.glyph_count()],
             ascii_glyphs: [None; 128],
             other_glyphs: HashMap::new(),
-            kern: HashMap::new(),
+            kern: vec![(u32::MAX, 0.0); KERN_SLOTS],
         }
     }
 }
@@ -553,14 +553,16 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
 
     fn kern(&mut self, first: GlyphId, second: GlyphId) -> f32 {
         let key = ((first.0 as u32) << 16) | second.0 as u32;
-        if let Some(&kern) = self.metrics.kern.get(&key) {
-            return kern;
+        if key == u32::MAX {
+            return self.scaled.kern(first, second);
+        }
+        let slot = ((key.wrapping_mul(0x9E37_79B1) >> 21) as usize) & (KERN_SLOTS - 1);
+        let (cached_key, cached) = self.metrics.kern[slot];
+        if cached_key == key {
+            return cached;
         }
         let kern = self.scaled.kern(first, second);
-        if self.metrics.kern.len() >= MAX_KERN_ENTRIES {
-            self.metrics.kern.clear();
-        }
-        self.metrics.kern.insert(key, kern);
+        self.metrics.kern[slot] = (key, kern);
         kern
     }
 
@@ -668,38 +670,30 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
             // A word wider than the whole line (a URL, a long identifier) is
             // broken into pieces instead of running off the edge of the screen.
             let word_width = measurer.width(word);
-            let pieces = if word_width > max_width {
-                break_long_word(measurer, word, max_width)
+            if word_width <= max_width {
+                place_piece(
+                    measurer,
+                    word,
+                    word_width,
+                    max_width,
+                    &mut lines,
+                    &mut current,
+                    &mut current_width,
+                    &mut current_prev,
+                );
             } else {
-                vec![word.to_string()]
-            };
-            for piece in pieces {
-                let piece_width = if piece == word {
-                    word_width
-                } else {
-                    measurer.width(&piece)
-                };
-                let piece_prev = measurer.last_glyph(&piece);
-                if current.is_empty() {
-                    current.push_str(&piece);
-                    current_width = piece_width;
-                    current_prev = piece_prev;
-                    continue;
-                }
-                let (candidate_width, candidate_prev) =
-                    measurer.append_width(current_width, current_prev, " ");
-                let (candidate_width, candidate_prev) =
-                    measurer.append_width(candidate_width, candidate_prev, &piece);
-                if candidate_width > max_width {
-                    lines.push(std::mem::take(&mut current));
-                    current.push_str(&piece);
-                    current_width = piece_width;
-                    current_prev = piece_prev;
-                } else {
-                    current.push(' ');
-                    current.push_str(&piece);
-                    current_width = candidate_width;
-                    current_prev = candidate_prev;
+                for piece in break_long_word(measurer, word, max_width) {
+                    let piece_width = measurer.width(&piece);
+                    place_piece(
+                        measurer,
+                        &piece,
+                        piece_width,
+                        max_width,
+                        &mut lines,
+                        &mut current,
+                        &mut current_width,
+                        &mut current_prev,
+                    );
                 }
             }
         }
@@ -708,6 +702,41 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
         }
         lines
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_piece(
+    measurer: &mut TextMeasurer<'_, '_>,
+    piece: &str,
+    piece_width: f32,
+    max_width: f32,
+    lines: &mut Vec<String>,
+    current: &mut String,
+    current_width: &mut f32,
+    current_prev: &mut Option<GlyphId>,
+) {
+    let piece_prev = measurer.last_glyph(piece);
+    if current.is_empty() {
+        current.push_str(piece);
+        *current_width = piece_width;
+        *current_prev = piece_prev;
+        return;
+    }
+    let (candidate_width, candidate_prev) =
+        measurer.append_width(*current_width, *current_prev, " ");
+    let (candidate_width, candidate_prev) =
+        measurer.append_width(candidate_width, candidate_prev, piece);
+    if candidate_width > max_width {
+        lines.push(std::mem::take(current));
+        current.push_str(piece);
+        *current_width = piece_width;
+        *current_prev = piece_prev;
+    } else {
+        current.push(' ');
+        current.push_str(piece);
+        *current_width = candidate_width;
+        *current_prev = candidate_prev;
+    }
 }
 
 /// Split one overlong word into pieces that each fit `max_width`, preferring
