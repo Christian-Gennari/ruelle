@@ -958,30 +958,30 @@ fn build_excerpt(para: &str, orig_start: usize, orig_end: usize) -> (String, Str
     const BEFORE_CHARS: usize = 42;
     const AFTER_CHARS: usize = 72;
 
-    let before_chars: Vec<(usize, char)> = before_slice.char_indices().collect();
-    let before = if before_chars.len() > BEFORE_CHARS {
-        let cut_idx = before_chars[before_chars.len() - BEFORE_CHARS].0;
-        let tail = &before_slice[cut_idx..];
-        let trimmed = tail
-            .find(char::is_whitespace)
-            .map(|sp| tail[sp..].trim_start())
-            .unwrap_or(tail);
-        format!("…{trimmed}")
-    } else {
-        before_slice.to_string()
+    // Take only the last BEFORE_CHARS without scanning the whole prefix: a
+    // single long paragraph can be megabytes and is searched hit by hit.
+    let before = match before_slice.char_indices().rev().nth(BEFORE_CHARS - 1) {
+        Some((cut_idx, _)) if cut_idx > 0 => {
+            let tail = &before_slice[cut_idx..];
+            let trimmed = tail
+                .find(char::is_whitespace)
+                .map(|sp| tail[sp..].trim_start())
+                .unwrap_or(tail);
+            format!("…{trimmed}")
+        }
+        _ => before_slice.to_string(),
     };
 
-    let after_chars: Vec<(usize, char)> = after_slice.char_indices().collect();
-    let after = if after_chars.len() > AFTER_CHARS {
-        let cut_idx = after_chars[AFTER_CHARS].0;
-        let head = &after_slice[..cut_idx];
-        let trimmed = head
-            .rfind(char::is_whitespace)
-            .map(|sp| head[..sp].trim_end())
-            .unwrap_or(head);
-        format!("{trimmed}…")
-    } else {
-        after_slice.to_string()
+    let after = match after_slice.char_indices().nth(AFTER_CHARS) {
+        Some((cut_idx, _)) => {
+            let head = &after_slice[..cut_idx];
+            let trimmed = head
+                .rfind(char::is_whitespace)
+                .map(|sp| head[..sp].trim_end())
+                .unwrap_or(head);
+            format!("{trimmed}…")
+        }
+        None => after_slice.to_string(),
     };
 
     (before, matched, after)
