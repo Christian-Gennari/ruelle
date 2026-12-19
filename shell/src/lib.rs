@@ -2786,6 +2786,68 @@ mod tests {
     }
 
     #[test]
+    fn wiki_links_show_as_names_in_read_only_views_and_stay_in_the_editor() {
+        let raw =
+            "Direct echo of Montaigne's back shop — compare with [[Solitude]] and [[Stoicism]].";
+        let plain = "Direct echo of Montaigne's back shop — compare with Solitude and Stoicism.";
+        let state = |note: &str| {
+            let mut state = AppState::sample();
+            state.highlights[0].note = note.into();
+            state
+        };
+        type Setup = fn(&mut Shell, &mut TestDisplay);
+        let views: [(&str, Setup); 4] = [
+            ("notes", |s, d| s.apply_action(Action::OpenNotes, d)),
+            ("topic detail", |s, d| {
+                s.apply_action(Action::OpenTopicDetail("t-solitude".into()), d)
+            }),
+            ("highlights panel", |s, d| {
+                s.apply_action(Action::OpenBook(0), d);
+                s.apply_action(Action::ToggleReaderOverlay, d);
+                s.apply_action(Action::ToggleHighlightsPanel, d);
+            }),
+            ("annotation sheet", |s, d| {
+                s.apply_action(Action::OpenBook(0), d);
+                s.apply_action(Action::OpenHighlight(0), d);
+            }),
+        ];
+        for (name, setup) in views {
+            let mut raw_shell = Shell::new(
+                state(raw),
+                FontPack::load_default().expect("fonts embedded"),
+            );
+            let mut raw_display = TestDisplay::new(DeviceProfile::ClaraBw);
+            setup(&mut raw_shell, &mut raw_display);
+            let mut plain_shell = Shell::new(
+                state(plain),
+                FontPack::load_default().expect("fonts embedded"),
+            );
+            let mut plain_display = TestDisplay::new(DeviceProfile::ClaraBw);
+            setup(&mut plain_shell, &mut plain_display);
+            assert_eq!(
+                raw_display.pixels, plain_display.pixels,
+                "{name}: raw wiki brackets must display like the plain name"
+            );
+            assert_eq!(
+                raw_shell.state.highlights[0].note, raw,
+                "{name}: stored note must stay unchanged"
+            );
+        }
+
+        // The note editor keeps the raw markup for editing.
+        let mut shell = Shell::new(
+            state(raw),
+            FontPack::load_default().expect("fonts embedded"),
+        );
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::OpenHighlight(0), &mut display);
+        shell.apply_action(Action::OpenNoteComposer, &mut display);
+        assert_eq!(shell.state.note_draft, raw);
+        assert_eq!(shell.state.highlights[0].note, raw);
+    }
+
+    #[test]
     fn a_highlight_is_drawn_only_in_its_own_paragraph() {
         let fonts = FontPack::load_default().expect("fonts embedded");
         let mut shell = Shell::new(AppState::sample(), fonts);

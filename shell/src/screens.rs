@@ -39,6 +39,39 @@ fn brand_amber() -> Color {
 type SheetChip = (String, String, Option<String>, bool);
 type SheetRows = Vec<Vec<SheetChip>>;
 
+/// Read-only display form of a margin note: `[[Topic]]` and
+/// `[[Topic|label]]` show the topic name or label without brackets. Unclosed
+/// brackets show their content; empty brackets show nothing. Stored notes,
+/// the editor, sync and export always keep the original markup.
+pub(crate) fn display_note(note: &str) -> String {
+    let mut out = String::with_capacity(note.len());
+    let mut rest = note;
+    while let Some(start) = rest.find("[[") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let (raw, consumed) = match after.find("]]") {
+            Some(end) => (&after[..end], end + 2),
+            None => (after, after.len()),
+        };
+        let raw = raw.trim();
+        let shown = match raw.split_once('|') {
+            Some((name, label)) => {
+                let label = label.trim();
+                if label.is_empty() {
+                    name.trim()
+                } else {
+                    label
+                }
+            }
+            None => raw,
+        };
+        out.push_str(shown);
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn passage_height_for(
     fonts: &FontPack,
     m: Metrics,
@@ -47,6 +80,7 @@ fn passage_height_for(
     note: &str,
     has_topics: bool,
 ) -> f32 {
+    let note = display_note(note);
     let max_w = w - m.margin(w) * 2.0;
     let qs = m.sp(34.0);
     let mut h = m.px(36.0) + m.sp(20.0) + m.px(18.0);
@@ -54,7 +88,7 @@ fn passage_height_for(
     if !note.trim().is_empty() {
         let ns = m.sp(30.0);
         h += m.px(10.0)
-            + wrap_clamped_len(&fonts.serif_italic, note, ns, max_w, 2) as f32 * ns * 1.4;
+            + wrap_clamped_len(&fonts.serif_italic, &note, ns, max_w, 2) as f32 * ns * 1.4;
     }
     if has_topics {
         h += m.px(14.0) + m.sp(22.0);
@@ -67,7 +101,8 @@ fn notes_content_hash(highlights: &[ruelle_core::Highlight], has_topics: &[bool]
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (hl, has_topics) in highlights.iter().zip(has_topics) {
-        (&hl.selected_text, &hl.note, has_topics).hash(&mut hasher);
+        let note = display_note(&hl.note);
+        (&hl.selected_text, note, has_topics).hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -1603,7 +1638,10 @@ impl Shell {
         );
         let books: std::collections::BTreeSet<&str> =
             entries.iter().map(|e| e.1.as_str()).collect();
-        let notes = entries.iter().filter(|e| !e.3.trim().is_empty()).count();
+        let notes = entries
+            .iter()
+            .filter(|e| !display_note(&e.3).trim().is_empty())
+            .count();
         let plural = |n: usize, one: &str, many: &str| {
             if n == 1 {
                 format!("1 {one}")
@@ -1763,6 +1801,7 @@ impl Shell {
         divider: bool,
         action: Action,
     ) -> f32 {
+        let note = display_note(note);
         let w = pixmap.width() as f32;
         let margin = m.margin(w);
         let max_w = w - margin * 2.0;
@@ -1809,7 +1848,7 @@ impl Shell {
         if !note.trim().is_empty() {
             let ns = m.sp(30.0);
             y += m.px(10.0);
-            for line in wrap_clamped(&self.fonts.serif_italic, note, ns, max_w, 2) {
+            for line in wrap_clamped(&self.fonts.serif_italic, &note, ns, max_w, 2) {
                 if y + ns * 1.4 > limit {
                     break;
                 }
@@ -3139,7 +3178,7 @@ impl Shell {
                     let qw = measure_text(&self.fonts.serif, &q, qs);
                     draw_pen_mark(pixmap, inner, qb, qw, qs, pen, is_color, m.px(2.0));
                     draw_text(pixmap, &self.fonts.serif, &q, qs, inner, qb, ink::ink());
-                    let meta = note;
+                    let meta = display_note(&note);
                     self.text_fit(
                         pixmap,
                         &self.fonts.serif_italic.clone(),
@@ -4560,7 +4599,8 @@ impl Shell {
             ink::muted(),
         );
         let ns = m.sp(30.0);
-        if hl.note.trim().is_empty() {
+        let note = display_note(&hl.note);
+        if note.trim().is_empty() {
             draw_text(
                 pixmap,
                 &self.fonts.serif_italic,
@@ -4571,15 +4611,10 @@ impl Shell {
                 ink::faint(),
             );
         } else {
-            for (i, line) in wrap_clamped(
-                &self.fonts.serif_italic,
-                &hl.note,
-                ns,
-                max_w - m.px(56.0),
-                3,
-            )
-            .iter()
-            .enumerate()
+            for (i, line) in
+                wrap_clamped(&self.fonts.serif_italic, &note, ns, max_w - m.px(56.0), 3)
+                    .iter()
+                    .enumerate()
             {
                 draw_text(
                     pixmap,
@@ -7763,13 +7798,54 @@ fn erase_lines_overlapping(
 
 #[cfg(test)]
 mod tests {
-    use super::roman;
+    use super::{display_note, notes_content_hash, passage_height_for, roman};
+    use crate::{FontPack, Metrics};
+    use ruelle_core::AppState;
 
     #[test]
     fn roman_numerals_for_contents() {
         assert_eq!(roman(1), "i.");
         assert_eq!(roman(4), "iv.");
         assert_eq!(roman(14), "xiv.");
+    }
+
+    #[test]
+    fn wiki_links_display_as_plain_names_without_brackets() {
+        assert_eq!(
+            display_note("Compare with [[Solitude]] and [[Stoicism]]."),
+            "Compare with Solitude and Stoicism."
+        );
+        assert_eq!(display_note("[[Name|label]]"), "label");
+        assert_eq!(display_note("[[ Name | label ]]"), "label");
+        assert_eq!(display_note("[[Name|]]"), "Name");
+        assert_eq!(display_note("unclosed [[Stoic"), "unclosed Stoic");
+        assert_eq!(display_note("empty [[]] brackets"), "empty  brackets");
+        assert_eq!(display_note("[[]]"), "");
+        assert_eq!(display_note("plain note"), "plain note");
+    }
+
+    #[test]
+    fn notes_heights_and_cache_hash_use_the_displayed_note() {
+        let fonts = FontPack::load_default().expect("fonts");
+        let m = Metrics::for_dpi(300);
+        let raw = "one [[Stoicism]] and [[Inner Citadel|the Citadel]]";
+        let plain = "one Stoicism and the Citadel";
+        assert_eq!(
+            passage_height_for(&fonts, m, 1072.0, "quote", raw, false),
+            passage_height_for(&fonts, m, 1072.0, "quote", plain, false)
+        );
+
+        let mut hl = AppState::sample().highlights[0].clone();
+        hl.note = raw.into();
+        let raw_hash = notes_content_hash(std::slice::from_ref(&hl), &[false]);
+        hl.note = plain.into();
+        let plain_hash = notes_content_hash(std::slice::from_ref(&hl), &[false]);
+        assert_eq!(raw_hash, plain_hash);
+        hl.note = "a much longer displayed note that needs more height".into();
+        assert_ne!(
+            raw_hash,
+            notes_content_hash(std::slice::from_ref(&hl), &[false])
+        );
     }
 }
 
