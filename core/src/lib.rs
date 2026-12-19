@@ -704,19 +704,17 @@ impl AppState {
         }
 
         let stored_anns = store.list_all_annotations()?;
+        let book_index: std::collections::HashMap<&str, &Book> =
+            books.iter().map(|b| (b.id.as_str(), b)).collect();
         let highlights: Vec<Highlight> = stored_anns
             .into_iter()
             .map(|a| {
                 let selected = a.selected_text.unwrap_or_default();
-                let (chapter_idx, para_idx) = resolve_highlight_position(
-                    &books,
-                    &a.book_id,
-                    a.cfi_range.as_deref(),
-                    &selected,
-                );
-                let (start_char, end_char) = resolve_highlight_span(
-                    &books,
-                    &a.book_id,
+                let book = book_index.get(a.book_id.as_str()).copied();
+                let (chapter_idx, para_idx) =
+                    resolve_highlight_position_for(book, a.cfi_range.as_deref(), &selected);
+                let (start_char, end_char) = resolve_highlight_span_for(
+                    book,
                     chapter_idx,
                     para_idx,
                     a.cfi_range.as_deref(),
@@ -1431,19 +1429,17 @@ impl AppState {
         self.books = books;
 
         let stored_anns = self.store.list_all_annotations()?;
+        let book_index: std::collections::HashMap<&str, &Book> =
+            self.books.iter().map(|b| (b.id.as_str(), b)).collect();
         self.highlights = stored_anns
             .into_iter()
             .map(|a| {
                 let selected = a.selected_text.unwrap_or_default();
-                let (chapter_idx, para_idx) = resolve_highlight_position(
-                    &self.books,
-                    &a.book_id,
-                    a.cfi_range.as_deref(),
-                    &selected,
-                );
-                let (start_char, end_char) = resolve_highlight_span(
-                    &self.books,
-                    &a.book_id,
+                let book = book_index.get(a.book_id.as_str()).copied();
+                let (chapter_idx, para_idx) =
+                    resolve_highlight_position_for(book, a.cfi_range.as_deref(), &selected);
+                let (start_char, end_char) = resolve_highlight_span_for(
+                    book,
                     chapter_idx,
                     para_idx,
                     a.cfi_range.as_deref(),
@@ -1620,17 +1616,16 @@ impl AppState {
         let prog = book.saved_progress.clone();
         book.place_at_saved_progress(prog.as_ref());
         let book_id = book.id.clone();
+        let loaded_book = self.books.get(idx);
         // Highlights could only be placed on paragraphs once the text exists.
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
-            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position(
-                &self.books,
-                &hl.book_id,
+            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_for(
+                loaded_book,
                 hl.cfi_range.as_deref(),
                 &hl.selected_text,
             );
-            (hl.start_char, hl.end_char) = resolve_highlight_span(
-                &self.books,
-                &hl.book_id,
+            (hl.start_char, hl.end_char) = resolve_highlight_span_for(
+                loaded_book,
                 hl.chapter_index,
                 hl.paragraph_index,
                 hl.cfi_range.as_deref(),
@@ -2708,6 +2703,7 @@ fn selection_key(selected_text: &str) -> String {
     norm.chars().take(48).collect()
 }
 
+#[cfg(test)]
 fn resolve_highlight_position(
     books: &[Book],
     book_id: &str,
@@ -2715,6 +2711,14 @@ fn resolve_highlight_position(
     selected_text: &str,
 ) -> (usize, usize) {
     let book = books.iter().find(|b| b.id == book_id);
+    resolve_highlight_position_for(book, cfi_range, selected_text)
+}
+
+fn resolve_highlight_position_for(
+    book: Option<&Book>,
+    cfi_range: Option<&str>,
+    selected_text: &str,
+) -> (usize, usize) {
     let fallback = locator_position(book, cfi_range);
     let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
         return fallback;
@@ -2780,10 +2784,18 @@ fn resolve_highlight_span(
     cfi_range: Option<&str>,
     selected_text: &str,
 ) -> (Option<usize>, Option<usize>) {
-    let Some(book) = books
-        .iter()
-        .find(|b| b.id == book_id && (b.loaded || b.file_path.is_none()))
-    else {
+    let book = books.iter().find(|b| b.id == book_id);
+    resolve_highlight_span_for(book, chapter_idx, para_idx, cfi_range, selected_text)
+}
+
+fn resolve_highlight_span_for(
+    book: Option<&Book>,
+    chapter_idx: usize,
+    para_idx: usize,
+    cfi_range: Option<&str>,
+    selected_text: &str,
+) -> (Option<usize>, Option<usize>) {
+    let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
         return (None, None);
     };
     let Some(para) = book
