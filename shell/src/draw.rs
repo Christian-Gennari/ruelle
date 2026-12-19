@@ -518,6 +518,18 @@ struct TextMeasurer<'a, 'b> {
 }
 
 impl<'a, 'b> TextMeasurer<'a, 'b> {
+    #[inline]
+    fn glyph_id_ascii(&mut self, byte: u8) -> GlyphId {
+        let idx = byte as usize;
+        if let Some(id) = self.metrics.ascii_glyphs[idx] {
+            return id;
+        }
+        let id = self.font.glyph_id(byte as char);
+        self.metrics.ascii_glyphs[idx] = Some(id);
+        id
+    }
+
+    #[inline]
     fn glyph_id(&mut self, ch: char) -> GlyphId {
         if ch.is_ascii() {
             let idx = ch as usize;
@@ -607,6 +619,102 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
     }
 }
 
+fn measure_word(measurer: &mut TextMeasurer<'_, '_>, word: &str) -> (f32, Option<GlyphId>) {
+    if word.is_ascii() {
+        let bytes = word.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return (0.0, None);
+        };
+        let id = measurer.glyph_id_ascii(first);
+        let mut width = 0.0f32;
+        width += measurer.h_advance(id);
+        let mut prev = id;
+        for &byte in &bytes[1..] {
+            let id = measurer.glyph_id_ascii(byte);
+            let advance = measurer.h_advance(id);
+            width += measurer.kern(prev, id);
+            width += advance;
+            prev = id;
+        }
+        return (width, Some(prev));
+    }
+    let mut width = 0.0f32;
+    let mut prev = None;
+    for ch in word.chars() {
+        let id = measurer.glyph_id(ch);
+        let advance = measurer.h_advance(id);
+        if let Some(p) = prev {
+            width += measurer.kern(p, id);
+        }
+        width += advance;
+        prev = Some(id);
+    }
+    (width, prev)
+}
+
+fn measure_word_after_space(
+    measurer: &mut TextMeasurer<'_, '_>,
+    word: &str,
+    current_width: f32,
+    current_prev: Option<GlyphId>,
+) -> (f32, Option<GlyphId>, f32, Option<GlyphId>) {
+    let space = measurer.glyph_id_ascii(b' ');
+    let space_advance = measurer.h_advance(space);
+    let mut candidate_width = current_width;
+    if let Some(p) = current_prev {
+        candidate_width += measurer.kern(p, space);
+    }
+    candidate_width += space_advance;
+    if word.is_ascii() {
+        let bytes = word.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return (0.0, None, candidate_width, Some(space));
+        };
+        let id = measurer.glyph_id_ascii(first);
+        let advance = measurer.h_advance(id);
+        let mut word_width = 0.0f32;
+        word_width += advance;
+        candidate_width += measurer.kern(space, id);
+        candidate_width += advance;
+        let mut word_prev = id;
+        let mut candidate_prev = id;
+        for &byte in &bytes[1..] {
+            let id = measurer.glyph_id_ascii(byte);
+            let advance = measurer.h_advance(id);
+            word_width += measurer.kern(word_prev, id);
+            word_width += advance;
+            word_prev = id;
+            candidate_width += measurer.kern(candidate_prev, id);
+            candidate_width += advance;
+            candidate_prev = id;
+        }
+        return (
+            word_width,
+            Some(word_prev),
+            candidate_width,
+            Some(candidate_prev),
+        );
+    }
+    let mut word_width = 0.0f32;
+    let mut word_prev = None;
+    let mut candidate_prev = Some(space);
+    for ch in word.chars() {
+        let id = measurer.glyph_id(ch);
+        let advance = measurer.h_advance(id);
+        if let Some(p) = word_prev {
+            word_width += measurer.kern(p, id);
+        }
+        word_width += advance;
+        word_prev = Some(id);
+        if let Some(p) = candidate_prev {
+            candidate_width += measurer.kern(p, id);
+        }
+        candidate_width += advance;
+        candidate_prev = Some(id);
+    }
+    (word_width, word_prev, candidate_width, candidate_prev)
+}
+
 pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
     measure_tracked(font, text, size, 0.0)
 }
@@ -670,17 +778,7 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
         for word in text.split_whitespace() {
             if current.is_empty() {
                 // Measure the word once; it becomes the current line.
-                let mut width = 0.0f32;
-                let mut prev = None;
-                for ch in word.chars() {
-                    let id = measurer.glyph_id(ch);
-                    let advance = measurer.h_advance(id);
-                    if let Some(p) = prev {
-                        width += measurer.kern(p, id);
-                    }
-                    width += advance;
-                    prev = Some(id);
-                }
+                let (width, prev) = measure_word(measurer, word);
                 if width <= max_width {
                     current.push_str(word);
                     current_width = width;
@@ -711,31 +809,8 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
             // Measure both the word alone (for an overlong-word check and a
             // new line) and the word after the space in one pass, adding in
             // the same order as measure_text so breaks stay identical.
-            let mut word_width = 0.0f32;
-            let mut word_prev = None;
-            let mut candidate_width = current_width;
-            let mut candidate_prev = current_prev;
-            let space = measurer.glyph_id(' ');
-            let space_advance = measurer.h_advance(space);
-            if let Some(p) = candidate_prev {
-                candidate_width += measurer.kern(p, space);
-            }
-            candidate_width += space_advance;
-            candidate_prev = Some(space);
-            for ch in word.chars() {
-                let id = measurer.glyph_id(ch);
-                let advance = measurer.h_advance(id);
-                if let Some(p) = word_prev {
-                    word_width += measurer.kern(p, id);
-                }
-                word_width += advance;
-                word_prev = Some(id);
-                if let Some(p) = candidate_prev {
-                    candidate_width += measurer.kern(p, id);
-                }
-                candidate_width += advance;
-                candidate_prev = Some(id);
-            }
+            let (word_width, word_prev, candidate_width, candidate_prev) =
+                measure_word_after_space(measurer, word, current_width, current_prev);
             if word_width > max_width {
                 for piece in break_long_word(measurer, word, max_width) {
                     let piece_width = if piece == word {
@@ -824,17 +899,7 @@ pub fn wrap_clamped_len(
         let mut current_prev = None;
         for word in text.split_whitespace() {
             if !has_current {
-                let mut width = 0.0f32;
-                let mut prev = None;
-                for ch in word.chars() {
-                    let id = measurer.glyph_id(ch);
-                    let advance = measurer.h_advance(id);
-                    if let Some(p) = prev {
-                        width += measurer.kern(p, id);
-                    }
-                    width += advance;
-                    prev = Some(id);
-                }
+                let (width, prev) = measure_word(measurer, word);
                 if width <= max_width {
                     has_current = true;
                     lines += 1;
@@ -867,31 +932,8 @@ pub fn wrap_clamped_len(
                 }
                 continue;
             }
-            let mut word_width = 0.0f32;
-            let mut word_prev = None;
-            let mut candidate_width = current_width;
-            let mut candidate_prev = current_prev;
-            let space = measurer.glyph_id(' ');
-            let space_advance = measurer.h_advance(space);
-            if let Some(p) = candidate_prev {
-                candidate_width += measurer.kern(p, space);
-            }
-            candidate_width += space_advance;
-            candidate_prev = Some(space);
-            for ch in word.chars() {
-                let id = measurer.glyph_id(ch);
-                let advance = measurer.h_advance(id);
-                if let Some(p) = word_prev {
-                    word_width += measurer.kern(p, id);
-                }
-                word_width += advance;
-                word_prev = Some(id);
-                if let Some(p) = candidate_prev {
-                    candidate_width += measurer.kern(p, id);
-                }
-                candidate_width += advance;
-                candidate_prev = Some(id);
-            }
+            let (word_width, word_prev, candidate_width, candidate_prev) =
+                measure_word_after_space(measurer, word, current_width, current_prev);
             if word_width > max_width {
                 for piece in break_long_word(measurer, word, max_width) {
                     let piece_width = if piece == word {
