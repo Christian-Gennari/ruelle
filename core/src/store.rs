@@ -156,6 +156,19 @@ impl StoredAnnotation {
     }
 }
 
+/// Only the fields AppState hydrates for a highlight row.
+#[derive(Debug, Clone)]
+pub struct StoredHighlightRow {
+    pub note_id: String,
+    pub book_id: String,
+    pub selected_text: Option<String>,
+    pub content: String,
+    pub highlight_colour: HighlightColour,
+    pub cfi_range: Option<String>,
+    pub topic_ids: Vec<String>,
+    pub dirty: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewAnnotation {
     pub book_id: String,
@@ -1343,6 +1356,52 @@ impl RuelleStore {
             topics.entry(note_id).or_default().push(topic_id);
         }
         attach_topic_ids(&mut out, topics);
+        Ok(out)
+    }
+
+    /// Lean annotation list for AppState startup/reload: avoids reading and
+    /// allocating the sync-only columns that the reader never uses.
+    pub fn list_highlight_rows(&self) -> Result<Vec<StoredHighlightRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT note_id, book_id, selected_text, content, highlight_colour, cfi_range, dirty
+             FROM annotations
+             WHERE deleted_at IS NULL
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let colour: String = r.get(4)?;
+            Ok(StoredHighlightRow {
+                note_id: r.get(0)?,
+                book_id: r.get(1)?,
+                selected_text: r.get(2)?,
+                content: r.get(3)?,
+                highlight_colour: str_to_colour(&colour),
+                cfi_range: r.get(5)?,
+                topic_ids: Vec::new(),
+                dirty: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        drop(stmt);
+        let mut links = self.conn.prepare(
+            "SELECT at.note_id, at.topic_id
+             FROM annotation_topics at
+             JOIN annotations a ON a.note_id = at.note_id
+             WHERE a.deleted_at IS NULL
+             ORDER BY at.note_id ASC, at.topic_id ASC",
+        )?;
+        let mut topics: HashMap<String, Vec<String>> = HashMap::new();
+        let rows = links.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (note_id, topic_id) = row?;
+            topics.entry(note_id).or_default().push(topic_id);
+        }
+        for row in &mut out {
+            row.topic_ids = topics.remove(&row.note_id).unwrap_or_default();
+        }
         Ok(out)
     }
 

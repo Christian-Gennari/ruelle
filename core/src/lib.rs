@@ -272,12 +272,14 @@ fn lazy_book(
         .as_ref()
         .map(|p| p.updated_at.clone())
         .unwrap_or_else(|| sb.updated_at.clone());
-    let file_size = sb
-        .file_path
-        .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-        .filter(|&len| len > 0)
-        .unwrap_or(sb.file_size);
+    let file_size = if sb.file_size > 0 {
+        sb.file_size
+    } else {
+        sb.file_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0)
+    };
     let mut book = Book {
         document: Arc::new(placeholder_document(&sb.title, &sb.author, downloaded)),
         id: sb.id,
@@ -308,7 +310,11 @@ fn lazy_book(
         open_failed: false,
         needs_download: !downloaded,
     };
-    book.repaginate(viewport_w, viewport_h, typography);
+    // A downloaded book is paginated on open; its placeholder has no reader
+    // page to show yet.
+    if book.loaded {
+        book.repaginate(viewport_w, viewport_h, typography);
+    }
     book
 }
 
@@ -731,7 +737,7 @@ impl AppState {
             books.push(lazy_book(sb, prog, viewport_w, viewport_h, &typography));
         }
 
-        let stored_anns = store.list_all_annotations()?;
+        let stored_anns = store.list_highlight_rows()?;
         let book_index: std::collections::HashMap<&str, &Book> =
             books.iter().map(|b| (b.id.as_str(), b)).collect();
         let highlights: Vec<Highlight> = stored_anns
@@ -1467,7 +1473,7 @@ impl AppState {
         }
         self.books = books;
 
-        let stored_anns = self.store.list_all_annotations()?;
+        let stored_anns = self.store.list_highlight_rows()?;
         let book_index: std::collections::HashMap<&str, &Book> =
             self.books.iter().map(|b| (b.id.as_str(), b)).collect();
         self.highlights = stored_anns
