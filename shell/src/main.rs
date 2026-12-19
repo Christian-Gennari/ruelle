@@ -560,18 +560,10 @@ fn queue_op(
     pending.push(PendingOp { kind, rx });
 }
 
-/// True while a book is open, also behind its search, topic and note screens.
-fn in_book(screen: Screen) -> bool {
-    matches!(
-        screen,
-        Screen::Reader | Screen::BookSearch | Screen::TopicPicker | Screen::NoteComposer
-    )
-}
-
 /// Reloads the library now, or after the open book is closed: a reload opens
 /// the current book again and must not happen while the user reads.
 fn reload_library(shell: &mut Shell, reload_pending: &mut bool) {
-    if in_book(shell.state.screen) {
+    if shell.state.screen.in_book() {
         *reload_pending = true;
     } else {
         let _ = shell.state.reload_from_store();
@@ -662,7 +654,7 @@ fn apply_daemon_result(
                         shell.state.pair_code = None;
                         shell.state.pair_id = None;
                         shell.state.pair_status = None;
-                        if !in_book(shell.state.screen) {
+                        if !shell.state.screen.in_book() {
                             shell.state.screen = Screen::Sync;
                         }
                         shell.state.set_status("Paired with Nostos");
@@ -705,11 +697,11 @@ fn apply_daemon_result(
         PendingKind::DownloadBook { book_id, from } => {
             match result {
                 Ok(DaemonResponse::Ok { .. }) => {
-                    if shell.state.screen != from || in_book(from) {
+                    if shell.state.screen != from || from.in_book() {
                         // The user went on to something else: do not pull
                         // them into the downloaded book.
                         reload_library(shell, reload_pending);
-                        if !in_book(shell.state.screen) {
+                        if !shell.state.screen.in_book() {
                             shell.state.clear_status();
                             shell.render(display, RefreshMode::Partial);
                         }
@@ -1470,7 +1462,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => background_sync = None,
             }
         }
-        if reload_pending && !usb_pending && !in_book(shell.state.screen) {
+        if reload_pending && !usb_pending && !shell.state.screen.in_book() {
             reload_pending = false;
             if shell.state.reload_from_store().is_ok() {
                 shell.render(&mut display, RefreshMode::Partial);
@@ -1716,6 +1708,9 @@ mod tests {
             let listener = UnixListener::bind(&sock).unwrap();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
+                // Closing with an unread request would reset the connection.
+                let mut line = String::new();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
                 let _ = writeln!(stream, "not json at all");
             });
             let err = send_daemon_ipc_with_timeout(
