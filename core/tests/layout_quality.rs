@@ -228,7 +228,7 @@ fn code_keeps_indent_monospace_face_and_offsets() {
         FontFace::Mono
     );
     let factor = layout::style_size_factor(InlineStyle::CODE);
-    assert!((0.76..=0.84).contains(&factor), "{factor}");
+    assert!((1.0..=1.15).contains(&factor), "{factor}");
 
     let html = r#"<pre><code>fn main() {
     let total = 0;
@@ -267,7 +267,7 @@ fn code_keeps_indent_monospace_face_and_offsets() {
         })
         .collect();
     assert_eq!(lines.len(), 4, "{lines:?}");
-    let cell_w = 48.0 * factor * 0.60;
+    let cell_w = 48.0 * 0.745 * factor * 0.60;
     assert!(lines[0].x_offset.abs() < 0.01);
     assert!((lines[1].x_offset - 4.0 * cell_w).abs() < 0.01);
     assert!((lines[2].x_offset - 4.0 * cell_w).abs() < 0.01);
@@ -326,7 +326,7 @@ fn code_wraps_with_hanging_indent_and_breaks_across_pages_by_two_lines() {
             .collect::<Vec<_>>()
     );
     let factor = layout::style_size_factor(InlineStyle::CODE);
-    let cell_w = 48.0 * factor * 0.60;
+    let cell_w = 48.0 * 0.745 * factor * 0.60;
     let first_hard_end = text.find("let second").unwrap();
     for line in &lines {
         let slice = &text[line.start_byte..line.end_byte];
@@ -441,7 +441,7 @@ fn code_wraps_with_hanging_indent_and_breaks_across_pages_by_two_lines() {
         }
     }
     let code_delta = baselines[1] - baselines[0];
-    let code_size = 48.0 * layout::style_size_factor(InlineStyle::CODE);
+    let code_size = 48.0 * 0.745 * layout::style_size_factor(InlineStyle::CODE);
     assert!((code_delta - code_size * 1.30).abs() < 0.2, "{code_delta}");
     assert!(code_delta < 48.0 * 1.48 * 0.82);
 }
@@ -475,8 +475,10 @@ fn small_images_stay_in_line_and_dt_icon_sits_in_dd_hanging_indent() {
             match unit {
                 RichUnit::InlineImage(img) if img.paragraph_index as usize == para_p => {
                     inline_icon_units += 1;
-                    assert!((img.width - 72.0).abs() < 0.1, "{img:?}");
-                    assert!(img.height <= line_h * 1.2 + 0.1, "{img:?}");
+                    assert!((img.width - img.height).abs() < 0.1, "{img:?}");
+                    // Clear of the descenders of the line above.
+                    assert!(img.height <= line_h - typo.font_size_px * 0.25, "{img:?}");
+                    assert!(img.height >= typo.font_size_px, "{img:?}");
                     let bottom = img.y + img.height;
                     let baseline =
                         layouts
@@ -1169,4 +1171,143 @@ fn broken_tables_and_long_single_line_pre_are_bounded() {
         elapsed < Duration::from_secs(8),
         "broken/long input took {elapsed:?}"
     );
+}
+
+#[test]
+fn cells_with_paragraphs_stay_table_rows_and_layout_tables_flow() {
+    let long = "word ".repeat(200);
+    let html = format!(
+        r#"<table><tr><th><p>Key</p></th><th><p>Meaning</p></th></tr>
+<tr><td><p>One</p></td><td><p>First part.</p><p>Second part.</p></td></tr>
+<tr><td>Two<br/>lines</td><td><div>Other</div></td></tr></table>
+<table><tr><td><p>{long}</p><p>After the long text.</p></td><td><p>Side</p></td></tr></table>
+<table><tr><td>Outer</td><td><table><tr><td>Inner a</td><td>Inner b</td></tr></table></td><td>Tail</td></tr></table>
+<table><tr><td>Seen<img src="plate.svg" width="200" height="150"/></td><td>beside</td></tr></table>"#
+    );
+    let doc = document_from_html(&html);
+    let rich = layout::rich_document(&doc).unwrap();
+    let paras = &rich.chapters[0].paragraphs;
+    let texts = &doc.chapters[0].paragraphs;
+    assert_eq!(texts[0], "Key Meaning");
+    assert_eq!(texts[1], "One First part. Second part.");
+    assert_eq!(texts[2], "Two lines Other");
+    for para in &paras[..3] {
+        assert_eq!(para.table_row().expect("row").cells.len(), 2);
+    }
+    // A cell with long text flows as ordinary paragraphs, in order.
+    assert!(texts[3].starts_with("word word"));
+    assert!(texts[4].starts_with("After the long text."));
+    assert!(paras[3].table_row().is_none() && paras[4].table_row().is_none());
+    let all = texts.join(" ");
+    for word in [
+        "Side", "Outer", "Inner a", "Inner b", "Tail", "Seen", "beside",
+    ] {
+        assert_eq!(all.matches(word).count(), 1, "{word}");
+    }
+    let inner = texts.iter().position(|t| t == "Inner a Inner b").unwrap();
+    assert_eq!(paras[inner].table_row().expect("inner row").cells.len(), 2);
+
+    let (layouts, _) = paginate(&doc, 1072, 1448);
+    let units = || layouts.iter().flat_map(|p| p.units.iter());
+    let second: Vec<_> = units()
+        .filter_map(|u| match u {
+            RichUnit::Line(l) if l.paragraph_index == 1 => Some(l.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(second.len(), 3, "one key line and two paragraph lines");
+    assert_eq!(second[1].x, second[2].x);
+    assert!(units().any(|u| matches!(u, RichUnit::Image(i) if i.href.contains("plate"))));
+}
+
+/// Run with `RUELLE_EPUB_DIR=<dir> cargo test -p ruelle-core --test layout_quality -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs RUELLE_EPUB_DIR"]
+fn real_books_put_every_word_on_a_page_inside_the_margins() {
+    let dir = std::env::var("RUELLE_EPUB_DIR").expect("RUELLE_EPUB_DIR");
+    let typo = TypographySettings::default();
+    let frame = default_frame(&typo, 1448);
+    let right = 1072.0 - typo.margin_px as f32;
+    let mut bad = 0usize;
+    for (n, entry) in std::fs::read_dir(dir).unwrap().flatten().enumerate() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("epub") {
+            continue;
+        }
+        let doc = BookDocument::open(&path).expect("book opens");
+        let measure = TestMeasure;
+        let layout = Layout {
+            measure: &measure,
+            frame,
+        };
+        let pages = Paginator::paginate_with(&doc, 1072, 1448, &typo, Some(layout));
+        let Some((_, layouts)) = layout::rich_pages_for(&doc, 1072, 1448, &typo, frame) else {
+            println!("{n}: no rich pages");
+            continue;
+        };
+        let rich = layout::rich_document(&doc).unwrap();
+        let mut covered: Vec<Vec<Vec<bool>>> = doc
+            .chapters
+            .iter()
+            .map(|c| c.paragraphs.iter().map(|p| vec![false; p.len()]).collect())
+            .collect();
+        let (mut wide, mut low, mut images) = (0, 0, 0);
+        for (page, units) in pages.iter().zip(layouts.iter()) {
+            for unit in &units.units {
+                match unit {
+                    RichUnit::Line(l) => {
+                        let para = &mut covered[page.chapter_index][l.paragraph_index as usize];
+                        para[l.start_byte as usize..l.end_byte as usize].fill(true);
+                        let is_wide = l.x + l.width > right + 2.0;
+                        let is_low = l.baseline > frame.last_baseline + typo.font_size_px * 0.3;
+                        wide += is_wide as usize;
+                        low += is_low as usize;
+                        if is_wide || is_low {
+                            let para = &rich.chapters[page.chapter_index].paragraphs
+                                [l.paragraph_index as usize];
+                            println!(
+                                "   off the page: chapter {} {l:?} {:?} {:?}",
+                                page.chapter_index,
+                                para.block.kind,
+                                para.table_row()
+                            );
+                        }
+                    }
+                    RichUnit::Image(_) | RichUnit::InlineImage(_) => images += 1,
+                    _ => {}
+                }
+            }
+        }
+        let (mut rows, mut lost, mut lost_header, mut total) = (0, 0, 0, 0);
+        for (c, chapter) in doc.chapters.iter().enumerate() {
+            for (p, text) in chapter.paragraphs.iter().enumerate() {
+                let row = rich.chapters[c].paragraphs[p].table_row();
+                rows += row.is_some() as usize;
+                let missing = text
+                    .char_indices()
+                    .filter(|(b, ch)| !ch.is_whitespace() && *ch != '\u{ad}' && !covered[c][p][*b])
+                    .count();
+                total += text.len();
+                if row.is_some_and(|r| r.header) {
+                    lost_header += missing;
+                } else {
+                    if missing > 0 && lost < 40 {
+                        println!(
+                            "   chapter {c} paragraph {p} row {}: {missing} missing",
+                            row.is_some()
+                        );
+                    }
+                    lost += missing;
+                }
+            }
+        }
+        println!(
+            "{n} {}: {total} bytes, {} pages, {rows} rows, {images} pictures, lost {lost}, \
+             headers as labels {lost_header}, wide {wide}, low {low}",
+            path.file_stem().unwrap().to_string_lossy(),
+            pages.len()
+        );
+        bad += (lost + wide + low > 0) as usize;
+    }
+    assert_eq!(bad, 0, "{bad} books have text off the page");
 }

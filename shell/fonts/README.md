@@ -13,7 +13,7 @@ needs no font files on disk.
 | `CodeMono-Regular.ttf` | JetBrains Mono, wght 400 | Code blocks and inline code (no ligatures) |
 | `GreekFallback-Serif.otf` | EB Garamond 12 Regular (Greek subset) | Fallback glyphs missing from the serif/display faces |
 | `GreekFallback-SerifItalic.otf` | EB Garamond 12 Italic (Greek subset) | Fallback glyphs missing from Newsreader Italic |
-| `GreekFallback-Sans.otf` | DejaVu Sans (Greek subset) | Fallback glyphs missing from both Hanken Grotesk weights |
+| `Fallback-Sans.ttf` | DejaVu Sans (subset: Greek, Cyrillic, extended Latin, arrows, mathematics, shapes, dingbats) | Last fallback for every face |
 
 Source: the variable fonts in [google/fonts](https://github.com/google/fonts)
 (`ofl/newsreader`, `ofl/hankengrotesk`). Each file is a static instance made
@@ -21,7 +21,7 @@ with `fontTools.varLib.instancer` and subset to Latin with `pyftsubset`.
 `CodeMono-Regular.ttf` is a Latin and Greek subset of JetBrains Mono Regular
 (from `JetBrains/JetBrainsMono`) with layout features dropped, so it has no
 ligatures.
-The Greek fallbacks are subsets of EB Garamond (from `fonts-ebgaramond`) and
+The fallbacks are subsets of EB Garamond (from `fonts-ebgaramond`) and
 DejaVu Sans (from `fonts-dejavu-core`) and are used only for glyphs the Latin
 subsets do not cover.
 

@@ -591,7 +591,8 @@ pub fn style_size_factor(style: InlineStyle) -> f32 {
     } else if style.contains(InlineStyle::SMALL_CAPS) {
         0.84
     } else if style.contains(InlineStyle::CODE) {
-        0.80
+        // Glyph size is set by line height, and the code face has a tall one.
+        1.08
     } else {
         1.0
     }
@@ -863,11 +864,6 @@ fn inline_image_small(
     if natural_h > 2.0 * line_height.max(1.0) + 0.5 {
         return None;
     }
-    let max_h = (line_height * 1.2).max(1.0);
-    let mut scale = natural_scale.min(max_h / ih);
-    if iw * scale > max_w.max(1.0) {
-        scale = max_w / iw;
-    }
     let alt = img.alt.to_ascii_lowercase();
     let href = img.href.to_ascii_lowercase();
     let is_formula = alt.contains("formula")
@@ -876,12 +872,24 @@ fn inline_image_small(
         || href.contains("formula")
         || href.contains("equation")
         || href.contains("math");
+    // Stay clear of the descenders of the line above. A formula may also sink
+    // below the baseline, into the space its own descenders would use.
+    let sink = if is_formula { base_font * 0.25 } else { 0.0 };
+    let max_h = (line_height - base_font * 0.28 + sink).max(1.0);
+    let mut scale = natural_scale.min(max_h / ih);
+    if iw * scale > max_w.max(1.0) {
+        scale = max_w / iw;
+    }
     Some(SmallInlineImage {
         index,
         at_char: img.at_char,
         width: (iw * scale).max(1.0),
         height: (ih * scale).max(1.0),
-        bottom_offset: if is_formula { base_font * 0.10 } else { 0.0 },
+        bottom_offset: if ih * scale > base_font {
+            sink
+        } else {
+            sink * 0.4
+        },
     })
 }
 
@@ -1532,8 +1540,6 @@ fn code_punctuation(ch: char) -> bool {
             | '>'
             | '!'
             | '?'
-            | '"'
-            | '\''
     )
 }
 
@@ -3411,7 +3417,7 @@ fn build_table_models(
                 if natural[i] <= six_chars {
                     natural[i]
                 } else {
-                    natural[i].min(six_chars.max(min_word[i]))
+                    natural[i].min(six_chars.max(min_word[i])).min(avail_cols)
                 }
             })
             .collect();
@@ -3547,7 +3553,7 @@ fn layout_cell(
     let forced: Vec<u32> = row_para
         .forced_breaks()
         .iter()
-        .filter(|&&o| o >= sc && o <= ec)
+        .filter(|&&o| o > sc && o < ec)
         .map(|&o| o - sc)
         .collect();
     let has_extra = !temp_spans.is_empty()
@@ -3675,8 +3681,11 @@ fn layout_table_row_at(
             } else {
                 measure.measure_face(&label, label_style, label_size)
             };
-            let value_w = (model.total_width - label_w).max(block_size * 4.0);
-            let cell_x = model.table_left + label_w;
+            // A long label gets a line of its own.
+            let own_line = label_w > model.total_width * 0.5;
+            let inset = if own_line { 0.0 } else { label_w };
+            let value_w = (model.total_width - inset).max(block_size * 4.0);
+            let cell_x = model.table_left + inset;
             let cell_lines = layout_cell(
                 row_text,
                 para,
@@ -3695,7 +3704,17 @@ fn layout_table_row_at(
                 continue;
             }
             if !label.is_empty() {
+                let mut label = label;
+                while measure.measure_face(&label, label_style, label_size) > model.total_width
+                    && label.chars().count() > 4
+                {
+                    let keep = label.chars().count() - 4;
+                    label = label.chars().take(keep).collect::<String>() + "…: ";
+                }
                 labels.push((vertical, label_w, label.into_boxed_str()));
+                if own_line {
+                    vertical += 1;
+                }
             }
             for (i, mut line) in cell_lines.into_iter().enumerate() {
                 line.first_line = i == 0;
@@ -4026,7 +4045,13 @@ pub fn paginate_rich(
                             .get(p_idx + 1)
                             .and_then(|p| p.table_row())
                             .is_some_and(|r| r.table_id == table_id);
-                        if model.stacked {
+                        // A row taller than a page is cut like a stacked one.
+                        let page_lines = ((frame.last_baseline - frame.first_baseline)
+                            / row_layout.line_height)
+                            .floor()
+                            .max(0.0) as u32
+                            + 1;
+                        if model.stacked || row_layout.line_count > page_lines {
                             let mut pending_row = Some(row_layout.clone());
                             while let Some(part) = pending_row.take() {
                                 if y > frame.last_baseline + 0.5 && !acc.is_empty() {
@@ -4062,10 +4087,11 @@ pub fn paginate_rich(
                                         .min(part.line_count.saturating_sub(1).max(1));
                                     let prefix = slice_table_row(&part, 0, take);
                                     let rest = slice_table_row(&part, take, part.line_count);
-                                    if !stacked_header_recorded
-                                        .get(&table_id)
-                                        .copied()
-                                        .unwrap_or(false)
+                                    if model.stacked
+                                        && !stacked_header_recorded
+                                            .get(&table_id)
+                                            .copied()
+                                            .unwrap_or(false)
                                     {
                                         if let Some(hp) = model.header_para {
                                             if let Some(h_text) = chapter.paragraphs.get(hp) {
@@ -4102,10 +4128,11 @@ pub fn paginate_rich(
                                     pending_row = Some(rest);
                                     continue;
                                 }
-                                if !stacked_header_recorded
-                                    .get(&table_id)
-                                    .copied()
-                                    .unwrap_or(false)
+                                if model.stacked
+                                    && !stacked_header_recorded
+                                        .get(&table_id)
+                                        .copied()
+                                        .unwrap_or(false)
                                 {
                                     if let Some(hp) = model.header_para {
                                         if let Some(h_text) = chapter.paragraphs.get(hp) {

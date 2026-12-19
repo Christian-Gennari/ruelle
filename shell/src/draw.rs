@@ -74,18 +74,21 @@ const HANKEN_REGULAR: &[u8] = include_bytes!("../fonts/HankenGrotesk-Regular.ttf
 const HANKEN_SEMIBOLD: &[u8] = include_bytes!("../fonts/HankenGrotesk-SemiBold.ttf");
 const CODE_MONO: &[u8] = include_bytes!("../fonts/CodeMono-Regular.ttf");
 
-/// Greek-capable fallbacks used only for glyphs the bundled Latin subsets do
-/// not cover. EB Garamond (OFL) matches the serif book faces; DejaVu Sans
-/// (Bitstream Vera licence) covers the sans labels. The primary typefaces are
+/// Fallbacks used only for glyphs the bundled Latin subsets do not cover. EB
+/// Garamond (OFL) gives the serif book faces Greek; DejaVu Sans (Bitstream
+/// Vera licence) covers the sans labels, and arrows, mathematics, check marks
+/// and Cyrillic for every face. The primary typefaces are
 /// unchanged for every glyph they contain.
 const GREEK_SERIF: &[u8] = include_bytes!("../fonts/GreekFallback-Serif.otf");
 const GREEK_SERIF_ITALIC: &[u8] = include_bytes!("../fonts/GreekFallback-SerifItalic.otf");
-const GREEK_SANS: &[u8] = include_bytes!("../fonts/GreekFallback-Sans.otf");
+const WIDE_SANS: &[u8] = include_bytes!("../fonts/Fallback-Sans.ttf");
 
 static GREEK_SERIF_FONT: OnceLock<FontArc> = OnceLock::new();
 static GREEK_SERIF_ITALIC_FONT: OnceLock<FontArc> = OnceLock::new();
-static GREEK_SANS_FONT: OnceLock<FontArc> = OnceLock::new();
-static FALLBACKS: OnceLock<Mutex<HashMap<usize, &'static FontArc>>> = OnceLock::new();
+static WIDE_SANS_FONT: OnceLock<FontArc> = OnceLock::new();
+/// Fallback faces of a primary face, in the order they are tried.
+type FallbackFaces = [Option<&'static FontArc>; 2];
+static FALLBACKS: OnceLock<Mutex<HashMap<usize, FallbackFaces>>> = OnceLock::new();
 
 fn static_font(
     slot: &'static OnceLock<FontArc>,
@@ -95,16 +98,17 @@ fn static_font(
     slot.get_or_init(|| embedded(bytes, name).expect("bundled fallback font is valid"))
 }
 
-fn fallback_for(font: &FontArc) -> Option<&'static FontArc> {
+fn fallback_for(font: &FontArc) -> FallbackFaces {
     let key = font.font_data().as_ptr() as usize;
-    let guard = FALLBACKS
+    FALLBACKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .ok()?;
-    guard.get(&key).copied()
+        .ok()
+        .and_then(|guard| guard.get(&key).copied())
+        .unwrap_or_default()
 }
 
-fn register_fallback(primary: &FontArc, fallback: &'static FontArc) {
+fn register_fallback(primary: &FontArc, fallback: FallbackFaces) {
     let key = primary.font_data().as_ptr() as usize;
     if let Ok(mut guard) = FALLBACKS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
         guard.insert(key, fallback);
@@ -138,14 +142,14 @@ impl FontPack {
             GREEK_SERIF_ITALIC,
             "Greek italic fallback",
         );
-        let greek_sans = static_font(&GREEK_SANS_FONT, GREEK_SANS, "Greek sans fallback");
-        register_fallback(&pack.serif, greek_serif);
-        register_fallback(&pack.serif_italic, greek_italic);
-        register_fallback(&pack.display, greek_serif);
-        register_fallback(&pack.sans, greek_sans);
+        let wide_sans = static_font(&WIDE_SANS_FONT, WIDE_SANS, "Wide sans fallback");
+        register_fallback(&pack.serif, [Some(greek_serif), Some(wide_sans)]);
+        register_fallback(&pack.serif_italic, [Some(greek_italic), Some(wide_sans)]);
+        register_fallback(&pack.display, [Some(greek_serif), Some(wide_sans)]);
+        register_fallback(&pack.sans, [Some(wide_sans), None]);
         // DejaVu Sans Regular is already as dark as Hanken Grotesk SemiBold.
-        register_fallback(&pack.sans_bold, greek_sans);
-        register_fallback(&pack.mono, greek_sans);
+        register_fallback(&pack.sans_bold, [Some(wide_sans), None]);
+        register_fallback(&pack.mono, [Some(wide_sans), None]);
         Ok(pack)
     }
 }
@@ -558,8 +562,16 @@ pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
 
 const MAX_METRIC_ENTRIES: usize = 16;
 const KERN_SLOTS: usize = 2048;
-/// Marks a glyph id that came from the fallback face rather than the primary.
-const FALLBACK_GLYPH_BIT: u16 = 0x8000;
+/// Mark a glyph id that came from a fallback face rather than the primary.
+const FALLBACK_GLYPH_BITS: [u16; 2] = [0x8000, 0x4000];
+
+/// The fallback face (if any) a marked glyph id belongs to, and its plain id.
+#[inline]
+fn split_glyph(id: GlyphId) -> (Option<usize>, GlyphId) {
+    let face = FALLBACK_GLYPH_BITS.iter().position(|bit| id.0 & bit != 0);
+    let raw = face.map_or(id.0, |i| id.0 & !FALLBACK_GLYPH_BITS[i]);
+    (face, GlyphId(raw))
+}
 
 struct SizeMetrics {
     advances: Vec<f32>,
@@ -616,8 +628,10 @@ thread_local! {
 
 type ScaledFallback = (&'static FontArc, ab_glyph::PxScaleFont<&'static FontArc>);
 
-fn scaled_fallback(font: &FontArc, size: f32) -> Option<ScaledFallback> {
-    fallback_for(font).map(|f| (f, f.as_scaled(PxScale::from(size))))
+type ScaledFallbacks = [Option<ScaledFallback>; 2];
+
+fn scaled_fallback(font: &FontArc, size: f32) -> ScaledFallbacks {
+    fallback_for(font).map(|face| face.map(|f| (f, f.as_scaled(PxScale::from(size)))))
 }
 
 fn with_measurer<R>(
@@ -648,17 +662,16 @@ struct TextMeasurer<'a, 'b> {
     font: &'a FontArc,
     scaled: ab_glyph::PxScaleFont<&'a FontArc>,
     metrics: &'b mut SizeMetrics,
-    fallback: Option<ScaledFallback>,
+    fallback: ScaledFallbacks,
 }
 
 impl<'a, 'b> TextMeasurer<'a, 'b> {
     /// The face that holds glyph `id`, and its id in that face.
     fn face_for(&self, id: GlyphId) -> (&'a FontArc, GlyphId) {
-        match &self.fallback {
-            Some((font, _)) if id.0 & FALLBACK_GLYPH_BIT != 0 => {
-                (font, GlyphId(id.0 & !FALLBACK_GLYPH_BIT))
-            }
-            _ => (self.font, id),
+        let (face, raw) = split_glyph(id);
+        match face.and_then(|i| self.fallback[i].as_ref()) {
+            Some((font, _)) => (font, raw),
+            None => (self.font, raw),
         }
     }
 
@@ -705,10 +718,12 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
         let primary = self.font.glyph_id(ch);
         let id = if primary.0 == 0 && ch != '\0' {
             self.fallback
-                .as_ref()
-                .map(|(font, _)| font.glyph_id(ch))
-                .filter(|id| id.0 != 0)
-                .map(|id| GlyphId(id.0 | FALLBACK_GLYPH_BIT))
+                .iter()
+                .zip(FALLBACK_GLYPH_BITS)
+                .find_map(|(face, bit)| {
+                    let id = face.as_ref()?.0.glyph_id(ch);
+                    (id.0 != 0).then_some(GlyphId(id.0 | bit))
+                })
                 .unwrap_or(primary)
         } else {
             primary
@@ -720,10 +735,8 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
     }
 
     fn h_advance(&mut self, id: GlyphId) -> f32 {
-        if id.0 & FALLBACK_GLYPH_BIT != 0 {
-            let raw = GlyphId(id.0 & !FALLBACK_GLYPH_BIT);
-            return self
-                .fallback
+        if let (Some(face), raw) = split_glyph(id) {
+            return self.fallback[face]
                 .as_ref()
                 .map_or(0.0, |(_, scaled)| scaled.h_advance(raw));
         }
@@ -740,18 +753,13 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
     }
 
     fn kern(&mut self, first: GlyphId, second: GlyphId) -> f32 {
-        let first_fb = first.0 & FALLBACK_GLYPH_BIT != 0;
-        let second_fb = second.0 & FALLBACK_GLYPH_BIT != 0;
-        if first_fb || second_fb {
-            if first_fb && second_fb {
-                if let Some((_, scaled)) = &self.fallback {
-                    return scaled.kern(
-                        GlyphId(first.0 & !FALLBACK_GLYPH_BIT),
-                        GlyphId(second.0 & !FALLBACK_GLYPH_BIT),
-                    );
-                }
-            }
-            return 0.0;
+        let (first_face, first_raw) = split_glyph(first);
+        let (second_face, second_raw) = split_glyph(second);
+        if first_face.is_some() || second_face.is_some() {
+            let shared = first_face.filter(|_| first_face == second_face);
+            return shared
+                .and_then(|i| self.fallback[i].as_ref())
+                .map_or(0.0, |(_, scaled)| scaled.kern(first_raw, second_raw));
         }
         let key = ((first.0 as u32) << 16) | second.0 as u32;
         if key == u32::MAX {
@@ -1371,7 +1379,6 @@ pub fn draw_tracked(
     let data = pixmap.data_mut();
 
     with_measurer(font, size, |measurer| {
-        let fallback_font = measurer.fallback.as_ref().map(|(f, _)| *f);
         let mut cursor_x = start_x;
         let mut prev = None;
         for ch in text.chars() {
@@ -1379,16 +1386,10 @@ pub fn draw_tracked(
             if let Some(p) = prev {
                 cursor_x += measurer.kern(p, gid) + tracking;
             }
-            let from_fallback = gid.0 & FALLBACK_GLYPH_BIT != 0;
-            let raw_gid = GlyphId(gid.0 & !FALLBACK_GLYPH_BIT);
+            let (face, raw_gid) = measurer.face_for(gid);
             let glyph =
                 raw_gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
-            let face = if from_fallback {
-                fallback_font
-            } else {
-                Some(font)
-            };
-            if let Some(outlined) = face.and_then(|f| f.outline_glyph(glyph)) {
+            if let Some(outlined) = face.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 let min_x = bounds.min.x as i32;
                 let min_y = bounds.min.y as i32;
@@ -2107,7 +2108,7 @@ pub fn draw_rich_line_with_images(
                 font,
                 scaled: font.as_scaled(PxScale::from(size)),
                 metrics,
-                fallback: None,
+                fallback: [None, None],
             };
             let gid = measurer.glyph_id('-');
             let glyph = gid.with_scale_and_position(
@@ -2832,7 +2833,7 @@ mod fallback_tests {
             &fonts.sans,
             &fonts.sans_bold,
         ] {
-            assert!(fallback_for(font).is_some(), "missing fallback face");
+            assert!(fallback_for(font)[0].is_some(), "missing fallback face");
         }
         let mut pixmap = Pixmap::new(400, 100).expect("pixmap");
         pixmap.fill(Color::WHITE);
@@ -2854,5 +2855,24 @@ mod fallback_tests {
             .count();
         assert!(ink_pixels > 500, "greek text drew {ink_pixels} ink pixels");
         assert!(measure_text(&fonts.serif, "Ελληνικά", 36.0) > 120.0);
+    }
+
+    #[test]
+    fn symbols_and_cyrillic_have_glyphs_in_every_face() {
+        let fonts = FontPack::load_default().expect("fonts");
+        for font in [
+            &fonts.serif,
+            &fonts.serif_italic,
+            &fonts.display,
+            &fonts.sans,
+            &fonts.sans_bold,
+            &fonts.mono,
+        ] {
+            with_measurer(font, 36.0, |m| {
+                for ch in "←↩→⇒✓✗∑≈∞⅓⅔☐■Жюṣ".chars() {
+                    assert_ne!(m.glyph_id(ch).0, 0, "no glyph for {ch}");
+                }
+            });
+        }
     }
 }

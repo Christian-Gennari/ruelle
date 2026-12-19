@@ -353,7 +353,17 @@ struct RowBuild {
     row_index: u32,
     header: bool,
     cells: Vec<TableCell>,
+    /// The row holds more than cells can show (long text, big pictures, a
+    /// nested table): its text flows as ordinary paragraphs.
+    broken: bool,
 }
+
+/// Characters after which a paragraph inside a cell starts a paragraph of its
+/// own. Some books put whole chapters in one layout table cell.
+const CELL_TEXT_LIMIT: u32 = 600;
+
+/// Tallest picture (in book pixels) that a table cell shows with its text.
+const CELL_IMAGE_HEIGHT: u32 = 36;
 
 fn parse_span(raw: Option<&str>, max: u16) -> u16 {
     raw.and_then(|s| s.trim().parse::<u32>().ok())
@@ -447,7 +457,48 @@ impl<'a> ParserState<'a> {
         }
     }
 
+    /// Keep a paragraph boundary inside a table cell as a line break, so the
+    /// row stays one paragraph. False when the text must be flushed.
+    fn break_line_in_cell(&mut self) -> bool {
+        let Some(&(row_idx, cell_idx)) = self.open_cells.last() else {
+            return false;
+        };
+        let Some(row) = self.row_captures.get(row_idx).filter(|r| !r.broken) else {
+            return false;
+        };
+        if row_idx + 1 != self.row_captures.len() {
+            return false;
+        }
+        let Some(start) = row.cells.get(cell_idx).map(|c| c.start_char) else {
+            return false;
+        };
+        let at = self.builder.char_count;
+        if at.saturating_sub(start) > CELL_TEXT_LIMIT {
+            return false;
+        }
+        if at > start {
+            if self.builder.forced_breaks.last() != Some(&at) {
+                self.builder.forced_breaks.push(at);
+            }
+            self.builder.pending_space = true;
+            self.builder.pending_space_nbsp = false;
+        }
+        true
+    }
+
+    /// Text of an unfinished row leaves the builder: cell offsets no longer
+    /// match, so the rest of the row flows as ordinary paragraphs.
+    fn break_open_rows(&mut self) {
+        for row in &mut self.row_captures {
+            row.broken = true;
+            row.cells.clear();
+        }
+    }
+
     fn flush_current(&mut self, tight_after: bool) {
+        if !self.builder.plain.is_empty() || !self.builder.inline_images.is_empty() {
+            self.break_open_rows();
+        }
         let builder = self.builder.take_extra();
         let row_meta = self.pending_row.take();
         if builder.plain.is_empty() {
@@ -528,7 +579,8 @@ impl<'a> ParserState<'a> {
                         block.kind = BlockKind::Pre;
                         block.align = Align::Left;
                         block.flags |= BLOCK_CODE;
-                        block.font_scale = 1.0;
+                        block.font_scale = 0.745;
+                        block.space_after_em = 0.90;
                         kind_set = true;
                     }
                     BlockKind::Caption => {
@@ -847,6 +899,9 @@ impl<'a> ParserState<'a> {
         let Some((href, w, h)) = self.resolve_image(src, attrs) else {
             return;
         };
+        if h > CELL_IMAGE_HEIGHT {
+            self.break_open_rows();
+        }
         let alt = attrs.alt.clone().unwrap_or_default();
         self.builder.flush_pending_space();
         let at_char = self.builder.char_count;
@@ -907,6 +962,7 @@ impl<'a> ParserState<'a> {
                     | "table"
                     | "tr"
             )
+            && !(matches!(tag, "p" | "div" | "center") && self.break_line_in_cell())
         {
             self.flush_current(false);
         }
@@ -982,6 +1038,7 @@ impl<'a> ParserState<'a> {
                     row_index,
                     header: false,
                     cells: Vec::new(),
+                    broken: false,
                 });
                 self.push_context(tag, mods, None, None);
             }
@@ -1007,7 +1064,9 @@ impl<'a> ParserState<'a> {
                 };
                 if let Some(row) = self.row_captures.last_mut() {
                     let cell_idx = row.cells.len();
-                    row.cells.push(cell);
+                    if !row.broken {
+                        row.cells.push(cell);
+                    }
                     let row_idx = self.row_captures.len() - 1;
                     self.open_cells.push((row_idx, cell_idx));
                 }
@@ -1066,6 +1125,7 @@ impl<'a> ParserState<'a> {
                 }
                 self.pop_context(tag);
             }
+            "p" if self.break_line_in_cell() => self.pop_context(tag),
             "p" | "blockquote" | "li" | "pre" | "h4" | "h5" | "h6" | "figcaption" => {
                 self.flush_current(false);
                 self.pop_context(tag);
@@ -1074,11 +1134,12 @@ impl<'a> ParserState<'a> {
                 }
             }
             "dt" => {
-                if self.builder.plain.is_empty() && !self.builder.inline_images.is_empty() {
-                    let mut imgs = std::mem::take(&mut self.builder.inline_images);
-                    if let Some(img) = imgs.drain(..).next() {
-                        self.pending_dt_icon = Some(img);
-                    }
+                let images = &mut self.builder.inline_images;
+                if self.builder.plain.is_empty()
+                    && images.len() == 1
+                    && images[0].height <= CELL_IMAGE_HEIGHT
+                {
+                    self.pending_dt_icon = images.pop();
                     self.builder = Builder::default();
                 } else {
                     self.flush_current(false);
@@ -1096,6 +1157,7 @@ impl<'a> ParserState<'a> {
                     row_index: 0,
                     header: false,
                     cells: Vec::new(),
+                    broken: false,
                 }));
                 self.flush_current(false);
                 self.pending_row = previous;
@@ -1119,6 +1181,7 @@ impl<'a> ParserState<'a> {
                 self.pop_context(tag);
                 self.table_ids.pop();
             }
+            "div" | "center" if self.break_line_in_cell() => self.pop_context(tag),
             "div" | "section" | "article" | "aside" | "center" => {
                 self.flush_current(false);
                 self.pop_context(tag);
@@ -1267,7 +1330,9 @@ pub fn parse_chapter(
                             state.in_body = true;
                         }
                     } else if tag == "br" {
-                        state.flush_current(true);
+                        if !state.break_line_in_cell() {
+                            state.flush_current(true);
+                        }
                     } else if tag == "hr" {
                         state.pending_before.push(Decoration::SectionBreak);
                     } else if tag == "img" {
@@ -1346,7 +1411,9 @@ pub fn parse_chapter(
                     let mut name_buf = [0u8; 16];
                     let tag = lower_tag_into(raw_name, &mut name_buf);
                     if tag == "br" {
-                        state.flush_current(true);
+                        if !state.break_line_in_cell() {
+                            state.flush_current(true);
+                        }
                     } else if tag == "hr" {
                         state.pending_before.push(Decoration::SectionBreak);
                     } else if tag == "img" && state.in_body {
