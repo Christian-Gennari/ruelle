@@ -1399,7 +1399,13 @@ impl AppState {
     }
 
     pub fn repaginate_all(&mut self) {
+        let has_measure = self.line_measure.is_some();
         for i in 0..self.books.len() {
+            // Unloaded downloaded books paginate when opened; there is no
+            // reader page to reflow in a placeholder.
+            if has_measure && !self.books[i].loaded && self.books[i].file_path.is_some() {
+                continue;
+            }
             self.repaginate_book(i);
         }
     }
