@@ -2579,16 +2579,17 @@ impl AppState {
                         }
                         let denom = book.total_pages.saturating_sub(1).max(1);
                         book.percent = ((page_idx * 100) / denom).min(100) as u8;
-                        // Page 0 that already lands on the same page needs no
-                        // synchronous database write during open; other old
-                        // positions are rewritten once in the new format.
-                        if saved.page_index != 0 || page_idx != saved.page_index {
+                        // Rewrite legacy paragraph-only locators once in the
+                        // new format even when they still land on page 0: the
+                        // page count or locator can change under a new page
+                        // frame, and saved progress must match the live page.
+                        let page_locator = page.as_ref().map(|p| p.locator.clone());
+                        let layout_changed = saved.total_pages != self.books[idx].total_pages
+                            || page_locator.as_deref() != Some(saved.locator.as_str());
+                        if saved.page_index != 0 || page_idx != saved.page_index || layout_changed {
                             let _ = self.store.save_progress(&StoredProgress {
                                 book_id: self.books[idx].id.clone(),
-                                locator: page
-                                    .as_ref()
-                                    .map(|p| p.locator.clone())
-                                    .unwrap_or_else(|| saved.locator.clone()),
+                                locator: page_locator.unwrap_or_else(|| saved.locator.clone()),
                                 chapter_index: page
                                     .as_ref()
                                     .map(|p| p.chapter_index)
