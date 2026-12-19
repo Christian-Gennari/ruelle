@@ -12,7 +12,8 @@ pub use draw::{draw_ruelle_mark, FontPack};
 
 use ruelle_core::reader::Typeface;
 use ruelle_core::{
-    AppState, DisplayTab, LibraryFilter, LibrarySort, NotesFilter, Screen, WifiEditField,
+    AppState, DisplayTab, LibraryFilter, LibrarySort, NotesFilter, Screen, SettingsTab,
+    WifiEditField,
 };
 use ruelle_platform::{Display, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
@@ -83,6 +84,7 @@ pub enum Action {
     SetNightMode(bool),
     ToggleNightMode,
     SetDisplayTab(DisplayTab),
+    SetSettingsTab(SettingsTab),
     SetFontSizeStop(usize),
     SetLineHeightStop(usize),
     SetMarginStop(usize),
@@ -134,6 +136,7 @@ pub enum Action {
     DismissStatusBanner,
     ArmRevertToNickel,
     ConfirmRevertToNickel,
+    CancelRevertToNickel,
     RunSyncNow,
     CancelSync,
     OpenStorage,
@@ -1123,16 +1126,18 @@ impl Shell {
             SliderKind::Brightness => {
                 let next = value.round().clamp(0.0, 100.0) as u8;
                 if self.state.frontlight_percent != next {
-                    self.state.frontlight_percent = next;
+                    self.state.set_frontlight_percent(next);
                     self.push_frontlight_signal();
                 }
+                self.state.save_light();
             }
             SliderKind::Warmth => {
                 let next = value.round().clamp(0.0, 100.0) as u8;
                 if self.state.warmth_percent != next {
-                    self.state.warmth_percent = next;
+                    self.state.set_warmth_percent(next);
                     self.push_frontlight_signal();
                 }
+                self.state.save_light();
             }
         }
         self.slider_draft = None;
@@ -1685,6 +1690,13 @@ impl Shell {
                 self.active_slider = None;
                 self.render(display, RefreshMode::Partial);
             }
+            Action::SetSettingsTab(tab) => {
+                self.state.set_settings_tab(tab);
+                self.state.revert_confirmation_armed = false;
+                self.slider_draft = None;
+                self.active_slider = None;
+                self.render(display, RefreshMode::Partial);
+            }
             Action::FontLarger => {
                 self.adjust_typography(display, |t| t.increase_font());
                 self.slider_draft = None;
@@ -1732,7 +1744,7 @@ impl Shell {
             Action::SetBrightness(percent) => {
                 let next = percent.min(100);
                 if self.state.frontlight_percent != next {
-                    self.state.frontlight_percent = next;
+                    self.state.set_frontlight_percent(next);
                     self.push_frontlight_signal();
                     self.render_typing(display);
                 }
@@ -1740,7 +1752,7 @@ impl Shell {
             Action::SetWarmth(percent) => {
                 let next = percent.min(100);
                 if self.state.warmth_percent != next {
-                    self.state.warmth_percent = next;
+                    self.state.set_warmth_percent(next);
                     self.push_frontlight_signal();
                     self.render_typing(display);
                 }
@@ -2052,13 +2064,13 @@ impl Shell {
             Action::FrontlightDelta(delta) => {
                 let next =
                     (self.state.frontlight_percent as i16 + delta as i16).clamp(0, 100) as u8;
-                self.state.frontlight_percent = next;
+                self.state.set_frontlight_percent(next);
                 self.push_frontlight_signal();
                 self.render_typing(display);
             }
             Action::WarmthDelta(delta) => {
                 let next = (self.state.warmth_percent as i16 + delta as i16).clamp(0, 100) as u8;
-                self.state.warmth_percent = next;
+                self.state.set_warmth_percent(next);
                 self.push_frontlight_signal();
                 self.render_typing(display);
             }
@@ -2149,7 +2161,13 @@ impl Shell {
                     .push(ShellSignal::RequestRevertToNickel);
                 self.render(display, RefreshMode::Full);
             }
+            Action::CancelRevertToNickel => {
+                self.state.revert_confirmation_armed = false;
+                self.render(display, RefreshMode::Partial);
+            }
             Action::RunSyncNow => {
+                self.state.clear_status();
+                self.state.screen = Screen::Sync;
                 if !self.state.sync_in_progress {
                     self.state.begin_sync();
                     self.pending_signals.push(ShellSignal::RequestSync {
@@ -4927,6 +4945,7 @@ mod tests {
         let mut shell = Shell::new(AppState::sample(), fonts);
         let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
         shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Device), &mut display);
         let tap = |shell: &Shell, action: Action| {
             let r = shell
                 .hit_zones
@@ -4958,5 +4977,354 @@ mod tests {
                 version: "0.3.3".into()
             }]
         );
+    }
+
+    #[test]
+    fn settings_tabs_remember_last_used_and_persist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let state = AppState::open(&db, 1072, 1448).expect("open");
+        assert_eq!(state.settings_tab, SettingsTab::Display);
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        assert_eq!(shell.state.settings_tab, SettingsTab::Display);
+
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Books), &mut display);
+        assert_eq!(shell.state.settings_tab, SettingsTab::Books);
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Sync), &mut display);
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.settings_tab, SettingsTab::Sync);
+        let mut reopened_shell = Shell::new(reopened, fonts_for());
+        reopened_shell.apply_action(Action::OpenSettings, &mut display);
+        assert_eq!(reopened_shell.state.settings_tab, SettingsTab::Sync);
+        assert!(reopened_shell
+            .hit_center(&Action::ToggleAutoSyncProgress)
+            .is_some());
+    }
+
+    #[test]
+    fn settings_every_old_control_is_reachable_across_tabs() {
+        let mut shell = Shell::new(AppState::sample(), fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        let has_hit =
+            |shell: &Shell, action: Action| shell.hit_zones.iter().any(|z| z.action == action);
+        let has_slider =
+            |shell: &Shell, kind: SliderKind| shell.slider_zones.iter().any(|z| z.kind == kind);
+
+        // Display tab.
+        for action in [
+            Action::FrontlightDelta(-10),
+            Action::FrontlightDelta(10),
+            Action::WarmthDelta(-10),
+            Action::WarmthDelta(10),
+            Action::SetNightMode(false),
+            Action::SetNightMode(true),
+            Action::ToggleNightMode,
+            Action::SetFullRefreshInterval(1),
+            Action::SetFullRefreshInterval(6),
+            Action::SetFullRefreshInterval(12),
+            Action::SetFullRefreshInterval(0),
+            Action::CycleFullRefreshInterval,
+            Action::ToggleSleepScreenMode,
+        ] {
+            assert!(has_hit(&shell, action.clone()), "missing {action:?}");
+        }
+        assert!(has_slider(&shell, SliderKind::Brightness));
+        assert!(has_slider(&shell, SliderKind::Warmth));
+
+        // Sync tab.
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Sync), &mut display);
+        for action in [
+            Action::OpenPair,
+            Action::ToggleAutoSyncProgress,
+            Action::OpenWifi,
+            Action::RunSyncNow,
+        ] {
+            assert!(has_hit(&shell, action.clone()), "missing {action:?}");
+        }
+
+        // Books tab.
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Books), &mut display);
+        for action in [
+            Action::OpenStorage,
+            Action::ToggleDownloadPolicy,
+            Action::ConnectUsb,
+            Action::ExportMarkdown,
+        ] {
+            assert!(has_hit(&shell, action.clone()), "missing {action:?}");
+        }
+
+        // Device tab.
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Device), &mut display);
+        assert!(has_hit(&shell, Action::CheckForUpdate));
+        assert!(has_hit(&shell, Action::ArmRevertToNickel));
+        shell.state.update_state = ruelle_core::UpdateState::Available {
+            version: "0.3.3".into(),
+            size_bytes: 9_400_000,
+        };
+        shell.render(&mut display, RefreshMode::Full);
+        assert!(has_hit(&shell, Action::InstallUpdate));
+        shell.state.update_state = ruelle_core::UpdateState::Installing {
+            version: "0.3.3".into(),
+        };
+        shell.render(&mut display, RefreshMode::Full);
+        assert!(has_hit(&shell, Action::CheckForUpdate) == false);
+        shell.state.update_state = ruelle_core::UpdateState::Idle;
+        shell.apply_action(Action::ArmRevertToNickel, &mut display);
+        assert!(has_hit(&shell, Action::ConfirmRevertToNickel));
+    }
+
+    #[test]
+    fn settings_sliders_change_and_save_the_light() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let state = AppState::open(&db, 1072, 1448).expect("open");
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+
+        let brightness = shell
+            .slider_zones
+            .iter()
+            .copied()
+            .find(|z| z.kind == SliderKind::Brightness)
+            .expect("brightness slider in Settings");
+        let y = (brightness.row.y + brightness.row.height / 2) as i32;
+        let target = brightness.track_x + brightness.track_w * 0.70;
+        shell.take_signals();
+        shell.handle_input(
+            InputEvent::TouchDown {
+                x: brightness.track_x as i32,
+                y,
+            },
+            &mut display,
+        );
+        shell.handle_input(
+            InputEvent::TouchMove {
+                x: target as i32,
+                y,
+            },
+            &mut display,
+        );
+        shell.handle_input(
+            InputEvent::TouchUp {
+                x: target as i32,
+                y,
+            },
+            &mut display,
+        );
+        assert!((shell.state.frontlight_percent as i32 - 70).abs() <= 1);
+        assert!(shell.take_signals().iter().any(|s| matches!(
+            s,
+            ShellSignal::FrontlightChanged {
+                brightness: 0..=75,
+                ..
+            }
+        )));
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert!((reopened.frontlight_percent as i32 - 70).abs() <= 1);
+
+        let warmth = shell
+            .slider_zones
+            .iter()
+            .copied()
+            .find(|z| z.kind == SliderKind::Warmth)
+            .expect("warmth slider in Settings");
+        let y = (warmth.row.y + warmth.row.height / 2) as i32;
+        let target = warmth.track_x + warmth.track_w * 0.20;
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: target as i32,
+                y,
+            },
+            &mut display
+        ));
+        assert!((shell.state.warmth_percent as i32 - 20).abs() <= 1);
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert!((reopened.warmth_percent as i32 - 20).abs() <= 1);
+
+        // The minus and plus ends still step the light.
+        let before = shell.state.frontlight_percent;
+        let (px, py) = shell
+            .hit_center(&Action::FrontlightDelta(10))
+            .expect("brightness plus");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: px, y: py }, &mut display));
+        assert!(shell.state.frontlight_percent > before);
+
+        // A panel without a warmth channel leaves the warmth row out.
+        display.spec.has_warmth = false;
+        shell.render(&mut display, RefreshMode::Full);
+        assert!(shell
+            .slider_zones
+            .iter()
+            .any(|z| z.kind == SliderKind::Brightness));
+        assert!(!shell
+            .slider_zones
+            .iter()
+            .any(|z| z.kind == SliderKind::Warmth));
+        assert!(!shell
+            .hit_zones
+            .iter()
+            .any(|z| matches!(z.action, Action::WarmthDelta(_))));
+    }
+
+    #[test]
+    fn settings_switch_toggles_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let state = AppState::open(&db, 1072, 1448).expect("open");
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Sync), &mut display);
+        assert!(shell.state.auto_sync_progress);
+        let (x, y) = shell
+            .hit_center(&Action::ToggleAutoSyncProgress)
+            .expect("switch target");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert!(!shell.state.auto_sync_progress);
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert!(!reopened.auto_sync_progress);
+
+        let (x, y) = shell
+            .hit_center(&Action::ToggleAutoSyncProgress)
+            .expect("switch target after toggle");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert!(shell.state.auto_sync_progress);
+    }
+
+    #[test]
+    fn settings_nickel_confirmation_cannot_be_double_tapped() {
+        let mut shell = Shell::new(AppState::sample(), fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Device), &mut display);
+        let (ox, oy) = shell
+            .hit_center(&Action::ArmRevertToNickel)
+            .expect("return to Nickel button");
+        let arm_rect = shell
+            .hit_zones
+            .iter()
+            .find(|z| z.action == Action::ArmRevertToNickel)
+            .expect("arm target")
+            .rect;
+        shell.take_signals();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: ox, y: oy }, &mut display));
+        assert!(shell.state.revert_confirmation_armed);
+        assert!(!shell
+            .take_signals()
+            .contains(&ShellSignal::RequestRevertToNickel));
+
+        let (cx, cy) = shell
+            .hit_center(&Action::ConfirmRevertToNickel)
+            .expect("confirm button on second step");
+        let confirm_rect = shell
+            .hit_zones
+            .iter()
+            .find(|z| z.action == Action::ConfirmRevertToNickel)
+            .expect("confirm target")
+            .rect;
+        assert_ne!(confirm_rect.y, arm_rect.y);
+        assert!(
+            !(cx >= arm_rect.x as i32
+                && cx < (arm_rect.x + arm_rect.width) as i32
+                && cy >= arm_rect.y as i32
+                && cy < (arm_rect.y + arm_rect.height) as i32)
+        );
+        assert!(!shell.handle_input(InputEvent::TouchUp { x: ox, y: oy }, &mut display));
+        assert!(shell.state.revert_confirmation_armed);
+        assert!(!shell
+            .take_signals()
+            .contains(&ShellSignal::RequestRevertToNickel));
+
+        let (cx, cy) = shell.hit_center(&Action::ConfirmRevertToNickel).unwrap();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: cx, y: cy }, &mut display));
+        assert!(shell
+            .take_signals()
+            .contains(&ShellSignal::RequestRevertToNickel));
+    }
+
+    #[test]
+    fn settings_tabs_have_separate_targets_at_least_tap_high() {
+        let overlap = |a: Rect, b: Rect| {
+            a.x < b.x + b.width
+                && b.x < a.x + a.width
+                && a.y < b.y + b.height
+                && b.y < a.y + a.height
+        };
+        for profile in [DeviceProfile::ClaraBw, DeviceProfile::LibraColour] {
+            for warmth in [true, false] {
+                let mut shell = Shell::new(AppState::sample(), fonts_for());
+                let mut display = TestDisplay::new(profile);
+                display.spec.has_warmth = warmth;
+                shell.apply_action(Action::OpenSettings, &mut display);
+                let m = Metrics::for_dpi(display.spec.dpi);
+                for tab in [
+                    SettingsTab::Display,
+                    SettingsTab::Sync,
+                    SettingsTab::Books,
+                    SettingsTab::Device,
+                ] {
+                    shell.apply_action(Action::SetSettingsTab(tab), &mut display);
+                    let zones = &shell.hit_zones;
+                    for (i, zone) in zones.iter().enumerate() {
+                        assert!(
+                            zone.rect.height as f32 >= m.px(TAP_H) - 1.0,
+                            "{profile:?} {tab:?} {:?} height {} < TAP_H",
+                            zone.action,
+                            zone.rect.height
+                        );
+                        if !matches!(zone.action, Action::SetSettingsTab(_)) {
+                            assert!(
+                                zone.rect.width as f32 >= m.px(TAP_H) - 1.0,
+                                "{profile:?} {tab:?} {:?} width {} < TAP_H",
+                                zone.action,
+                                zone.rect.width
+                            );
+                        }
+                        for other in &zones[i + 1..] {
+                            assert!(
+                                !overlap(zone.rect, other.rect),
+                                "{profile:?} {tab:?} {:?} overlaps {:?}: {:?} vs {:?}",
+                                zone.action,
+                                other.action,
+                                zone.rect,
+                                other.rect
+                            );
+                        }
+                        for slider in &shell.slider_zones {
+                            assert!(
+                                !overlap(slider.touch, zone.rect),
+                                "{profile:?} {tab:?} slider {:?} overlaps {:?}",
+                                slider.kind,
+                                zone.action
+                            );
+                        }
+                    }
+                    for (i, slider) in shell.slider_zones.iter().enumerate() {
+                        assert!(slider.touch.height as f32 >= m.px(TAP_H) - 1.0);
+                        assert!(slider.touch.width as f32 >= m.px(TAP_H) - 1.0);
+                        for other in &shell.slider_zones[i + 1..] {
+                            assert!(!overlap(slider.touch, other.touch));
+                        }
+                    }
+                }
+                // The armed Nickel step adds buttons above the first one.
+                shell.apply_action(Action::SetSettingsTab(SettingsTab::Device), &mut display);
+                shell.apply_action(Action::ArmRevertToNickel, &mut display);
+                for (i, zone) in shell.hit_zones.iter().enumerate() {
+                    for other in &shell.hit_zones[i + 1..] {
+                        assert!(
+                            !overlap(zone.rect, other.rect),
+                            "{profile:?} armed {:?} overlaps {:?}",
+                            zone.action,
+                            other.action
+                        );
+                    }
+                }
+            }
+        }
     }
 }

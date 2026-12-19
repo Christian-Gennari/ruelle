@@ -9,8 +9,8 @@
 
 use crate::draw::{
     draw_chevron, draw_dotted_hline, draw_hline, draw_ruelle_glyph, draw_search_icon, draw_text,
-    draw_text_centered, draw_tracked, fill_circle, fill_rect, ink, measure_text, measure_tracked,
-    stroke_circle, stroke_rect, stroke_rect_dashed, truncate_to_width,
+    draw_text_centered, draw_tracked, fill_circle, fill_rect, fill_rounded_rect, ink, measure_text,
+    measure_tracked, stroke_circle, stroke_rect, stroke_rect_dashed, truncate_to_width,
 };
 use crate::{Action, Metrics, Shell};
 use ab_glyph::FontArc;
@@ -522,33 +522,6 @@ impl Shell {
         b
     }
 
-    /// Small-caps section label with an optional italic numeral before it.
-    pub(crate) fn section_label(
-        &self,
-        pixmap: &mut Pixmap,
-        m: Metrics,
-        x: f32,
-        baseline: f32,
-        numeral: Option<&str>,
-        label: &str,
-    ) {
-        let mut lx = x;
-        if let Some(n) = numeral {
-            draw_text(
-                pixmap,
-                &self.fonts.serif_italic,
-                n,
-                m.sp(28.0),
-                x,
-                baseline,
-                ink::faint(),
-            );
-            lx = x + m.px(48.0);
-        }
-        self.caps(pixmap, label, m.sp(20.0), lx, baseline, ink::ink());
-    }
-
-    /// Contents-style row: label, dotted leader, value. Returns the y below.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn leader_row(
         &mut self,
@@ -691,6 +664,39 @@ impl Shell {
         label: &str,
         action: Option<Action>,
     ) {
+        self.button_secondary_inner(pixmap, m, x, y, w, h, label, action, None);
+    }
+
+    /// Outlined button with a small drawn icon beside its label.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn button_secondary_icon(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        icon: ButtonIcon,
+        action: Option<Action>,
+    ) {
+        self.button_secondary_inner(pixmap, m, x, y, w, h, label, action, Some(icon));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button_secondary_inner(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        action: Option<Action>,
+        icon: Option<ButtonIcon>,
+    ) {
         let enabled = action.is_some();
         fill_rect(pixmap, x, y, w, h, ink::paper());
         stroke_rect(
@@ -703,19 +709,81 @@ impl Shell {
             m.px(2.0),
         );
         let size = m.sp(28.0);
-        let t = truncate_to_width(&self.fonts.sans_bold, label, size, w - m.px(24.0));
-        draw_text_centered(
-            pixmap,
-            &self.fonts.sans_bold,
-            &t,
-            size,
-            x + w / 2.0,
-            y + h / 2.0 + size * 0.36,
-            if enabled { ink::ink() } else { ink::faint() },
-        );
+        let color = if enabled { ink::ink() } else { ink::faint() };
+        if let Some(icon) = icon {
+            let icon_w = m.px(36.0);
+            let gap = m.px(14.0);
+            let max_text = (w - m.px(24.0) - icon_w - gap).max(m.px(40.0));
+            let t = truncate_to_width(&self.fonts.sans_bold, label, size, max_text);
+            let tw = measure_text(&self.fonts.sans_bold, &t, size);
+            let start = x + (w - (icon_w + gap + tw)) / 2.0;
+            let cy = y + h / 2.0;
+            draw_button_icon(pixmap, m, icon, start, cy, icon_w, color);
+            draw_text(
+                pixmap,
+                &self.fonts.sans_bold,
+                &t,
+                size,
+                start + icon_w + gap,
+                cy + size * 0.36,
+                color,
+            );
+        } else {
+            let t = truncate_to_width(&self.fonts.sans_bold, label, size, w - m.px(24.0));
+            draw_text_centered(
+                pixmap,
+                &self.fonts.sans_bold,
+                &t,
+                size,
+                x + w / 2.0,
+                y + h / 2.0 + size * 0.36,
+                color,
+            );
+        }
         if let Some(a) = action {
             self.register_hit(x, y, w, h, a);
         }
+    }
+
+    /// Drawn on/off switch: an outlined pill with a knob on the left when
+    /// off, or a filled ink pill with a paper knob on the right when on.
+    /// Registers a touch target at least `TAP_H` in both directions.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn switch(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        on: bool,
+        action: Action,
+    ) {
+        let radius = h / 2.0;
+        if on {
+            fill_rounded_rect(pixmap, x, y, w, h, radius, ink::ink());
+            let kr = (h / 2.0 - m.px(5.0)).max(m.px(4.0));
+            fill_circle(pixmap, x + w - h / 2.0, y + h / 2.0, kr, ink::paper());
+        } else {
+            let border = m.px(3.0);
+            fill_rounded_rect(pixmap, x, y, w, h, radius, ink::ink());
+            fill_rounded_rect(
+                pixmap,
+                x + border,
+                y + border,
+                w - border * 2.0,
+                h - border * 2.0,
+                radius - border,
+                ink::paper(),
+            );
+            let kr = (h / 2.0 - m.px(8.0)).max(m.px(4.0));
+            fill_circle(pixmap, x + h / 2.0, y + h / 2.0, kr, ink::ink());
+        }
+        let pad_x = m.px(16.0);
+        let hit_w = (w + pad_x * 2.0).max(m.px(TAP_H));
+        let hit_h = m.px(TAP_H).max(h);
+        self.register_hit(x - pad_x, y + (h - hit_h) / 2.0, hit_w, hit_h, action);
     }
 
     /// Underlined small sans link (hit area is registered by the caller).
@@ -820,58 +888,6 @@ impl Shell {
             .map(|k| self.caps_width(k, m.sp(16.0)) + m.px(16.0))
             .unwrap_or(0.0);
         m.px(48.0) + lw + kw
-    }
-
-    /// Square −/+ stepper with a value and small-caps caption between.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn stepper(
-        &mut self,
-        pixmap: &mut Pixmap,
-        m: Metrics,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        value: &str,
-        caption: &str,
-        minus: Action,
-        plus: Action,
-    ) {
-        let b = h;
-        for (bx, sign, action) in [(x, "−", minus), (x + w - b, "+", plus)] {
-            stroke_rect(pixmap, bx, y, b, b, ink::ink(), m.px(2.0));
-            let s = m.sp(40.0);
-            draw_text_centered(
-                pixmap,
-                &self.fonts.serif,
-                sign,
-                s,
-                bx + b / 2.0,
-                y + b / 2.0 + s * 0.3,
-                ink::ink(),
-            );
-            self.register_hit(bx, y, b, b, action);
-        }
-        let vs = m.sp(36.0);
-        draw_text_centered(
-            pixmap,
-            &self.fonts.serif,
-            value,
-            vs,
-            x + w / 2.0,
-            y + b * 0.52,
-            ink::ink(),
-        );
-        let cs = m.sp(16.0);
-        let cw = self.caps_width(caption, cs);
-        self.caps(
-            pixmap,
-            caption,
-            cs,
-            x + w / 2.0 - cw / 2.0,
-            y + b * 0.52 + m.px(30.0),
-            ink::muted(),
-        );
     }
 
     /// Page indicator with chevrons for e-ink pagination.
@@ -987,6 +1003,111 @@ impl Shell {
     }
 }
 
+/// Small icon centred vertically on `cy` starting at `x`.
+fn draw_button_icon(
+    pixmap: &mut Pixmap,
+    m: Metrics,
+    icon: ButtonIcon,
+    x: f32,
+    cy: f32,
+    w: f32,
+    color: Color,
+) {
+    match icon {
+        ButtonIcon::PageArrow => {
+            let page_w = m.px(17.0);
+            let page_h = m.px(24.0);
+            let py = cy - page_h / 2.0;
+            stroke_rect(pixmap, x, py, page_w, page_h, color, m.px(2.2));
+            let line_w = m.px(8.0);
+            for i in 0..2 {
+                fill_rect(
+                    pixmap,
+                    x + m.px(4.0),
+                    py + m.px(7.0) + i as f32 * m.px(5.0),
+                    line_w,
+                    m.px(2.0).max(1.0),
+                    color,
+                );
+            }
+            let head_size = m.px(11.0);
+            let tip = x + w;
+            let head_cx = tip - head_size * 0.3;
+            let arrow_start = x + page_w + m.px(4.0);
+            let arrow_end = head_cx - m.px(1.0);
+            fill_rect(
+                pixmap,
+                arrow_start,
+                cy - m.px(1.3),
+                (arrow_end - arrow_start).max(m.px(4.0)),
+                m.px(2.6),
+                color,
+            );
+            draw_chevron(pixmap, head_cx, cy, head_size, false, color, m.px(2.6));
+        }
+        ButtonIcon::Cable => {
+            // A curved lead with a small plug at each end.
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + m.px(4.0), cy + m.px(7.0));
+            pb.cubic_to(
+                x + m.px(14.0),
+                cy + m.px(7.0),
+                x + m.px(8.0),
+                cy - m.px(7.0),
+                x + m.px(18.0),
+                cy - m.px(7.0),
+            );
+            pb.line_to(x + w - m.px(11.0), cy - m.px(7.0));
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(color);
+                paint.anti_alias = true;
+                let stroke = tiny_skia::Stroke {
+                    width: m.px(2.6),
+                    line_cap: tiny_skia::LineCap::Round,
+                    line_join: tiny_skia::LineJoin::Round,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+            fill_rounded_rect(
+                pixmap,
+                x,
+                cy + m.px(2.0),
+                m.px(10.0),
+                m.px(10.0),
+                m.px(2.0),
+                color,
+            );
+            fill_rounded_rect(
+                pixmap,
+                x + w - m.px(11.0),
+                cy - m.px(12.0),
+                m.px(11.0),
+                m.px(12.0),
+                m.px(2.0),
+                color,
+            );
+            fill_rect(
+                pixmap,
+                x + w - m.px(8.0),
+                cy - m.px(15.0),
+                m.px(2.0),
+                m.px(3.0),
+                color,
+            );
+            fill_rect(
+                pixmap,
+                x + w - m.px(4.0),
+                cy - m.px(15.0),
+                m.px(2.0),
+                m.px(3.0),
+                color,
+            );
+        }
+    }
+}
+
 /// Eight-tooth settings gear.
 pub(crate) fn draw_gear(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
     let teeth = 8;
@@ -1022,6 +1143,13 @@ pub(crate) fn draw_gear(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
 
 /// One of five bookcloth cover styles, picked from the title so a book keeps
 /// its look. Used when a book has no cover image.
+/// Small drawn icon shown inside a secondary button.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ButtonIcon {
+    Cable,
+    PageArrow,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CoverStyle {
     /// Dark cloth, white italic title, inner frame line.
