@@ -451,6 +451,8 @@ const KERN_SLOTS: usize = 2048;
 struct SizeMetrics {
     advances: Vec<f32>,
     ascii_glyphs: [Option<GlyphId>; 128],
+    ascii_advances: [f32; 128],
+    ascii_kern: Vec<f32>,
     other_glyphs: HashMap<char, GlyphId>,
     kern: Vec<(u32, f32)>,
 }
@@ -460,6 +462,8 @@ impl SizeMetrics {
         Self {
             advances: vec![f32::NAN; font.glyph_count()],
             ascii_glyphs: [None; 128],
+            ascii_advances: [f32::NAN; 128],
+            ascii_kern: Vec::new(),
             other_glyphs: HashMap::new(),
             kern: vec![(u32::MAX, 0.0); KERN_SLOTS],
         }
@@ -527,6 +531,34 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
         let id = self.font.glyph_id(byte as char);
         self.metrics.ascii_glyphs[idx] = Some(id);
         id
+    }
+
+    #[inline]
+    fn ascii_glyph_and_advance(&mut self, byte: u8) -> (GlyphId, f32) {
+        let idx = byte as usize;
+        let id = self.glyph_id_ascii(byte);
+        let advance = self.metrics.ascii_advances[idx];
+        if !advance.is_nan() {
+            return (id, advance);
+        }
+        let advance = self.scaled.h_advance(id);
+        self.metrics.ascii_advances[idx] = advance;
+        (id, advance)
+    }
+
+    #[inline]
+    fn ascii_kern(&mut self, prev_byte: u8, prev_id: GlyphId, byte: u8, id: GlyphId) -> f32 {
+        if self.metrics.ascii_kern.is_empty() {
+            self.metrics.ascii_kern = vec![f32::NAN; 128 * 128];
+        }
+        let idx = ((prev_byte as usize) << 7) | byte as usize;
+        let cached = self.metrics.ascii_kern[idx];
+        if !cached.is_nan() {
+            return cached;
+        }
+        let kern = self.scaled.kern(prev_id, id);
+        self.metrics.ascii_kern[idx] = kern;
+        kern
     }
 
     #[inline]
@@ -625,18 +657,19 @@ fn measure_word(measurer: &mut TextMeasurer<'_, '_>, word: &str) -> (f32, Option
         let Some(&first) = bytes.first() else {
             return (0.0, None);
         };
-        let id = measurer.glyph_id_ascii(first);
+        let (mut prev_id, advance) = measurer.ascii_glyph_and_advance(first);
         let mut width = 0.0f32;
-        width += measurer.h_advance(id);
-        let mut prev = id;
+        width += advance;
+        let mut prev_byte = first;
         for &byte in &bytes[1..] {
-            let id = measurer.glyph_id_ascii(byte);
-            let advance = measurer.h_advance(id);
-            width += measurer.kern(prev, id);
+            let (id, advance) = measurer.ascii_glyph_and_advance(byte);
+            let kern = measurer.ascii_kern(prev_byte, prev_id, byte, id);
+            width += kern;
             width += advance;
-            prev = id;
+            prev_byte = byte;
+            prev_id = id;
         }
-        return (width, Some(prev));
+        return (width, Some(prev_id));
     }
     let mut width = 0.0f32;
     let mut prev = None;
@@ -670,24 +703,23 @@ fn measure_word_after_space(
         let Some(&first) = bytes.first() else {
             return (0.0, None, candidate_width, Some(space));
         };
-        let id = measurer.glyph_id_ascii(first);
-        let advance = measurer.h_advance(id);
+        let (mut prev_id, advance) = measurer.ascii_glyph_and_advance(first);
         let mut word_width = 0.0f32;
         word_width += advance;
-        candidate_width += measurer.kern(space, id);
+        candidate_width += measurer.ascii_kern(b' ', space, first, prev_id);
         candidate_width += advance;
-        let mut prev = id;
+        let mut prev_byte = first;
         for &byte in &bytes[1..] {
-            let id = measurer.glyph_id_ascii(byte);
-            let advance = measurer.h_advance(id);
-            let kern = measurer.kern(prev, id);
+            let (id, advance) = measurer.ascii_glyph_and_advance(byte);
+            let kern = measurer.ascii_kern(prev_byte, prev_id, byte, id);
             word_width += kern;
             word_width += advance;
             candidate_width += kern;
             candidate_width += advance;
-            prev = id;
+            prev_byte = byte;
+            prev_id = id;
         }
-        return (word_width, Some(prev), candidate_width, Some(prev));
+        return (word_width, Some(prev_id), candidate_width, Some(prev_id));
     }
     let mut word_width = 0.0f32;
     let mut candidate_prev = space;
