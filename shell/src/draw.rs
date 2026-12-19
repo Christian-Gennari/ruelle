@@ -808,6 +808,172 @@ fn place_piece(
     }
 }
 
+/// Number of lines `wrap_clamped` would return, without building the line
+/// strings. Used when only a passage's height is needed.
+pub fn wrap_clamped_len(
+    font: &FontArc,
+    text: &str,
+    size: f32,
+    max_width: f32,
+    max_lines: usize,
+) -> usize {
+    with_measurer(font, size, |measurer| {
+        let mut lines = 0usize;
+        let mut has_current = false;
+        let mut current_width = 0.0f32;
+        let mut current_prev = None;
+        for word in text.split_whitespace() {
+            if !has_current {
+                let mut width = 0.0f32;
+                let mut prev = None;
+                for ch in word.chars() {
+                    let id = measurer.glyph_id(ch);
+                    let advance = measurer.h_advance(id);
+                    if let Some(p) = prev {
+                        width += measurer.kern(p, id);
+                    }
+                    width += advance;
+                    prev = Some(id);
+                }
+                if width <= max_width {
+                    has_current = true;
+                    lines += 1;
+                    if max_lines > 0 && lines >= max_lines {
+                        return max_lines;
+                    }
+                    current_width = width;
+                    current_prev = prev;
+                } else {
+                    for piece in break_long_word(measurer, word, max_width) {
+                        let piece_width = if piece == word {
+                            width
+                        } else {
+                            measurer.width(&piece)
+                        };
+                        if place_piece_len(
+                            measurer,
+                            &piece,
+                            piece_width,
+                            max_width,
+                            &mut has_current,
+                            &mut current_width,
+                            &mut current_prev,
+                            &mut lines,
+                            max_lines,
+                        ) {
+                            return max_lines;
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut word_width = 0.0f32;
+            let mut word_prev = None;
+            let mut candidate_width = current_width;
+            let mut candidate_prev = current_prev;
+            let space = measurer.glyph_id(' ');
+            let space_advance = measurer.h_advance(space);
+            if let Some(p) = candidate_prev {
+                candidate_width += measurer.kern(p, space);
+            }
+            candidate_width += space_advance;
+            candidate_prev = Some(space);
+            for ch in word.chars() {
+                let id = measurer.glyph_id(ch);
+                let advance = measurer.h_advance(id);
+                if let Some(p) = word_prev {
+                    word_width += measurer.kern(p, id);
+                }
+                word_width += advance;
+                word_prev = Some(id);
+                if let Some(p) = candidate_prev {
+                    candidate_width += measurer.kern(p, id);
+                }
+                candidate_width += advance;
+                candidate_prev = Some(id);
+            }
+            if word_width > max_width {
+                for piece in break_long_word(measurer, word, max_width) {
+                    let piece_width = if piece == word {
+                        word_width
+                    } else {
+                        measurer.width(&piece)
+                    };
+                    if place_piece_len(
+                        measurer,
+                        &piece,
+                        piece_width,
+                        max_width,
+                        &mut has_current,
+                        &mut current_width,
+                        &mut current_prev,
+                        &mut lines,
+                        max_lines,
+                    ) {
+                        return max_lines;
+                    }
+                }
+            } else if candidate_width > max_width {
+                lines += 1;
+                if max_lines > 0 && lines >= max_lines {
+                    return max_lines;
+                }
+                current_width = word_width;
+                current_prev = word_prev;
+            } else {
+                current_width = candidate_width;
+                current_prev = candidate_prev;
+            }
+        }
+        if max_lines > 0 {
+            lines.min(max_lines)
+        } else {
+            lines
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_piece_len(
+    measurer: &mut TextMeasurer<'_, '_>,
+    piece: &str,
+    piece_width: f32,
+    max_width: f32,
+    has_current: &mut bool,
+    current_width: &mut f32,
+    current_prev: &mut Option<GlyphId>,
+    lines: &mut usize,
+    max_lines: usize,
+) -> bool {
+    let piece_prev = measurer.last_glyph(piece);
+    if !*has_current {
+        *has_current = true;
+        *lines += 1;
+        if max_lines > 0 && *lines >= max_lines {
+            return true;
+        }
+        *current_width = piece_width;
+        *current_prev = piece_prev;
+        return false;
+    }
+    let (candidate_width, candidate_prev) =
+        measurer.append_width(*current_width, *current_prev, " ");
+    let (candidate_width, candidate_prev) =
+        measurer.append_width(candidate_width, candidate_prev, piece);
+    if candidate_width > max_width {
+        *lines += 1;
+        if max_lines > 0 && *lines >= max_lines {
+            return true;
+        }
+        *current_width = piece_width;
+        *current_prev = piece_prev;
+    } else {
+        *current_width = candidate_width;
+        *current_prev = candidate_prev;
+    }
+    false
+}
+
 /// Split one overlong word into pieces that each fit `max_width`, preferring
 /// to break after `/ - . _ ? & =` so URLs stay readable.
 fn break_long_word(measurer: &mut TextMeasurer<'_, '_>, word: &str, max_width: f32) -> Vec<String> {
