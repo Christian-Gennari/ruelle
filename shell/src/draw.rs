@@ -668,23 +668,81 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
         let mut current_width = 0.0f32;
         let mut current_prev = None;
         for word in text.split_whitespace() {
-            // A word wider than the whole line (a URL, a long identifier) is
-            // broken into pieces instead of running off the edge of the screen.
-            let word_width = measurer.width(word);
-            if word_width <= max_width {
-                place_piece(
-                    measurer,
-                    word,
-                    word_width,
-                    max_width,
-                    &mut lines,
-                    &mut current,
-                    &mut current_width,
-                    &mut current_prev,
-                );
-            } else {
+            if current.is_empty() {
+                // Measure the word once; it becomes the current line.
+                let mut width = 0.0f32;
+                let mut prev = None;
+                for ch in word.chars() {
+                    let id = measurer.glyph_id(ch);
+                    let advance = measurer.h_advance(id);
+                    if let Some(p) = prev {
+                        width += measurer.kern(p, id);
+                    }
+                    width += advance;
+                    prev = Some(id);
+                }
+                if width <= max_width {
+                    current.push_str(word);
+                    current_width = width;
+                    current_prev = prev;
+                } else {
+                    // A word wider than the whole line (a URL, a long identifier)
+                    // is broken into pieces instead of running off the edge.
+                    for piece in break_long_word(measurer, word, max_width) {
+                        let piece_width = if piece == word {
+                            width
+                        } else {
+                            measurer.width(&piece)
+                        };
+                        place_piece(
+                            measurer,
+                            &piece,
+                            piece_width,
+                            max_width,
+                            &mut lines,
+                            &mut current,
+                            &mut current_width,
+                            &mut current_prev,
+                        );
+                    }
+                }
+                continue;
+            }
+            // Measure both the word alone (for an overlong-word check and a
+            // new line) and the word after the space in one pass, adding in
+            // the same order as measure_text so breaks stay identical.
+            let mut word_width = 0.0f32;
+            let mut word_prev = None;
+            let mut candidate_width = current_width;
+            let mut candidate_prev = current_prev;
+            let space = measurer.glyph_id(' ');
+            let space_advance = measurer.h_advance(space);
+            if let Some(p) = candidate_prev {
+                candidate_width += measurer.kern(p, space);
+            }
+            candidate_width += space_advance;
+            candidate_prev = Some(space);
+            for ch in word.chars() {
+                let id = measurer.glyph_id(ch);
+                let advance = measurer.h_advance(id);
+                if let Some(p) = word_prev {
+                    word_width += measurer.kern(p, id);
+                }
+                word_width += advance;
+                word_prev = Some(id);
+                if let Some(p) = candidate_prev {
+                    candidate_width += measurer.kern(p, id);
+                }
+                candidate_width += advance;
+                candidate_prev = Some(id);
+            }
+            if word_width > max_width {
                 for piece in break_long_word(measurer, word, max_width) {
-                    let piece_width = measurer.width(&piece);
+                    let piece_width = if piece == word {
+                        word_width
+                    } else {
+                        measurer.width(&piece)
+                    };
                     place_piece(
                         measurer,
                         &piece,
@@ -696,6 +754,16 @@ pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<S
                         &mut current_prev,
                     );
                 }
+            } else if candidate_width > max_width {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(word);
+                current_width = word_width;
+                current_prev = word_prev;
+            } else {
+                current.push(' ');
+                current.push_str(word);
+                current_width = candidate_width;
+                current_prev = candidate_prev;
             }
         }
         if !current.is_empty() {
