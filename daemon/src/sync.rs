@@ -444,7 +444,8 @@ impl SyncClient {
             })?
             .into_json()
             .map_err(|e| SyncError::Http(e.to_string()))?;
-        let books_updated = lib_resp.books.len();
+        // Nostos can send the whole list again: count and write only changes.
+        let mut books_updated = 0;
         for b in &lib_resp.books {
             let existing = store.get_book(&b.book_id)?;
             // A status set on this Kobo and not pushed yet (step 3) wins over
@@ -455,7 +456,7 @@ impl SyncClient {
                 Some(s) if status_pending => s,
                 _ => b.reading_status.clone(),
             };
-            let mut existing_path = existing.and_then(|e| e.file_path);
+            let mut existing_path = existing.as_ref().and_then(|e| e.file_path.clone());
             if b.deleted {
                 // Remove the copy Ruelle downloaded (named after the book id);
                 // left behind, a later reindex would bring it back as a
@@ -475,7 +476,7 @@ impl SyncClient {
                 }
             }
             let forget_file = b.deleted && existing_path.is_none();
-            store.upsert_book(&StoredBook {
+            let updated = StoredBook {
                 id: b.book_id.clone(),
                 title: b.title.clone(),
                 author: b.author.clone(),
@@ -490,7 +491,19 @@ impl SyncClient {
                 deleted: b.deleted,
                 work_id: b.work_id.clone(),
                 has_file: b.has_file,
-            })?;
+            };
+            if existing.as_ref() != Some(&updated) {
+                store.upsert_book(&updated)?;
+                let same_content = existing.is_some_and(|e| {
+                    e == StoredBook {
+                        updated_at: e.updated_at.clone(),
+                        ..updated
+                    }
+                });
+                if !same_content {
+                    books_updated += 1;
+                }
+            }
             if forget_file {
                 store.clear_book_file(&b.book_id)?;
             }
@@ -525,8 +538,10 @@ impl SyncClient {
         for (local_id, canonical_id) in &topics_resp.remapped_ids {
             store.remap_topic_id(local_id, canonical_id)?;
         }
+        let mut topics_pulled = 0;
         for remote_topic in &topics_resp.topics {
-            store.upsert_topic(&StoredTopic {
+            let existing = store.get_topic(&remote_topic.topic_id)?;
+            let updated = StoredTopic {
                 topic_id: remote_topic.topic_id.clone(),
                 name: remote_topic.name.clone(),
                 normalized_name: remote_topic.normalized_name.clone(),
@@ -536,7 +551,20 @@ impl SyncClient {
                 updated_at: remote_topic.updated_at.clone(),
                 deleted: remote_topic.deleted,
                 dirty: false,
-            })?;
+            };
+            if existing.as_ref() != Some(&updated) {
+                store.upsert_topic(&updated)?;
+                let same_content = existing.is_some_and(|e| {
+                    e == StoredTopic {
+                        updated_at: e.updated_at.clone(),
+                        dirty: e.dirty,
+                        ..updated
+                    }
+                });
+                if !same_content {
+                    topics_pulled += 1;
+                }
+            }
         }
         let pushed_topic_ids: Vec<String> = dirty_topics
             .iter()
@@ -759,7 +787,7 @@ impl SyncClient {
 
         let mut summary = SyncSummaryDto {
             topics_pushed,
-            topics_pulled: topics_resp.topics.len(),
+            topics_pulled,
             topics_remapped: topics_resp.remapped_ids.len(),
             annotations_pushed: anns_pushed,
             annotations_pulled: anns_pulled,

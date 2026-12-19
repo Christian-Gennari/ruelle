@@ -840,6 +840,13 @@ fn sync_reports_each_fixed_step_through_progress_ipc() {
             (false, Some("wifi_off".to_string())),
         ]
     );
+
+    // Nostos sends the same list again; nothing in it is new.
+    assert_eq!(summary.books_updated, 1);
+    let again = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!((again.books_updated, again.topics_pulled), (0, 0));
 }
 
 #[test]
