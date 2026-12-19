@@ -1896,13 +1896,26 @@ impl AppState {
         self.ensure_book_loaded(book_idx);
         self.active_book_index = book_idx;
         if let Some(book) = self.books.get_mut(book_idx) {
-            if let Some(page_idx) = book.pages.iter().position(|p| {
+            let (start, end) = (
+                hl.start_char.unwrap_or(0),
+                hl.end_char.unwrap_or(usize::MAX),
+            );
+            // A long paragraph covers several pages; only some show the words.
+            let shows_words = |p: &RenderedPage| {
                 p.chapter_index == hl.chapter_index
-                    && p.paragraphs
-                        .iter()
-                        .any(|pp| pp.paragraph_index == hl.paragraph_index)
-            }) {
-                let from = book.current_page;
+                    && p.paragraphs.iter().any(|pp| {
+                        pp.paragraph_index == hl.paragraph_index
+                            && pp.start_char < end
+                            && pp.start_char + pp.text.chars().count() > start
+                    })
+            };
+            let from = book.current_page;
+            let page = if same_book && book.pages.get(from).is_some_and(shows_words) {
+                Some(from)
+            } else {
+                book.pages.iter().position(shows_words)
+            };
+            if let Some(page_idx) = page {
                 if same_book && page_idx.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
                     book.jump_back_page = Some(from);
                 }
@@ -3815,6 +3828,42 @@ mod tests {
         assert_eq!(state.active_book().unwrap().id, "b-essays");
         assert_eq!(state.active_highlight_index, Some(1));
         assert!(state.annotation_sheet_open);
+    }
+
+    #[test]
+    fn opening_a_highlight_shows_the_page_with_its_words() {
+        let mut state = AppState::sample();
+        state.open_highlight(1);
+        let hl = state.highlights[1].clone();
+        let book_idx = state.active_book_index;
+        let template = state.books[book_idx].pages[0].clone();
+        // One paragraph on three pages of 100 characters.
+        let pages: Vec<RenderedPage> = (0..3)
+            .map(|i| RenderedPage {
+                global_page_index: i,
+                chapter_index: hl.chapter_index,
+                paragraphs: vec![crate::reader::PageParagraph {
+                    paragraph_index: hl.paragraph_index,
+                    start_char: i * 100,
+                    text: "x".repeat(100),
+                }],
+                ..template.clone()
+            })
+            .collect();
+        state.books[book_idx].total_pages = pages.len();
+        state.books[book_idx].pages = Arc::new(pages);
+        state.highlights[1].start_char = Some(150);
+        state.highlights[1].end_char = Some(230);
+
+        // From a list: the page where the words begin.
+        state.books[book_idx].current_page = 0;
+        state.screen = Screen::Notes;
+        assert!(state.open_highlight(1));
+        assert_eq!(state.books[book_idx].current_page, 1);
+        // Tapped on the page with its last words: stay there.
+        state.books[book_idx].current_page = 2;
+        assert!(state.open_highlight(1));
+        assert_eq!(state.books[book_idx].current_page, 2);
     }
 
     #[test]
