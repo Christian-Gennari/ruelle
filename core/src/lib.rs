@@ -749,6 +749,19 @@ impl Book {
         if self.current_page >= self.total_pages {
             self.current_page = self.total_pages - 1;
         }
+        if self.is_pdf() && self.pdf_anchor.is_some() {
+            let current = self.current_page;
+            let updated = self.pages.get(current).and_then(|page| {
+                let first = page.paragraphs.first()?;
+                let page1 = self.document.pdf_page_for_char(
+                    page.chapter_index,
+                    first.paragraph_index,
+                    first.start_char,
+                )?;
+                Some((current, page1.saturating_sub(1)))
+            });
+            self.pdf_anchor = updated;
+        }
         if let Some(back) = self.jump_back_page {
             self.jump_back_page = Some(back.min(self.total_pages - 1));
         }
@@ -1041,6 +1054,18 @@ fn count_highlights(
         }
     }
     (by_book, by_topic)
+}
+
+/// Mirror the status transition `RuelleStore::save_progress` makes in SQLite
+/// so the live library entry does not disagree with a reopened state.
+fn sync_reading_status_from_progress(book: &mut Book) {
+    if book.percent >= 98 {
+        book.reading_status = "finished".into();
+    } else if !book.reading_status.eq_ignore_ascii_case("finished")
+        && (book.percent > 0 || book.current_page > 0)
+    {
+        book.reading_status = "reading".into();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2329,6 +2354,7 @@ impl AppState {
         self.goto_page_open = false;
         self.goto_page_draft.clear();
         self.annotation_sheet_open = true;
+        self.persist_active_progress();
         true
     }
 
@@ -2789,7 +2815,20 @@ impl AppState {
                 book.current_page = pdf_page.min(book.total_pages.saturating_sub(1));
                 book.chapter_title = book.page_title_at(book.current_page);
             } else if ok {
-                let text_page = book.text_page_for_pdf_page(pdf_page);
+                let restored = if book.pdf_anchor.is_none() {
+                    book.saved_progress.as_ref().and_then(|prog| {
+                        (prog.total_pages == book.pages.len()
+                            && prog.page_index < book.pages.len()
+                            && book
+                                .pages
+                                .get(prog.page_index)
+                                .is_some_and(|p| p.locator == prog.locator))
+                        .then_some(prog.page_index)
+                    })
+                } else {
+                    None
+                };
+                let text_page = restored.unwrap_or_else(|| book.text_page_for_pdf_page(pdf_page));
                 book.current_page = text_page;
                 book.total_pages = book.pages.len().max(1);
                 if book.pdf_anchor.is_some_and(|(tp, _)| tp == usize::MAX) {
@@ -2806,6 +2845,9 @@ impl AppState {
                 book.current_page = pdf_page.min(book.total_pages.saturating_sub(1));
                 book.chapter_title = format!("Page {}", book.current_page + 1);
             }
+        }
+        if idx == self.active_book_index {
+            self.persist_active_progress();
         }
         let loaded_book = self.books.get(idx);
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
@@ -3158,6 +3200,7 @@ impl AppState {
                 remote_updated_at: None,
                 dirty: true,
             });
+            sync_reading_status_from_progress(book);
             return;
         }
         // The running head follows the page even when nothing is saved.
@@ -3204,6 +3247,7 @@ impl AppState {
             remote_updated_at: None,
             dirty: true,
         });
+        sync_reading_status_from_progress(book);
     }
 
     pub fn highlights_for_book(&self, book_id: &str) -> usize {
@@ -3936,6 +3980,7 @@ impl AppState {
         f(&mut self.typography);
         self.persist_typography();
         self.repaginate_all();
+        self.persist_active_progress();
     }
 
     /// Typography change that also changes the renderer's page frame (font
@@ -3950,6 +3995,7 @@ impl AppState {
         self.page_frame = Some(frame(&self.typography));
         self.persist_typography();
         self.repaginate_all();
+        self.persist_active_progress();
     }
 
     /// Light or dark page palette for the whole interface. Saved in the same
