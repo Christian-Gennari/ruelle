@@ -719,8 +719,16 @@ fn run_main_audit(dir: &Path) -> (Vec<Row>, usize) {
         Allow { small: true, ..a },
         |s, d| s.apply_action(Action::FrontlightDelta(-10), d),
     );
+    audit.step(
+        "Settings brightness +10",
+        Allow { small: true, ..a },
+        |s, d| s.apply_action(Action::FrontlightDelta(10), d),
+    );
     audit.step("Settings warmth +10", Allow { small: true, ..a }, |s, d| {
         s.apply_action(Action::WarmthDelta(10), d)
+    });
+    audit.step("Settings warmth -10", Allow { small: true, ..a }, |s, d| {
+        s.apply_action(Action::WarmthDelta(-10), d)
     });
     audit.step(
         "Settings cycle refresh interval",
@@ -734,6 +742,20 @@ fn run_main_audit(dir: &Path) -> (Vec<Row>, usize) {
     );
     audit.step("Settings tab Sync", a, |s, d| {
         s.apply_action(Action::SetSettingsTab(SettingsTab::Sync), d)
+    });
+    audit.step("Settings pair link", a, |s, d| {
+        s.apply_action(Action::OpenPair, d)
+    });
+    audit.step("return to Settings from Pair", a, |s, d| {
+        s.apply_action(Action::OpenSettings, d)
+    });
+    audit.step("Settings Wi-Fi link", a, |s, d| {
+        s.apply_action(Action::OpenWifi, d);
+        let _ = s.take_signals();
+    });
+    audit.step("return to Settings from Wi-Fi", a, |s, d| {
+        s.apply_action(Action::OpenSettings, d);
+        s.state.wifi_status = None;
     });
     audit.step(
         "Settings sync on close",
@@ -772,6 +794,19 @@ fn run_main_audit(dir: &Path) -> (Vec<Row>, usize) {
         "Settings download policy",
         Allow { small: true, ..a },
         |s, d| s.apply_action(Action::ToggleDownloadPolicy, d),
+    );
+    audit.step(
+        "Settings connect to computer",
+        Allow { small: true, ..a },
+        |s, d| {
+            s.apply_action(Action::ConnectUsb, d);
+            let _ = s.take_signals();
+        },
+    );
+    audit.step(
+        "dismiss connect status",
+        Allow { small: true, ..a },
+        |s, d| s.apply_action(Action::DismissStatusBanner, d),
     );
     audit.step(
         "Settings reindex books",
@@ -834,6 +869,12 @@ fn run_main_audit(dir: &Path) -> (Vec<Row>, usize) {
     });
     audit.step("Storage cancel removal", a, |s, d| {
         s.apply_action(Action::CancelRemoveDownloads, d)
+    });
+    audit.step("Storage page next", a, |s, d| {
+        s.apply_action(Action::StorageNextPage, d)
+    });
+    audit.step("Storage page prev", a, |s, d| {
+        s.apply_action(Action::StoragePrevPage, d)
     });
 
     // PDF page turns on a fresh shell so the library state stays simple.
