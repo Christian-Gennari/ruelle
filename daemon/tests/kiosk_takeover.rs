@@ -612,3 +612,828 @@ fn boot_shim_resets_the_boot_count_only_when_the_shell_keeps_running() {
         assert_eq!(String::from_utf8_lossy(&count).trim(), expected, "{shell}");
     }
 }
+
+// --- Boot supervision tests (loops, hangs, stale processes, dead daemon) ---
+
+use std::os::unix::fs::MetadataExt;
+use std::process::Stdio;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug)]
+struct ShellSpec {
+    program: &'static str,
+    args: &'static [&'static str],
+}
+
+impl ShellSpec {
+    fn command(self) -> Command {
+        let mut cmd = Command::new(self.program);
+        for arg in self.args {
+            cmd.arg(arg);
+        }
+        cmd
+    }
+}
+
+fn test_shells() -> Vec<ShellSpec> {
+    let mut shells = vec![ShellSpec {
+        program: "/bin/sh",
+        args: &[],
+    }];
+    let busybox_ok = Command::new("busybox")
+        .arg("ash")
+        .arg("-c")
+        .arg(":")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if busybox_ok {
+        shells.push(ShellSpec {
+            program: "busybox",
+            args: &["ash"],
+        });
+    }
+    shells
+}
+
+fn write_executable(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+struct SuperFixture {
+    dir: tempfile::TempDir,
+    ruelle_dir: PathBuf,
+    bin_dir: PathBuf,
+    scripts_dir: PathBuf,
+    books_dir: PathBuf,
+}
+
+impl SuperFixture {
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let ruelle_dir = dir.path().join("ruelle");
+        let bin_dir = ruelle_dir.join("bin");
+        let scripts_dir = ruelle_dir.join("scripts");
+        let books_dir = dir.path().join("Books");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&books_dir).unwrap();
+        fs::write(ruelle_dir.join("enabled"), "1\n").unwrap();
+        Self {
+            dir,
+            ruelle_dir,
+            bin_dir,
+            scripts_dir,
+            books_dir,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn write_bin(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.bin_dir.join(name);
+        write_executable(&path, content);
+        path
+    }
+
+    fn write_shell(&self, content: &str) -> PathBuf {
+        self.write_bin("ruelle-shell", content)
+    }
+
+    fn write_script(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.scripts_dir.join(name);
+        write_executable(&path, content);
+        path
+    }
+
+    fn command(&self, shell: ShellSpec) -> Command {
+        let mut cmd = shell.command();
+        cmd.arg(repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh"))
+            .env("RUELLE_DIR", &self.ruelle_dir)
+            .env("RUELLE_BIN_DIR", &self.bin_dir)
+            .env("RUELLE_SCRIPTS_DIR", &self.scripts_dir)
+            .env("RUELLE_BOOKS_DIR", &self.books_dir)
+            .env("RUELLE_SOCKET_PATH", self.path("ruelled.sock"))
+            .env("RUELLE_HEARTBEAT_FILE", self.path("heartbeat"))
+            .env("RUELLE_NICKEL_FIFO", self.path("nickel-hardware-status"))
+            .env("RUELLE_RELAUNCH_FILE", self.path("relaunch"))
+            .env("RUELLE_POLL_INTERVAL", "0.05")
+            .env("RUELLE_CRASH_PAUSE", "0")
+            .env("RUELLE_STARTUP_GRACE", "30")
+            .env("RUELLE_WATCHDOG_INTERVAL", "1")
+            .env("RUELLE_GOOD_START_SECS", "60")
+            .env("RUELLE_LOG_TRIM_INTERVAL", "1");
+        cmd
+    }
+}
+
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::process::ExitStatus {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("run ruelle-boot.sh");
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("wait ruelle-boot.sh") {
+            return status;
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ruelle-boot.sh did not exit within {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn prepend_path(cmd: &mut Command, fake_bin: &Path) {
+    let base = std::env::var("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}:{}", fake_bin.display(), base));
+}
+
+fn process_is_running(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let rest = stat
+        .rsplit_once(')')
+        .map(|(_, r)| r.trim_start())
+        .unwrap_or("");
+    !matches!(
+        rest.chars().next(),
+        None | Some('Z') | Some('X') | Some('x')
+    )
+}
+
+fn install_fake_date(fx: &SuperFixture, epoch_file: &Path) -> PathBuf {
+    let fake_bin = fx.path("fakebin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    write_executable(
+        &fake_bin.join("date"),
+        &format!("#!/bin/sh\ncat \"{}\"\n", epoch_file.display()),
+    );
+    fake_bin
+}
+
+#[test]
+fn boot_shell_exit_zero_without_revert_is_counted_and_paused() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let runs = fx.path("runs");
+        fx.write_shell(&format!(
+            "#!/bin/sh\necho run >> \"{}\"\nexit 0\n",
+            runs.display()
+        ));
+        let mut cmd = fx.command(shell);
+        cmd.env("RUELLE_CRASH_LIMIT", "2")
+            .env("RUELLE_CRASH_WINDOW", "60")
+            .env("RUELLE_CRASH_PAUSE", "1");
+        let started = Instant::now();
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        let lines = fs::read_to_string(&runs).unwrap().lines().count();
+        assert_eq!(
+            lines, 2,
+            "{shell:?}: zero-exit loop must hit the crash guard"
+        );
+        assert!(!fx.ruelle_dir.join("enabled").exists(), "{shell:?}");
+        assert!(fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "{shell:?}: restart must pause between crashes, took {:?}",
+            started.elapsed()
+        );
+        let log = fs::read_to_string(fx.ruelle_dir.join("logs/shell.log")).unwrap();
+        assert!(
+            log.contains("exited 0 without clearing enabled"),
+            "{shell:?}: {log}"
+        );
+    }
+}
+
+#[test]
+fn boot_relaunch_with_missing_shim_restarts_daemon_before_next_shell() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let d = fx.dir.path();
+        let daemon_log = d.join("daemon.log");
+        let daemon_pid = d.join("daemon.pid");
+        let sock = d.join("ruelled.sock");
+        fx.write_bin(
+            "ruelled",
+            &format!(
+                r#"#!/bin/sh
+sock=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --socket) sock="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo start >> "{}"
+echo $$ > "{}"
+: > "$sock"
+exec sleep 1000
+"#,
+                daemon_log.display(),
+                daemon_pid.display()
+            ),
+        );
+        let once = d.join("once");
+        let ok = d.join("ok");
+        fx.write_shell(&format!(
+            r#"#!/bin/sh
+if [ ! -f "{once}" ]; then
+  : > "{once}"
+  exit 4
+fi
+[ -f "{sock}" ] || exit 91
+[ -s "{pidfile}" ] || exit 92
+pid=$(cat "{pidfile}")
+kill -0 "$pid" 2>/dev/null || exit 93
+: > "{ok}"
+rm -f "{enabled}"
+exit 0
+"#,
+            once = once.display(),
+            sock = sock.display(),
+            pidfile = daemon_pid.display(),
+            ok = ok.display(),
+            enabled = fx.ruelle_dir.join("enabled").display()
+        ));
+        let status = run_with_timeout(fx.command(shell), Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        assert!(
+            ok.exists(),
+            "{shell:?}: second shell did not see a running daemon and socket"
+        );
+        let starts = fs::read_to_string(&daemon_log).unwrap().lines().count();
+        assert_eq!(
+            starts, 2,
+            "{shell:?}: daemon must be restarted after missing shim"
+        );
+        assert!(!fx.ruelle_dir.join("crash-log").exists(), "{shell:?}");
+        assert!(!fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+    }
+}
+
+#[test]
+fn boot_relaunch_loop_is_bounded_without_counting_as_crash() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        fs::copy(
+            repo_root().join("kobo/os-pkg/scripts/ruelle-boot.sh"),
+            fx.scripts_dir.join("ruelle-boot.sh"),
+        )
+        .unwrap();
+        let runs = fx.path("runs");
+        fx.write_shell(&format!(
+            "#!/bin/sh\necho run >> \"{}\"\nexit 4\n",
+            runs.display()
+        ));
+        let mut cmd = fx.command(shell);
+        cmd.env("RUELLE_RELAUNCH_LIMIT", "2");
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        let lines = fs::read_to_string(&runs).unwrap().lines().count();
+        assert_eq!(lines, 3, "{shell:?}: relaunch loop must stop at the limit");
+        assert!(!fx.ruelle_dir.join("enabled").exists(), "{shell:?}");
+        assert!(fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+        assert!(
+            !fx.ruelle_dir.join("crash-log").exists(),
+            "{shell:?}: a relaunch is not a crash"
+        );
+    }
+}
+
+#[test]
+fn boot_early_shell_exit_stops_watchdog_and_good_start_sleepers() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        fs::copy(
+            repo_root().join("kobo/os-pkg/scripts/boot-count.sh"),
+            fx.scripts_dir.join("boot-count.sh"),
+        )
+        .unwrap();
+        let disk = fx.path("disk");
+        let mut content = boot_count_disk();
+        content[307..312].copy_from_slice(&BOOT_COUNT_ROWS[3]);
+        fs::write(&disk, content).unwrap();
+        fx.write_shell("#!/bin/sh\nexit 42\n");
+
+        let fake_bin = fx.path("fakebin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let long_sleeps = fx.path("long-sleeps");
+        write_executable(
+            &fake_bin.join("sleep"),
+            &format!(
+                r#"#!/bin/sh
+case "${{1:-}}" in
+  ''|*[!0-9]*) ;;
+  *)
+    if [ "$1" -ge 20 ]; then echo "$$" >> "{}"; fi
+    ;;
+esac
+exec /bin/sleep "$@"
+"#,
+                long_sleeps.display()
+            ),
+        );
+        let mut cmd = fx.command(shell);
+        prepend_path(&mut cmd, &fake_bin);
+        cmd.env("RUELLE_GOOD_START_SECS", "30")
+            .env("RUELLE_WATCHDOG_INTERVAL", "30")
+            .env("RUELLE_STARTUP_GRACE", "30")
+            .env("RUELLE_CRASH_LIMIT", "1")
+            .env("RUELLE_BOOT_COUNT_DEV", &disk);
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        if let Ok(text) = fs::read_to_string(&long_sleeps) {
+            for line in text.lines() {
+                let pid: u32 = line.trim().parse().unwrap();
+                assert!(
+                    !process_is_running(pid),
+                    "{shell:?}: stray background sleep {pid} survived the shim"
+                );
+            }
+            assert!(
+                text.trim().is_empty(),
+                "{shell:?}: long sleepers were started"
+            );
+        }
+        let count = run_boot_count(&disk, "show").stdout;
+        assert_eq!(
+            String::from_utf8_lossy(&count).trim(),
+            "3",
+            "{shell:?}: an early exit must not reset the boot count"
+        );
+    }
+}
+
+#[test]
+fn boot_cleanup_bounds_daemon_term_wait_then_sigkills() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let ready = fx.path("daemon.ready");
+        let pidfile = fx.path("daemon.pid");
+        fx.write_bin(
+            "ruelled",
+            &format!(
+                r#"#!/bin/sh
+trap '' TERM
+echo $$ > "{}"
+: > "{}"
+exec sleep 1000
+"#,
+                pidfile.display(),
+                ready.display()
+            ),
+        );
+        fx.write_shell(&format!(
+            r#"#!/bin/sh
+i=0
+while [ ! -f "{ready}" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+rm -f "{enabled}"
+exit 0
+"#,
+            ready = ready.display(),
+            enabled = fx.ruelle_dir.join("enabled").display()
+        ));
+        let mut cmd = fx.command(shell);
+        cmd.env("RUELLE_DAEMON_STOP_TIMEOUT", "1");
+        let started = Instant::now();
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let elapsed = started.elapsed();
+        assert!(status.success(), "{shell:?}");
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "{shell:?}: cleanup did not wait for TERM before killing: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "{shell:?}: cleanup hung on a daemon that ignores TERM: {elapsed:?}"
+        );
+        let pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !process_is_running(pid),
+            "{shell:?}: TERM-ignoring daemon {pid} survived SIGKILL"
+        );
+    }
+}
+
+#[test]
+fn boot_restarts_crashed_daemon_with_wifi_off_and_usable_socket() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let d = fx.dir.path();
+        let wifi_log = d.join("wifi.log");
+        fx.write_script(
+            "wifi-ctl.sh",
+            &format!("#!/bin/sh\necho \"$1\" >> \"{}\"\n", wifi_log.display()),
+        );
+        let daemon_log = d.join("daemon.log");
+        let daemon_count = d.join("daemon.count");
+        let die = d.join("die");
+        let ok = d.join("ok");
+        let wifi_count = d.join("wifi-count");
+        fx.write_bin(
+            "ruelled",
+            &format!(
+                r#"#!/bin/sh
+sock=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --socket) sock="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+n=0
+[ -f "{count}" ] && n=$(cat "{count}")
+n=$((n + 1))
+echo "$n" > "{count}"
+echo "start $n" >> "{daemon_log}"
+echo $$ > "{d}/daemon.$n.pid"
+: > "$sock"
+if [ "$n" -eq 1 ]; then
+  while [ ! -f "{die}" ]; do sleep 0.05; done
+  exit 7
+fi
+exec sleep 1000
+"#,
+                count = daemon_count.display(),
+                daemon_log = daemon_log.display(),
+                d = d.display(),
+                die = die.display()
+            ),
+        );
+        fx.write_shell(&format!(
+            r#"#!/bin/sh
+i=0
+while [ ! -f "{d}/daemon.1.pid" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+[ -f "{d}/daemon.1.pid" ] || exit 80
+: > "{die}"
+i=0
+while [ ! -f "{d}/daemon.2.pid" ] && [ "$i" -lt 300 ]; do sleep 0.05; i=$((i+1)); done
+[ -f "{d}/daemon.2.pid" ] || exit 81
+[ -f "{sock}" ] || exit 82
+pid=$(cat "{d}/daemon.2.pid")
+kill -0 "$pid" 2>/dev/null || exit 83
+sleep 0.5
+grep -c '^off$' "{wifi_log}" > "{wifi_count}"
+: > "{ok}"
+rm -f "{enabled}"
+exit 0
+"#,
+            d = d.display(),
+            die = die.display(),
+            sock = d.join("ruelled.sock").display(),
+            wifi_log = wifi_log.display(),
+            wifi_count = wifi_count.display(),
+            ok = ok.display(),
+            enabled = fx.ruelle_dir.join("enabled").display()
+        ));
+        let mut cmd = fx.command(shell);
+        cmd.env("RUELLE_DAEMON_RESTART_PAUSE", "1");
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        assert!(
+            ok.exists(),
+            "{shell:?}: shell did not see a restarted daemon and socket"
+        );
+        let starts = fs::read_to_string(&daemon_log).unwrap().lines().count();
+        assert_eq!(starts, 2, "{shell:?}: daemon must restart exactly once");
+        assert_eq!(
+            fs::read_to_string(&wifi_count).unwrap().trim(),
+            "2",
+            "{shell:?}: Wi-Fi must be off at boot and after the daemon died, not while healthy"
+        );
+        let log = fs::read_to_string(fx.ruelle_dir.join("logs/shell.log")).unwrap();
+        assert!(
+            log.contains("ruelled exited with status 7"),
+            "{shell:?}: {log}"
+        );
+        assert!(log.contains("restarting ruelled in 1s"), "{shell:?}: {log}");
+        assert!(log.contains("ruelled restarted"), "{shell:?}: {log}");
+        let pid2: u32 = fs::read_to_string(d.join("daemon.2.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !process_is_running(pid2),
+            "{shell:?}: second daemon {pid2} still running"
+        );
+    }
+}
+
+#[test]
+fn boot_bounds_ruelled_restart_loop_and_reverts_to_nickel() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let daemon_log = fx.path("daemon.log");
+        fx.write_bin(
+            "ruelled",
+            &format!(
+                "#!/bin/sh\necho start >> \"{}\"\nexit 1\n",
+                daemon_log.display()
+            ),
+        );
+        fx.write_shell("#!/bin/sh\nexec sleep 1000\n");
+        let mut cmd = fx.command(shell);
+        cmd.env("RUELLE_DAEMON_RESTART_PAUSE", "0")
+            .env("RUELLE_DAEMON_RESTART_LIMIT", "2");
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        let starts = fs::read_to_string(&daemon_log).unwrap().lines().count();
+        assert_eq!(
+            starts, 3,
+            "{shell:?}: initial start plus two bounded restarts expected"
+        );
+        assert!(!fx.ruelle_dir.join("enabled").exists(), "{shell:?}");
+        assert!(fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+        assert!(!fx.ruelle_dir.join("crash-log").exists(), "{shell:?}");
+    }
+}
+
+#[test]
+fn boot_does_not_restart_daemon_during_clean_handoff() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let daemon_log = fx.path("daemon.log");
+        let pidfile = fx.path("daemon.pid");
+        let ready = fx.path("ready");
+        fx.write_bin(
+            "ruelled",
+            &format!(
+                r#"#!/bin/sh
+echo start >> "{}"
+echo $$ > "{}"
+: > "{}"
+exec sleep 1000
+"#,
+                daemon_log.display(),
+                pidfile.display(),
+                ready.display()
+            ),
+        );
+        fx.write_shell(&format!(
+            r#"#!/bin/sh
+i=0
+while [ ! -f "{ready}" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+rm -f "{enabled}"
+exit 0
+"#,
+            ready = ready.display(),
+            enabled = fx.ruelle_dir.join("enabled").display()
+        ));
+        let status = run_with_timeout(fx.command(shell), Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        let starts = fs::read_to_string(&daemon_log).unwrap().lines().count();
+        assert_eq!(
+            starts, 1,
+            "{shell:?}: intentional cleanup must not restart ruelled"
+        );
+        let pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!process_is_running(pid), "{shell:?}: daemon still running");
+        assert!(!fx.ruelle_dir.join("crash-log").exists(), "{shell:?}");
+        assert!(!fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+    }
+}
+
+#[test]
+fn boot_syncs_crash_log_before_the_limit_is_reached() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let once = fx.path("once");
+        fx.write_shell(&format!(
+            r#"#!/bin/sh
+if [ ! -f "{once}" ]; then
+  : > "{once}"
+  exit 42
+fi
+rm -f "{enabled}"
+exit 0
+"#,
+            once = once.display(),
+            enabled = fx.ruelle_dir.join("enabled").display()
+        ));
+        let fake_bin = fx.path("fakebin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let sync_log = fx.path("sync.log");
+        write_executable(
+            &fake_bin.join("sync"),
+            &format!("#!/bin/sh\necho \"$*\" >> \"{}\"\n", sync_log.display()),
+        );
+        let mut cmd = fx.command(shell);
+        prepend_path(&mut cmd, &fake_bin);
+        cmd.env("RUELLE_CRASH_LIMIT", "5")
+            .env("RUELLE_CRASH_WINDOW", "600");
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        let log = fs::read_to_string(&sync_log).unwrap_or_default();
+        let calls: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "{shell:?}: only the crash-log write must be synced, got {calls:?}"
+        );
+        assert!(
+            calls[0].contains("crash-log"),
+            "{shell:?}: crash-log was not synced before the limit: {calls:?}"
+        );
+        assert!(!fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+    }
+}
+
+#[test]
+fn boot_trims_logs_in_place_and_keeps_newest_part() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let logs_dir = fx.ruelle_dir.join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let shell_log = logs_dir.join("shell.log");
+        fs::write(&shell_log, "").unwrap();
+        let inode_before = fs::metadata(&shell_log).unwrap().ino();
+        fx.write_script(
+            "wifi-ctl.sh",
+            r#"#!/bin/sh
+i=0
+while [ $i -lt 200 ]; do
+  echo "wifi $1 line $i xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  i=$((i+1))
+done
+"#,
+        );
+        fx.write_bin(
+            "ruelled",
+            r#"#!/bin/sh
+i=0
+while [ $i -lt 200 ]; do
+  echo "daemon line $i xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  i=$((i+1))
+done
+exec sleep 1000
+"#,
+        );
+        fx.write_shell(&format!(
+            r#"#!/bin/sh
+i=0
+while [ $i -lt 500 ]; do
+  echo "shell line $i xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  i=$((i+1))
+done
+echo "NEWEST-MARKER"
+sleep 0.3
+rm -f "{enabled}"
+exit 0
+"#,
+            enabled = fx.ruelle_dir.join("enabled").display()
+        ));
+        let mut cmd = fx.command(shell);
+        cmd.env("RUELLE_LOG_MAX_BYTES", "4096")
+            .env("RUELLE_LOG_TRIM_INTERVAL", "1")
+            .env("RUELLE_WATCHDOG_INTERVAL", "1");
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        for name in ["shell.log", "ruelled.log", "wifi.log"] {
+            let path = logs_dir.join(name);
+            let len = fs::metadata(&path).unwrap().len();
+            assert!(
+                len > 0 && len <= 4096,
+                "{shell:?} {name}: log must stay under the limit, size {len}"
+            );
+        }
+        assert_eq!(
+            fs::metadata(&shell_log).unwrap().ino(),
+            inode_before,
+            "{shell:?}: log must be truncated in place, not renamed"
+        );
+        let text = fs::read_to_string(&shell_log).unwrap();
+        assert!(
+            text.contains("NEWEST-MARKER"),
+            "{shell:?}: newest log part was lost: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn boot_crash_window_is_immune_to_clock_jumps() {
+    for shell in test_shells() {
+        for direction in [-1i64, 1i64] {
+            let fx = SuperFixture::new();
+            let epoch = fx.path("epoch");
+            fs::write(&epoch, "1700000000").unwrap();
+            let fake_bin = install_fake_date(&fx, &epoch);
+            let runs = fx.path("runs");
+            fx.write_shell(&format!(
+                r#"#!/bin/sh
+n=0
+[ -f "{runs}" ] && n=$(cat "{runs}")
+n=$((n + 1))
+echo "$n" > "{runs}"
+echo $((1700000000 + n * {direction} * 1000000)) > "{epoch}"
+exit 42
+"#,
+                runs = runs.display(),
+                epoch = epoch.display()
+            ));
+            let mut cmd = fx.command(shell);
+            prepend_path(&mut cmd, &fake_bin);
+            cmd.env("RUELLE_CRASH_LIMIT", "3")
+                .env("RUELLE_CRASH_WINDOW", "600");
+            let status = run_with_timeout(cmd, Duration::from_secs(15));
+            assert!(status.success(), "{shell:?} direction {direction}");
+            assert_eq!(
+                fs::read_to_string(&runs).unwrap().trim(),
+                "3",
+                "{shell:?} direction {direction}: clock jump broke the crash window"
+            );
+            assert!(!fx.ruelle_dir.join("enabled").exists(), "{shell:?}");
+            assert!(fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+        }
+    }
+}
+
+#[test]
+fn boot_watchdog_does_not_kill_healthy_shell_on_clock_jump() {
+    for shell in test_shells() {
+        let fx = SuperFixture::new();
+        let epoch = fx.path("epoch");
+        fs::write(&epoch, "1700000000").unwrap();
+        let fake_bin = install_fake_date(&fx, &epoch);
+        let survived = fx.path("survived");
+        fx.write_shell(&format!(
+            r#"#!/bin/sh
+echo $(( $(date +%s) + 120 )) > "$RUELLE_HEARTBEAT_FILE"
+sleep 0.3
+echo 1701000000 > "{epoch}"
+sleep 2.2
+: > "{survived}"
+rm -f "{enabled}"
+exit 0
+"#,
+            epoch = epoch.display(),
+            survived = survived.display(),
+            enabled = fx.ruelle_dir.join("enabled").display()
+        ));
+        let mut cmd = fx.command(shell);
+        prepend_path(&mut cmd, &fake_bin);
+        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        assert!(status.success(), "{shell:?}");
+        assert!(
+            survived.exists(),
+            "{shell:?}: watchdog killed a healthy shell after a clock jump"
+        );
+        assert!(!fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
+        let log = fs::read_to_string(fx.ruelle_dir.join("logs/shell.log")).unwrap();
+        assert!(!log.contains("watchdog"), "{shell:?}: {log}");
+        assert!(log.contains("exited with status 0"), "{shell:?}: {log}");
+    }
+}
+
+#[test]
+fn boot_crash_guard_counts_in_memory_when_crash_log_cannot_be_written() {
+    for shell in test_shells() {
+        for variant in ["crash-log-is-dir", "crash-log-tmp-is-dir"] {
+            let fx = SuperFixture::new();
+            let runs = fx.path("runs");
+            fx.write_shell(&format!(
+                "#!/bin/sh\necho run >> \"{}\"\nexit 42\n",
+                runs.display()
+            ));
+            if variant == "crash-log-is-dir" {
+                fs::create_dir_all(fx.ruelle_dir.join("crash-log")).unwrap();
+            } else {
+                fs::create_dir_all(fx.ruelle_dir.join("crash-log.tmp")).unwrap();
+            }
+            let mut cmd = fx.command(shell);
+            cmd.env("RUELLE_CRASH_LIMIT", "2")
+                .env("RUELLE_CRASH_WINDOW", "60");
+            let status = run_with_timeout(cmd, Duration::from_secs(15));
+            assert!(status.success(), "{shell:?} {variant}");
+            assert_eq!(
+                fs::read_to_string(&runs).unwrap().lines().count(),
+                2,
+                "{shell:?} {variant}: in-memory crash count must reach the limit"
+            );
+            assert!(
+                !fx.ruelle_dir.join("enabled").exists(),
+                "{shell:?} {variant}"
+            );
+            assert!(
+                fx.ruelle_dir.join("crash-revert").exists(),
+                "{shell:?} {variant}: revert marker written even after crash-log failure"
+            );
+        }
+    }
+}
