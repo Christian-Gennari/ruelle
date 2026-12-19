@@ -549,7 +549,7 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
         if self.metrics.ascii_kern.is_empty() {
             let glyphs = self.metrics.ascii_glyphs;
             let mut table = vec![0.0f32; 128 * 128];
-            for (prev, row) in table.chunks_exact_mut(128).enumerate() {
+            for (prev, row) in table.as_chunks_mut::<128>().0.iter_mut().enumerate() {
                 for (curr, slot) in row.iter_mut().enumerate() {
                     *slot = self.scaled.kern(glyphs[prev], glyphs[curr]);
                 }
