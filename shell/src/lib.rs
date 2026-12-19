@@ -173,7 +173,10 @@ pub enum Action {
 
 #[derive(Debug, Clone)]
 struct HitZone {
+    /// Touch area, at least the minimum tap size.
     rect: Rect,
+    /// Area the screen asked for, before it was enlarged.
+    drawn: Rect,
     action: Action,
 }
 
@@ -305,10 +308,10 @@ impl Metrics {
         (width * 0.052).round().max(self.px(44.0))
     }
 
-    /// Standard e-ink QWERTY keyboard height.
+    /// Standard e-ink QWERTY keyboard height (four 108 px key rows).
     #[inline]
     pub(crate) fn keyboard_h(self) -> f32 {
-        self.px(424.0)
+        self.px(480.0)
     }
 }
 
@@ -726,6 +729,31 @@ impl Shell {
         self.handle_input_at(event, now, display)
     }
 
+    /// The control under a tap. The last drawn control is on top, but the
+    /// margin that makes a small control easy to hit never covers a neighbour.
+    fn zone_at(&self, x: i32, y: i32, skip: impl Fn(&Action) -> bool) -> Option<Action> {
+        let mut hits = self
+            .hit_zones
+            .iter()
+            .rev()
+            .filter(|z| z.rect.contains(x, y) && !skip(&z.action));
+        let top = hits.next()?;
+        if top.drawn.contains(x, y) {
+            return Some(top.action.clone());
+        }
+        let contains = |outer: Rect, inner: Rect| {
+            outer.x <= inner.x
+                && outer.y <= inner.y
+                && outer.x + outer.width >= inner.x + inner.width
+                && outer.y + outer.height >= inner.y + inner.height
+        };
+        // A panel or row behind the control is not a neighbour.
+        let neighbour = hits
+            .find(|z| z.drawn.contains(x, y))
+            .filter(|z| !matches!(z.action, Action::Noop) && !contains(z.drawn, top.drawn));
+        Some(neighbour.unwrap_or(top).action.clone())
+    }
+
     fn highlight_at(&self, x: i32, y: i32) -> Option<Action> {
         self.hit_zones
             .iter()
@@ -861,12 +889,7 @@ impl Shell {
                 }
                 // Tap-start -> tap-end word selection mode (#76).
                 if self.word_select_mode && self.state.screen == Screen::Reader {
-                    let hit = self
-                        .hit_zones
-                        .iter()
-                        .rev()
-                        .find(|z| z.rect.contains(x, y))
-                        .map(|z| z.action.clone());
+                    let hit = self.zone_at(x, y, |_| false);
                     if let Some(action) = hit {
                         self.apply_action(action, display);
                         return true;
@@ -966,12 +989,7 @@ impl Shell {
                         && dy.abs() < long_press_jitter
                         && at_ms - started >= Self::LONG_PRESS_MS
                     {
-                        let key = self
-                            .hit_zones
-                            .iter()
-                            .rev()
-                            .find(|z| z.rect.contains(x, y))
-                            .map(|z| z.action.clone());
+                        let key = self.zone_at(x, y, |_| false);
                         if let Some(Action::KeyChar(c)) = key {
                             let base = c.to_ascii_lowercase();
                             if !ui::accent_variants(base, false).is_empty() {
@@ -1010,15 +1028,9 @@ impl Shell {
                 let at_page_edge = self.state.screen == Screen::Reader
                     && !self.reader_has_modal()
                     && (x < width / 6 || x >= width - width / 6);
-                let hit = self
-                    .hit_zones
-                    .iter()
-                    .rev()
-                    .find(|z| {
-                        z.rect.contains(x, y)
-                            && !(at_page_edge && matches!(z.action, Action::OpenHighlight(_)))
-                    })
-                    .map(|z| z.action.clone());
+                let hit = self.zone_at(x, y, |a| {
+                    at_page_edge && matches!(a, Action::OpenHighlight(_))
+                });
                 if let Some(action) = hit {
                     self.apply_action(action, display);
                     return true;
@@ -1159,7 +1171,7 @@ impl Shell {
                     value,
                     &ruelle_core::reader::FONT_SIZE_STOPS,
                 );
-                self.state.adjust_typography(|t| t.set_font_size_stop(idx));
+                self.adjust_typography(display, |t| t.set_font_size_stop(idx));
             }
             SliderKind::Brightness => {
                 let next = value.round().clamp(0.0, 100.0) as u8;
@@ -1190,6 +1202,12 @@ impl Shell {
             || self.state.highlights_panel_open
             || self.state.annotation_sheet_open
             || self.word_select_mode
+    }
+
+    fn clear_word_selection_state(&mut self) {
+        self.word_select_mode = false;
+        self.word_select_editing_active = false;
+        self.active_selection = None;
     }
 
     fn swipe_action(&self, swipe_left: bool) -> Option<Action> {
@@ -1295,6 +1313,25 @@ impl Shell {
             })
     }
 
+    /// Registered touch targets from the last render, in registration order.
+    /// Used by the simulator's random-use test to tap real controls.
+    pub fn hit_areas(&self) -> Vec<(Rect, Action)> {
+        self.hit_zones
+            .iter()
+            .map(|z| (z.rect, z.action.clone()))
+            .collect()
+    }
+
+    /// Touch rectangles of the Display sheet sliders from the last render.
+    pub fn slider_touch_areas(&self) -> Vec<Rect> {
+        self.slider_zones.iter().map(|z| z.touch).collect()
+    }
+
+    /// Word rectangles on the reader page from the last render.
+    pub fn word_areas(&self) -> Vec<Rect> {
+        self.word_boxes.iter().map(|w| w.rect).collect()
+    }
+
     pub fn apply_action<D: Display>(&mut self, action: Action, display: &mut D) {
         if !matches!(action, Action::ShowAccents(_)) {
             self.accent_key = None;
@@ -1309,6 +1346,7 @@ impl Shell {
             }
             Action::OpenLibrary => {
                 let was_reader = self.state.screen == Screen::Reader;
+                self.clear_word_selection_state();
                 self.state.screen = Screen::Library;
                 self.state.reader_overlay_open = false;
                 self.state.toc_open = false;
@@ -1327,6 +1365,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenPair => {
+                self.clear_word_selection_state();
                 self.state.screen = Screen::Pair;
                 self.state.pair_editing_url = false;
                 self.state.kbd_shift = false;
@@ -1334,27 +1373,32 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenTopics => {
+                self.clear_word_selection_state();
                 self.state.screen = Screen::Topics;
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenTopicDetail(tid) => {
+                self.clear_word_selection_state();
                 self.state.selected_topic_id = Some(tid);
                 self.state.topic_detail_page = 0;
                 self.state.screen = Screen::TopicDetail;
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenSync => {
+                self.clear_word_selection_state();
                 self.state.clear_status();
                 self.state.screen = Screen::Sync;
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenSettings => {
+                self.clear_word_selection_state();
                 self.state.revert_confirmation_armed = false;
                 self.state.wifi_editing = WifiEditField::None;
                 self.state.screen = Screen::Settings;
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenWifi => {
+                self.clear_word_selection_state();
                 self.state.screen = Screen::Wifi;
                 self.state.wifi_editing = WifiEditField::None;
                 self.state.kbd_shift = false;
@@ -1416,6 +1460,7 @@ impl Shell {
             Action::OpenBook(idx)
                 if self.state.books.get(idx).is_some_and(|b| b.needs_download) =>
             {
+                self.clear_word_selection_state();
                 let book = &self.state.books[idx];
                 let (id, title) = (book.id.clone(), book.title.clone());
                 self.state.status_menu_book = None;
@@ -1425,6 +1470,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenBook(idx) => {
+                self.clear_word_selection_state();
                 self.state.status_menu_book = None;
                 // Parsing a large book takes seconds on the Kobo CPU: show
                 // that something is happening instead of a frozen library.
@@ -1515,6 +1561,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenNotes => {
+                self.clear_word_selection_state();
                 self.state.screen = Screen::Notes;
                 self.render(display, RefreshMode::Partial);
             }
@@ -1606,9 +1653,7 @@ impl Shell {
                 self.state.scrubber_preview_page = None;
                 self.state.goto_page_open = false;
                 self.state.goto_page_draft.clear();
-                self.word_select_mode = false;
-                self.word_select_editing_active = false;
-                self.active_selection = None;
+                self.clear_word_selection_state();
                 self.slider_draft = None;
                 self.active_slider = None;
                 self.render(display, RefreshMode::Partial);
@@ -1872,6 +1917,7 @@ impl Shell {
             }
             Action::OpenHighlight(idx) => {
                 if self.state.open_highlight(idx) {
+                    self.clear_word_selection_state();
                     self.render(display, RefreshMode::Partial);
                 }
             }
@@ -1927,6 +1973,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenTopicPicker => {
+                self.clear_word_selection_state();
                 self.state.topic_search_query.clear();
                 self.state.kbd_shift = false;
                 self.state.kbd_symbols = false;
@@ -1958,6 +2005,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenNoteComposer => {
+                self.clear_word_selection_state();
                 let existing = self
                     .state
                     .active_highlight_index
@@ -2233,6 +2281,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenStorage => {
+                self.clear_word_selection_state();
                 self.state.storage_page = 0;
                 self.state.storage_selected_book_ids.clear();
                 self.state.pending_removal = None;
@@ -2296,6 +2345,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::OpenBookSearch => {
+                self.clear_word_selection_state();
                 self.state.open_book_search();
                 self.render(display, RefreshMode::Partial);
             }
@@ -2323,6 +2373,7 @@ impl Shell {
             }
             Action::SelectBookSearchHit(idx) => {
                 if self.state.select_book_search_hit(idx) {
+                    self.clear_word_selection_state();
                     self.render(display, RefreshMode::Full);
                 }
             }
@@ -2445,13 +2496,64 @@ impl Shell {
 
     pub(crate) fn register_hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Action) {
         if w > 0.0 && h > 0.0 {
+            let mut rect = Rect {
+                x: x.max(0.0) as u32,
+                y: y.max(0.0) as u32,
+                width: w as u32,
+                height: h as u32,
+            };
+            let drawn = rect;
+            // Every pointer target is at least 9 mm (TAP_H) in both directions
+            // and stays on the display. Documented exceptions are the compact
+            // on-screen keyboard/keypad keys, tab labels that share a row, and
+            // highlighted text lines inside a page.
+            let dpi = self.state.viewport_dpi.clamp(160, 400) as f32;
+            let min_tap = (crate::ui::TAP_H * dpi / 300.0).round() as u32;
+            let (expand_w, expand_h) = match &action {
+                Action::Noop => (false, false),
+                // In-page highlighted lines follow the text line box; passage
+                // cards on Notes/Topic Detail are normal touch targets.
+                Action::OpenHighlight(_) => (
+                    self.state.screen != Screen::Reader,
+                    self.state.screen != Screen::Reader,
+                ),
+                Action::KeyChar(_)
+                | Action::KeyBackspace
+                | Action::ToggleShift
+                | Action::ToggleSymbols
+                | Action::KeyWikilinkPrefix
+                | Action::ShowAccents(_)
+                | Action::DismissAccents
+                | Action::GoToPageDigit(_)
+                | Action::GoToPageBackspace
+                | Action::CloseGoToPage => (false, false),
+                Action::SetSettingsTab(_)
+                | Action::SetLibraryFilter(_)
+                | Action::SetNotesFilter(_)
+                | Action::FilterKind(_) => (false, true),
+                _ => (true, true),
+            };
+            if expand_w && rect.width < min_tap {
+                let grow = min_tap - rect.width;
+                rect.x = rect.x.saturating_sub(grow / 2);
+                rect.width = min_tap;
+            }
+            if expand_h && rect.height < min_tap {
+                let grow = min_tap - rect.height;
+                rect.y = rect.y.saturating_sub(grow / 2);
+                rect.height = min_tap;
+            }
+            let vw = self.state.viewport_w;
+            let vh = self.state.viewport_h;
+            if vw > 0 && vh > 0 {
+                rect.width = rect.width.min(vw);
+                rect.height = rect.height.min(vh);
+                rect.x = rect.x.min(vw - rect.width);
+                rect.y = rect.y.min(vh - rect.height);
+            }
             self.hit_zones.push(HitZone {
-                rect: Rect {
-                    x: x.max(0.0) as u32,
-                    y: y.max(0.0) as u32,
-                    width: w as u32,
-                    height: h as u32,
-                },
+                rect,
+                drawn,
                 action,
             });
         }
@@ -2551,6 +2653,41 @@ mod tests {
         // Page buttons step through Notes pages.
         shell.apply_action(Action::NotesNextPage, &mut display);
         assert_eq!(shell.state.notes_page, 0, "one page clamps back to 0");
+    }
+
+    #[test]
+    fn a_highlight_is_drawn_only_in_its_own_paragraph() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let para = shell.word_boxes[0].paragraph_index;
+        assert!(shell.word_boxes.iter().any(|w| w.paragraph_index != para));
+        shell.apply_action(Action::HighlightParagraph(para), &mut display);
+        let idx = shell.state.active_highlight_index.expect("highlighted");
+        shell.state.highlights[idx].start_char = Some(0);
+        shell.state.highlights[idx].end_char = Some(12);
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        let own = shell
+            .paragraph_zones
+            .iter()
+            .find(|(_, p)| *p == para)
+            .expect("paragraph on the page")
+            .0;
+        let marks: Vec<_> = shell
+            .hit_zones
+            .iter()
+            .filter(|z| z.action == Action::OpenHighlight(idx))
+            .collect();
+        assert!(!marks.is_empty());
+        for mark in marks {
+            let middle = mark.rect.y + mark.rect.height / 2;
+            assert!(
+                middle >= own.y && middle < own.y + own.height,
+                "{:?} is outside {own:?}",
+                mark.rect
+            );
+        }
     }
 
     #[test]
@@ -5300,6 +5437,23 @@ mod tests {
         assert!(shell
             .take_signals()
             .contains(&ShellSignal::RequestRevertToNickel));
+    }
+
+    #[test]
+    fn an_enlarged_tap_area_never_covers_a_neighbour() {
+        let mut shell = Shell::new(AppState::sample(), fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.render(&mut display, RefreshMode::Full);
+        shell.hit_zones.clear();
+        shell.register_hit(0.0, 400.0, 1072.0, 400.0, Action::Noop);
+        shell.register_hit(100.0, 500.0, 300.0, 120.0, Action::OpenSync);
+        shell.register_hit(100.0, 620.0, 300.0, 20.0, Action::OpenNotes);
+        // Inside the first control, also in the margin of the second.
+        assert_eq!(shell.zone_at(200, 610, |_| false), Some(Action::OpenSync));
+        assert_eq!(shell.zone_at(200, 630, |_| false), Some(Action::OpenNotes));
+        // Below the second control there is only the panel: its margin counts.
+        assert_eq!(shell.zone_at(200, 660, |_| false), Some(Action::OpenNotes));
+        assert_eq!(shell.zone_at(200, 780, |_| false), Some(Action::Noop));
     }
 
     #[test]

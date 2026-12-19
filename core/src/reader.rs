@@ -300,6 +300,8 @@ pub struct BookDocument {
     /// Empty for EPUBs and for old page-per-chapter documents (fallback:
     /// `chapter.spine_index + 1`).
     pub pdf_page_map: Vec<Vec<Vec<PdfPageSpan>>>,
+    /// For EPUBs: styles, images and page layouts of the paragraphs.
+    pub rich: Option<std::sync::Arc<crate::layout::RichDocument>>,
 }
 
 impl BookDocument {
@@ -324,6 +326,7 @@ impl BookDocument {
         paragraphs: Vec<String>,
     ) -> Self {
         let chapter_title = chapter_title.into();
+        let paragraph_count = paragraphs.len();
         let toc = vec![TocEntry {
             title: chapter_title.clone(),
             chapter_index: 0,
@@ -343,6 +346,15 @@ impl BookDocument {
             }],
             toc,
             pdf_page_map: Vec::new(),
+            rich: Some(std::sync::Arc::new(crate::layout::RichDocument::new(
+                vec![crate::layout::RichChapter {
+                    paragraphs: vec![Default::default(); paragraph_count],
+                    ..Default::default()
+                }],
+                HashMap::new(),
+                None,
+                None,
+            ))),
         }
     }
 
@@ -366,24 +378,24 @@ impl BookDocument {
 
         let mut toc_labels: HashMap<String, String> = HashMap::new();
         if let Some(ncx_href) = opf.ncx_href.as_ref() {
-            let ncx_full = join_zip_path(&opf_dir, ncx_href);
+            let ncx_full = zip_entry_path(&archive, &opf_dir, ncx_href);
             if let Ok(ncx_xml) =
                 read_zip_string_with_budget(&mut archive, &ncx_full, &mut text_budget)
             {
                 for (src, label) in parse_ncx_nav_points(&ncx_xml) {
-                    let clean_src = src.split('#').next().unwrap_or(&src).to_string();
+                    let clean_src = percent_decode_href(src.split('#').next().unwrap_or(&src));
                     toc_labels.entry(clean_src).or_insert(label);
                 }
             }
         }
         // EPUB 3 navigation document fallback (or when the NCX is missing).
         if let Some(nav_href) = opf.nav_href.as_ref() {
-            let nav_full = join_zip_path(&opf_dir, nav_href);
+            let nav_full = zip_entry_path(&archive, &opf_dir, nav_href);
             if let Ok(nav_xml) =
                 read_zip_string_with_budget(&mut archive, &nav_full, &mut text_budget)
             {
                 for (src, label) in parse_nav_labels(&nav_xml) {
-                    let clean_src = src.split('#').next().unwrap_or(&src).to_string();
+                    let clean_src = percent_decode_href(src.split('#').next().unwrap_or(&src));
                     toc_labels.entry(clean_src).or_insert(label);
                 }
             }
@@ -417,7 +429,7 @@ impl BookDocument {
             } else if !has_document_extension(href) {
                 continue;
             }
-            let full_href = join_zip_path(&opf_dir, href);
+            let full_href = zip_entry_path(&archive, &opf_dir, href);
             let xhtml =
                 match read_zip_string_with_budget(&mut archive, &full_href, &mut text_budget) {
                     Ok(xhtml) => xhtml,
@@ -448,7 +460,10 @@ impl BookDocument {
             // A file without its own TOC label or heading continues the
             // previous section (split chapters, poems after a title page):
             // keep that title and do not list it in Contents.
-            let own_title = toc_labels.get(href).cloned().or(heading);
+            let own_title = toc_labels
+                .get(&percent_decode_href(href))
+                .cloned()
+                .or(heading);
             let title = match (&own_title, chapters.last()) {
                 (Some(t), _) => t.clone(),
                 (None, Some(prev)) => prev.title.clone(),
@@ -500,14 +515,12 @@ impl BookDocument {
                     .or(Some(crate::hyphenation::Language::English))
             }
         };
-        let rich = crate::layout::RichDocument {
-            chapters: rich_chapters,
-            images: rich_images,
-            source_path: Some(path.as_ref().to_path_buf()),
+        let rich = crate::layout::RichDocument::new(
+            rich_chapters,
+            rich_images,
+            Some(path.as_ref().to_path_buf()),
             language,
-            cover_href: None,
-        };
-        crate::layout::register_rich_document(&file_sha256, rich);
+        );
 
         Ok(Self {
             title: opf.title,
@@ -518,6 +531,7 @@ impl BookDocument {
             chapters,
             toc,
             pdf_page_map: Vec::new(),
+            rich: Some(std::sync::Arc::new(rich)),
         })
     }
 
@@ -544,7 +558,7 @@ impl BookDocument {
             let Some(href) = opf.manifest.get(idref) else {
                 continue;
             };
-            let full_href = join_zip_path(&opf_dir, href);
+            let full_href = zip_entry_path(&archive, &opf_dir, href);
             let xhtml =
                 match read_zip_string_with_budget(&mut archive, &full_href, &mut text_budget) {
                     Ok(xhtml) => xhtml,
@@ -594,6 +608,7 @@ impl BookDocument {
             chapters,
             toc,
             pdf_page_map: Vec::new(),
+            rich: None,
         })
     }
 
@@ -804,6 +819,7 @@ impl BookDocument {
             chapters,
             toc,
             pdf_page_map,
+            rich: None,
         })
     }
 
@@ -1474,7 +1490,6 @@ pub(crate) fn epub_page_locator_offset(
     )
 }
 
-/// Spine position named by an EPUB CFI (`epubcfi(/6/N!…)` → N/2 - 1).
 /// Paragraph index named by a paragraph-level EPUB CFI (`/4/N` -> N/2 - 1).
 pub fn cfi_paragraph_index(cfi: &str) -> Option<usize> {
     let after = cfi.split("!/4/").nth(1)?;
@@ -1507,6 +1522,23 @@ pub fn page_for_locator_start(
                     && p.paragraphs.iter().any(|pp| pp.paragraph_index == para)
             })
         })
+}
+
+/// Old-layout page that a saved position names. The page index counts only
+/// when that page starts where the locator says: the type settings may have
+/// changed since the position was saved.
+pub fn legacy_page_index(
+    old_pages: &[RenderedPage],
+    page_index: usize,
+    locator: &str,
+) -> Option<usize> {
+    if old_pages
+        .get(page_index)
+        .is_some_and(|p| p.locator == locator)
+    {
+        return Some(page_index);
+    }
+    old_pages.iter().position(|p| p.locator == locator)
 }
 
 /// Map the first words of an old-layout page onto the page holding the same
@@ -1576,6 +1608,7 @@ pub fn map_legacy_page_words_by_text(
     map_legacy_page_words(new_pages, old_pages, old_page_index)
 }
 
+/// Spine position named by an EPUB CFI (`epubcfi(/6/N!…)` → N/2 - 1).
 pub fn cfi_spine_index(cfi: &str) -> Option<usize> {
     let rest = cfi.split("/6/").nth(1)?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1670,6 +1703,17 @@ fn join_zip_path(dir: &Path, href: &str) -> String {
         }
     }
     parts.join("/")
+}
+
+/// Archive name of a manifest or TOC href. Hrefs are URLs, so a name that is
+/// not in the archive as written is percent-decoded ("CR%21.html").
+fn zip_entry_path<R: Read + Seek>(archive: &zip::ZipArchive<R>, dir: &Path, href: &str) -> String {
+    let raw = join_zip_path(dir, href);
+    if archive.index_for_name(&raw).is_some() {
+        raw
+    } else {
+        join_zip_path(dir, &percent_decode_href(href))
+    }
 }
 
 fn parse_container_rootfile(xml: &str) -> Option<String> {
@@ -2774,6 +2818,28 @@ fn normalize_whitespace(s: &str) -> String {
 }
 
 #[cfg(test)]
+mod legacy_position_tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_page_index_counts_only_when_its_locator_agrees() {
+        let page = |i: usize, para: usize| RenderedPage {
+            global_page_index: i,
+            chapter_index: 0,
+            chapter_title: String::new(),
+            locator: epub_page_locator(0, para),
+            paragraphs: Vec::new(),
+        };
+        let pages = [page(0, 0), page(1, 3), page(2, 3), page(3, 7)];
+        let at = |index, para| legacy_page_index(&pages, index, &epub_page_locator(0, para));
+        assert_eq!(at(2, 3), Some(2));
+        assert_eq!(at(2, 7), Some(3));
+        assert_eq!(at(9, 3), Some(1));
+        assert_eq!(at(1, 5), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -3241,6 +3307,7 @@ mod pagination_fit_tests {
             toc: Vec::new(),
             chapters,
             pdf_page_map: Vec::new(),
+            rich: None,
         };
         let start = std::time::Instant::now();
         let res = search_book(&doc, &[], "Holderlin", 200);

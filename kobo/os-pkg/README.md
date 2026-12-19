@@ -48,12 +48,20 @@ See [spec/04-hardware.md](../../spec/04-hardware.md) for the reasons behind each
   Delete `/mnt/onboard/.adds/ruelle/enabled` (or create
   an empty file `/mnt/onboard/.adds/ruelle/revert`) and reboot.
   Nickel is not running, so this needs a Ruelle screen that works.
-- **Automatic crash-loop guard:** If `ruelle-shell` crashes, or hangs and is
-  killed by the watchdog, 3 times within 10 minutes,
-  `ruelle-boot.sh` automatically removes `enabled`,
+- **Automatic crash-loop guard:** If `ruelle-shell` crashes, hangs and is
+  killed by the watchdog, or exits 0 without clearing `enabled`, 3 times within
+  10 minutes, `ruelle-boot.sh` pauses between restarts, then removes `enabled`,
   writes `/mnt/onboard/.adds/ruelle/crash-revert`, powers off Wi-Fi, and hands
   off straight to stock Kobo Nickel. It does not detect a Ruelle that runs but draws
   nothing on the screen.
+- **Daemon and relaunch supervision:** If `ruelled` dies while the shell runs
+  (not stopped by the boot shim), Wi-Fi is powered off, the stale socket is
+  removed, and `ruelled` restarts after a pause that grows to 60 s. The shell
+  stays open. A relaunch (exit 4) whose new boot shim is
+  missing restarts `ruelled` before the next shell start, and repeated relaunch
+  requests are bounded without counting as crashes.
+- **Log size cap:** `shell.log`, `ruelled.log`, and `wifi.log` in `/tmp` are
+  truncated in place to keep each below 256 KB, keeping the newest part.
 - **Full uninstall:** Run `/mnt/onboard/.adds/ruelle/scripts/uninstall.sh` in a shell
   on the Kobo (SSH). It restores the saved `rcS` and removes the udev rule. It does not
   touch `Books/`, `Ruelle-Highlights.md`, or the files in `.adds/ruelle`. The release

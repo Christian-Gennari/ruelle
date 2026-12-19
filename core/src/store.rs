@@ -500,48 +500,33 @@ impl RuelleStore {
     // ---- Books ----
 
     pub fn upsert_book(&self, book: &StoredBook) -> Result<()> {
-        let tags_json = serde_json::to_string(&book.shelf_tags).unwrap_or_else(|_| "[]".into());
-        self.conn.execute(
-            "INSERT INTO books(
-                id, title, author, format, file_path, file_sha256, file_size,
-                cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
-                work_id, has_file, removed_from_device
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                CASE WHEN ?13 IS NOT NULL AND trim(?13) != '' AND EXISTS(
-                    SELECT 1 FROM books
-                    WHERE work_id = ?13 AND removed_from_device = 1
-                ) THEN 1 ELSE 0 END)
-             ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                author = excluded.author,
-                format = excluded.format,
-                file_path = COALESCE(excluded.file_path, books.file_path),
-                file_sha256 = CASE WHEN excluded.file_sha256 != '' THEN excluded.file_sha256 ELSE books.file_sha256 END,
-                file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE books.file_size END,
-                cover_sha256 = COALESCE(excluded.cover_sha256, books.cover_sha256),
-                shelf_tags_json = excluded.shelf_tags_json,
-                reading_status = excluded.reading_status,
-                updated_at = excluded.updated_at,
-                deleted = excluded.deleted,
-                work_id = COALESCE(excluded.work_id, books.work_id),
-                has_file = excluded.has_file",
-            params![
-                book.id,
-                book.title,
-                book.author,
-                book.format,
-                book.file_path,
-                book.file_sha256,
-                book.file_size as i64,
-                book.cover_sha256,
-                tags_json,
-                book.reading_status,
-                book.updated_at,
-                if book.deleted { 1 } else { 0 },
-                book.work_id,
-                if book.has_file { 1 } else { 0 },
-            ],
+        upsert_book_on(&self.conn, book)
+    }
+
+    /// Applies a library sync batch and its cursor in one transaction so a
+    /// power loss never leaves half of a 2000-book catalog written.
+    pub fn apply_library_sync(
+        &self,
+        books: &[StoredBook],
+        clear_files: &[String],
+        cursor: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for book in books {
+            upsert_book_on(&tx, book)?;
+        }
+        for id in clear_files {
+            tx.execute(
+                "UPDATE books SET file_path = NULL WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO sync_kv(key, value) VALUES ('library_cursor', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![cursor],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1695,6 +1680,52 @@ impl RuelleStore {
         }
         Ok(md)
     }
+}
+
+fn upsert_book_on(conn: &Connection, book: &StoredBook) -> Result<()> {
+    let tags_json = serde_json::to_string(&book.shelf_tags).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO books(
+            id, title, author, format, file_path, file_sha256, file_size,
+            cover_sha256, shelf_tags_json, reading_status, updated_at, deleted,
+            work_id, has_file, removed_from_device
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+            CASE WHEN ?13 IS NOT NULL AND trim(?13) != '' AND EXISTS(
+                SELECT 1 FROM books
+                WHERE work_id = ?13 AND removed_from_device = 1
+            ) THEN 1 ELSE 0 END)
+         ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            author = excluded.author,
+            format = excluded.format,
+            file_path = COALESCE(excluded.file_path, books.file_path),
+            file_sha256 = CASE WHEN excluded.file_sha256 != '' THEN excluded.file_sha256 ELSE books.file_sha256 END,
+            file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE books.file_size END,
+            cover_sha256 = COALESCE(excluded.cover_sha256, books.cover_sha256),
+            shelf_tags_json = excluded.shelf_tags_json,
+            reading_status = excluded.reading_status,
+            updated_at = excluded.updated_at,
+            deleted = excluded.deleted,
+            work_id = COALESCE(excluded.work_id, books.work_id),
+            has_file = excluded.has_file",
+        params![
+            book.id,
+            book.title,
+            book.author,
+            book.format,
+            book.file_path,
+            book.file_sha256,
+            book.file_size as i64,
+            book.cover_sha256,
+            tags_json,
+            book.reading_status,
+            book.updated_at,
+            if book.deleted { 1 } else { 0 },
+            book.work_id,
+            if book.has_file { 1 } else { 0 },
+        ],
+    )?;
+    Ok(())
 }
 
 fn has_sqlite_header(path: &Path) -> Result<bool> {

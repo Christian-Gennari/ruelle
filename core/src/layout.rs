@@ -17,7 +17,7 @@ use crate::reader::{
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// Bumped whenever pagination or the cached line layout changes its meaning.
 /// Saved reading positions written with an older layout are migrated by
@@ -236,16 +236,34 @@ pub struct RichChapter {
     pub language: Option<Language>,
 }
 
-#[derive(Debug, Clone, Default)]
+type CachedLayout = Option<(LayoutKey, Arc<Vec<RichPageLayout>>)>;
+
+#[derive(Debug, Default)]
 pub struct RichDocument {
     pub chapters: Vec<RichChapter>,
     pub images: HashMap<String, (u32, u32)>,
     pub source_path: Option<PathBuf>,
     pub language: Option<Language>,
-    pub cover_href: Option<String>,
+    /// Page layouts of the last pagination; dropped with the document.
+    layout: Mutex<CachedLayout>,
 }
 
 impl RichDocument {
+    pub fn new(
+        chapters: Vec<RichChapter>,
+        images: HashMap<String, (u32, u32)>,
+        source_path: Option<PathBuf>,
+        language: Option<Language>,
+    ) -> Self {
+        Self {
+            chapters,
+            images,
+            source_path,
+            language,
+            layout: Mutex::new(None),
+        }
+    }
+
     pub fn chapter_language(&self, chapter: usize) -> Option<Language> {
         self.chapters
             .get(chapter)
@@ -341,64 +359,14 @@ pub struct RichRuleBox {
     pub height: f32,
 }
 
-struct RichEntry {
-    doc: Arc<RichDocument>,
-    layout: Option<(LayoutKey, Arc<Vec<RichPageLayout>>)>,
-}
-
-#[derive(Default)]
-struct Registry {
-    entries: HashMap<String, RichEntry>,
-    order: Vec<String>,
-}
-
-fn registry() -> &'static Mutex<Registry> {
-    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
-}
-
-/// Attach rich parse metadata to the document whose SHA-256 is `hash`.
-pub fn register_rich_document(hash: &str, doc: RichDocument) {
-    if hash.is_empty() {
-        return;
-    }
-    let Ok(mut reg) = registry().lock() else {
-        return;
-    };
-    if !reg.entries.contains_key(hash) {
-        reg.order.push(hash.to_string());
-    }
-    reg.entries.insert(
-        hash.to_string(),
-        RichEntry {
-            doc: Arc::new(doc),
-            layout: None,
-        },
-    );
-    while reg.order.len() > 6 {
-        let old = reg.order.remove(0);
-        reg.entries.remove(&old);
-    }
-}
-
 /// Rich metadata for a parsed EPUB, if it has one.
 pub fn rich_document(doc: &BookDocument) -> Option<Arc<RichDocument>> {
-    if doc.file_sha256.is_empty() {
-        return None;
-    }
-    let reg = registry().lock().ok()?;
-    reg.entries.get(&doc.file_sha256).map(|e| e.doc.clone())
+    doc.rich.clone()
 }
 
-fn store_layout(doc: &BookDocument, key: LayoutKey, pages: Arc<Vec<RichPageLayout>>) {
-    if doc.file_sha256.is_empty() || pages.is_empty() {
-        return;
-    }
-    let Ok(mut reg) = registry().lock() else {
-        return;
-    };
-    if let Some(entry) = reg.entries.get_mut(&doc.file_sha256) {
-        entry.layout = Some((key, pages));
+fn store_layout(doc: &RichDocument, key: LayoutKey, pages: Arc<Vec<RichPageLayout>>) {
+    if let Ok(mut layout) = doc.layout.lock() {
+        *layout = (!pages.is_empty()).then_some((key, pages));
     }
 }
 
@@ -410,29 +378,11 @@ pub fn rich_pages_for(
     typo: &TypographySettings,
     frame: PageFrame,
 ) -> Option<(Arc<RichDocument>, Arc<Vec<RichPageLayout>>)> {
-    if doc.file_sha256.is_empty() {
-        return None;
-    }
+    let rich = doc.rich.as_ref()?;
     let key = LayoutKey::new(width, height, typo, frame);
-    let reg = registry().lock().ok()?;
-    let entry = reg.entries.get(&doc.file_sha256)?;
-    let (stored_key, pages) = entry.layout.as_ref()?;
-    if *stored_key != key {
-        return None;
-    }
-    Some((entry.doc.clone(), pages.clone()))
-}
-
-/// Drop any cached layout for a document without dropping its rich parse data.
-pub fn invalidate_layout(doc: &BookDocument) {
-    if doc.file_sha256.is_empty() {
-        return;
-    }
-    if let Ok(mut reg) = registry().lock() {
-        if let Some(entry) = reg.entries.get_mut(&doc.file_sha256) {
-            entry.layout = None;
-        }
-    }
+    let layout = rich.layout.lock().ok()?;
+    let (stored_key, pages) = layout.as_ref()?;
+    (*stored_key == key).then(|| (rich.clone(), pages.clone()))
 }
 
 /// Image bytes for a resource href stored inside the rich document's EPUB.
@@ -1059,7 +1009,7 @@ fn layout_plain_ascii(
     let right_indent = block.indent_right_em * base_size;
     let first_indent = block.indent_first_em * base_size;
     let full_avail = (max_w - left_indent - right_indent).max(20.0);
-    let space_stretch_limit = 0.85f32;
+    let space_stretch_limit = 4.0f32;
     let bytes = text.as_bytes();
 
     PLAIN_SCRATCH.with(|cell| {
@@ -1112,9 +1062,9 @@ fn layout_plain_ascii(
         }
         let mut items: Vec<LaidItem> = Vec::with_capacity(total / 7 + 2);
         let mut line = LineState::new(true);
-        let mut first_line_pending = true;
 
-        for &word0 in scratch.words.iter().take(total) {
+        for (word_index, &word0) in scratch.words.iter().take(total).enumerate() {
+            let last_word = word_index + 1 == total;
             let mut word = word0;
             loop {
                 let avail_line =
@@ -1153,7 +1103,13 @@ fn layout_plain_ascii(
                         }
                     }
                 }
-                if justify && n_cands == 0 && (5..=48).contains(&wslice.len()) {
+                // The last word is not hyphenated: a fragment alone on the last
+                // line reads badly.
+                if justify
+                    && n_cands == 0
+                    && !(last_word && line.has_content)
+                    && (5..=48).contains(&wslice.len())
+                {
                     if let Some(l) = lang {
                         let list = cached_pattern_candidates(
                             measure,
@@ -1192,7 +1148,7 @@ fn layout_plain_ascii(
                             line.end_byte = word.start + break_chars;
                             line.hyphenated = true;
                             finalize_line(
-                                std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                                std::mem::replace(&mut line, LineState::new(false)),
                                 align,
                                 full_avail,
                                 left_indent,
@@ -1202,7 +1158,6 @@ fn layout_plain_ascii(
                                 space_stretch_limit,
                                 &mut items,
                             );
-                            first_line_pending = false;
                             let rest_start = word.start + resume_chars;
                             let rest_w = measure.measure(
                                 &text[rest_start..word.end],
@@ -1252,7 +1207,7 @@ fn layout_plain_ascii(
                         line.end_byte = word.start + prefix_chars;
                         line.hyphenated = cand.synthetic;
                         finalize_line(
-                            std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                            std::mem::replace(&mut line, LineState::new(false)),
                             align,
                             full_avail,
                             left_indent,
@@ -1262,7 +1217,6 @@ fn layout_plain_ascii(
                             space_stretch_limit,
                             &mut items,
                         );
-                        first_line_pending = false;
                         let rest_start = cand.resume as usize;
                         let rest_w = measure.measure(
                             &text[rest_start..word.end],
@@ -1283,7 +1237,7 @@ fn layout_plain_ascii(
                 }
                 if line.has_content {
                     finalize_line(
-                        std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                        std::mem::replace(&mut line, LineState::new(false)),
                         align,
                         full_avail,
                         left_indent,
@@ -1293,7 +1247,6 @@ fn layout_plain_ascii(
                         space_stretch_limit,
                         &mut items,
                     );
-                    first_line_pending = false;
                     continue;
                 }
                 // A single word wider than the whole line: split at chars.
@@ -1327,7 +1280,7 @@ fn layout_plain_ascii(
                 line.width = best_w;
                 line.has_content = true;
                 finalize_line(
-                    std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                    std::mem::replace(&mut line, LineState::new(false)),
                     align,
                     full_avail,
                     left_indent,
@@ -1337,7 +1290,6 @@ fn layout_plain_ascii(
                     space_stretch_limit,
                     &mut items,
                 );
-                first_line_pending = false;
                 let rest_start = word.start + split;
                 let rest_w = if word.end - rest_start <= 512 {
                     measure.measure(&text[rest_start..word.end], base_face, base_styled_size)
@@ -1391,7 +1343,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
     let soft_breaks = para.soft_breaks();
     let forced_breaks = para.forced_breaks();
     let images = para.inline_images();
-    let space_stretch_limit = 0.85f32;
+    let space_stretch_limit = 4.0f32;
     let plain_para = para.extra.is_none();
     let has_forced = !forced_breaks.is_empty();
     let has_images = !images.is_empty();
@@ -1578,7 +1530,11 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
                         }
                     }
                 }
-                if justify && n_cands == 0 && lang.is_some() && (5..=48).contains(&word.char_len())
+                if justify
+                    && n_cands == 0
+                    && !(word.byte_end >= text_len && line.has_content)
+                    && lang.is_some()
+                    && (5..=48).contains(&word.char_len())
                 {
                     if let Some(l) = lang {
                         if let (Some((cs, cb)), Some((ce, eb))) = (core_start, core_end) {
@@ -1644,7 +1600,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
                         line.hyphenated = synthetic;
                         pending_space = false;
                         finalize_line(
-                            std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                            std::mem::replace(&mut line, LineState::new(false)),
                             align,
                             full_avail,
                             left_indent,
@@ -1694,7 +1650,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
             if line.has_content {
                 // Move the whole word to the next line.
                 finalize_line(
-                    std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                    std::mem::replace(&mut line, LineState::new(false)),
                     align,
                     full_avail,
                     left_indent,
@@ -1858,7 +1814,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
             line.has_content = true;
             pending_space = false;
             finalize_line(
-                std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                std::mem::replace(&mut line, LineState::new(false)),
                 align,
                 full_avail,
                 left_indent,
@@ -1914,7 +1870,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
             }
             if line.has_content {
                 finalize_line(
-                    std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                    std::mem::replace(&mut line, LineState::new(false)),
                     align,
                     full_avail,
                     left_indent,
@@ -1936,7 +1892,7 @@ pub fn layout_paragraph(req: &RichLayoutRequest, measure: &mut dyn GlyphMeasure)
         if let Some(&(img_idx, at_char)) = pending_images.first() {
             if line.has_content {
                 finalize_line(
-                    std::mem::replace(&mut line, LineState::new(first_line_pending)),
+                    std::mem::replace(&mut line, LineState::new(false)),
                     align,
                     full_avail,
                     left_indent,
@@ -2098,10 +2054,13 @@ impl PageAccum {
     }
 }
 
-fn fit_image(iw: u32, ih: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+/// Picture size on the page: its own size next to the text (a book pixel is
+/// 1/16 of the body type, as in a browser), shrunk to fit. A small icon stays
+/// small.
+fn fit_image(iw: u32, ih: u32, max_w: f32, max_h: f32, base_font: f32) -> (f32, f32) {
     let iw = iw.max(1) as f32;
     let ih = ih.max(1) as f32;
-    let scale = (max_w / iw).min(max_h / ih).max(0.01);
+    let scale = (max_w / iw).min(max_h / ih).min(base_font / 16.0).max(0.01);
     ((iw * scale).max(1.0), (ih * scale).max(1.0))
 }
 
@@ -2162,7 +2121,6 @@ pub fn paginate_rich(
     frame: PageFrame,
     measure: &dyn LineMeasure,
 ) -> Option<(Vec<RenderedPage>, Arc<Vec<RichPageLayout>>)> {
-    invalidate_layout(doc);
     let max_w = viewport_w
         .saturating_sub(typo.margin_px.saturating_mul(2))
         .max(200) as f32;
@@ -2274,6 +2232,12 @@ pub fn paginate_rich(
                     flush_page(&mut acc, &mut pages, &mut layouts, &chapter.paragraphs);
                     y = frame.first_baseline;
                 }
+            }
+
+            // Large type at the top of a page starts lower, so its letters stay
+            // inside the top margin.
+            if acc.is_empty() {
+                y = y.max(frame.first_baseline + (block_size - base_font) * 0.9);
             }
 
             let has_inline_images = items.iter().any(|i| matches!(i, LaidItem::Image { .. }));
@@ -2453,7 +2417,7 @@ pub fn paginate_rich(
     }
     let layouts = Arc::new(layouts);
     store_layout(
-        doc,
+        rich,
         LayoutKey::new(viewport_w, viewport_h, typo, frame),
         layouts.clone(),
     );
@@ -2527,7 +2491,7 @@ fn place_image_box(
 ) -> bool {
     let max_h = body_h;
     let (mut w, mut h) = if full_fit {
-        fit_image(iw, ih, max_w, max_h)
+        fit_image(iw, ih, max_w, max_h, base_font)
     } else {
         let target_h = (ih as f32).min(base_font * 1.25).max(4.0);
         let scale = target_h / ih.max(1) as f32;
@@ -2668,5 +2632,18 @@ fn flow_inline_image(
 impl PageAccum {
     fn clear_anchor(&mut self) {
         self.anchor_para = None;
+    }
+}
+
+#[cfg(test)]
+mod image_size_tests {
+    use super::fit_image;
+
+    #[test]
+    fn pictures_fit_the_page_and_icons_stay_small() {
+        let fit = |w, h| fit_image(w, h, 960.0, 1300.0, 48.0);
+        assert_eq!(fit(12, 12), (36.0, 36.0));
+        assert_eq!(fit(480, 240), (960.0, 480.0));
+        assert_eq!(fit(1000, 2600), (500.0, 1300.0));
     }
 }

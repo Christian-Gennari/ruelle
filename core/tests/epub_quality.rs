@@ -1059,3 +1059,68 @@ fn svg_cover_is_extracted() {
     assert!(text.contains("<svg"));
     assert!(text.contains("Reading"));
 }
+
+#[test]
+fn percent_encoded_manifest_names_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("encoded.epub");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    for (name, body) in [
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "OEBPS/content.opf",
+            r#"<package><metadata><title>T</title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="a" href="Text/CR%21%20one.html" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="a"/></spine></package>"#,
+        ),
+        (
+            "OEBPS/toc.ncx",
+            r#"<ncx><navMap><navPoint><navLabel><text>First</text></navLabel><content src="Text/CR%21%20one.html#top"/></navPoint></navMap></ncx>"#,
+        ),
+        (
+            "OEBPS/Text/CR! one.html",
+            "<html><body><p>The words are here.</p></body></html>",
+        ),
+    ] {
+        z.start_file(name, opts).unwrap();
+        z.write_all(body.as_bytes()).unwrap();
+    }
+    z.finish().unwrap();
+    let doc = BookDocument::open(&path).unwrap();
+    assert_eq!(doc.chapters[0].paragraphs, ["The words are here."]);
+    assert_eq!(doc.toc[0].title, "First");
+}
+
+#[test]
+fn only_the_first_line_of_a_paragraph_is_marked_first() {
+    let doc = BookDocument::from_paragraphs("T", "A", "C", vec![long_paragraph(2_000); 3]);
+    let typo = TypographySettings::default();
+    let frame = default_frame(&typo, 1448);
+    let measure = TestMeasure;
+    Paginator::paginate_with(
+        &doc,
+        1072,
+        1448,
+        &typo,
+        Some(Layout {
+            measure: &measure,
+            frame,
+        }),
+    );
+    let (_, pages) = layout::rich_pages_for(&doc, 1072, 1448, &typo, frame).unwrap();
+    let mut lines = 0;
+    for unit in pages.iter().flat_map(|p| &p.units) {
+        if let layout::RichUnit::Line(line) = unit {
+            lines += 1;
+            assert_eq!(
+                line.flags & layout::LINE_FIRST != 0,
+                line.start_char == 0,
+                "line at {}",
+                line.start_char
+            );
+        }
+    }
+    assert!(lines > 20);
+}

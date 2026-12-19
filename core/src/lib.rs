@@ -48,6 +48,17 @@ pub enum Screen {
     Wifi,
 }
 
+impl Screen {
+    /// True while a book is open, also behind its search, topic and note
+    /// screens.
+    pub fn in_book(self) -> bool {
+        matches!(
+            self,
+            Self::Reader | Self::BookSearch | Self::TopicPicker | Self::NoteComposer
+        )
+    }
+}
+
 /// In-app Ruelle update state shown in Settings (#89).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateState {
@@ -752,6 +763,19 @@ impl Book {
         if self.current_page >= self.total_pages {
             self.current_page = self.total_pages - 1;
         }
+        if self.is_pdf() && self.pdf_anchor.is_some_and(|(tp, _)| tp != usize::MAX) {
+            let current = self.current_page;
+            let updated = self.pages.get(current).and_then(|page| {
+                let first = page.paragraphs.first()?;
+                let page1 = self.document.pdf_page_for_char(
+                    page.chapter_index,
+                    first.paragraph_index,
+                    first.start_char,
+                )?;
+                Some((current, page1.saturating_sub(1)))
+            });
+            self.pdf_anchor = updated;
+        }
         if let Some(back) = self.jump_back_page {
             self.jump_back_page = Some(back.min(self.total_pages - 1));
         }
@@ -1044,6 +1068,18 @@ fn count_highlights(
         }
     }
     (by_book, by_topic)
+}
+
+/// Mirror the status transition `RuelleStore::save_progress` makes in SQLite
+/// so the live library entry does not disagree with a reopened state.
+fn sync_reading_status_from_progress(book: &mut Book) {
+    if book.percent >= 98 {
+        book.reading_status = "finished".into();
+    } else if !book.reading_status.eq_ignore_ascii_case("finished")
+        && (book.percent > 0 || book.current_page > 0)
+    {
+        book.reading_status = "reading".into();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2332,6 +2368,7 @@ impl AppState {
         self.goto_page_open = false;
         self.goto_page_draft.clear();
         self.annotation_sheet_open = true;
+        self.persist_active_progress();
         true
     }
 
@@ -2432,8 +2469,8 @@ impl AppState {
             book.place_at_saved_progress(prog.as_ref());
         } else if let (Some(saved), Some(page)) = (prog.as_ref(), book.active_page()) {
             // Keep the new pagination on disk so the next launch does not
-            // migrate the same old position twice.
-            let now = Utc::now().to_rfc3339();
+            // migrate the same old position twice. The reader did not move,
+            // so this must not win over a newer position from sync.
             let _ = self.store.save_progress(&StoredProgress {
                 book_id: book.id.clone(),
                 locator: page.locator.clone(),
@@ -2441,11 +2478,11 @@ impl AppState {
                 page_index: book.current_page,
                 total_pages: book.total_pages,
                 percent: book.percent,
-                updated_at: now,
+                updated_at: saved.updated_at.clone(),
                 remote_locator: saved.remote_locator.clone(),
                 remote_percent: saved.remote_percent,
                 remote_updated_at: saved.remote_updated_at.clone(),
-                dirty: true,
+                dirty: saved.dirty,
             });
         }
         // Saved reading positions from the paragraph-only locator format were
@@ -2470,8 +2507,10 @@ impl AppState {
                 {
                     let doc = self.books[idx].document.clone();
                     let pages = self.books[idx].pages.clone();
+                    let by_locator =
+                        || reader::page_for_locator_start(&doc, &pages, &saved.locator);
                     let mapped = if saved.page_index == 0 {
-                        reader::page_for_locator_start(&doc, &pages, &saved.locator)
+                        by_locator()
                     } else {
                         let scaled = self.scaled_typography();
                         let frame = self.page_frame.unwrap_or(PageFrame {
@@ -2494,11 +2533,11 @@ impl AppState {
                                 &scaled,
                                 layout,
                             );
-                            reader::map_legacy_page_words_by_text(
-                                &pages,
-                                &old_pages,
-                                saved.page_index,
-                            )
+                            reader::legacy_page_index(&old_pages, saved.page_index, &saved.locator)
+                                .and_then(|old| {
+                                    reader::map_legacy_page_words_by_text(&pages, &old_pages, old)
+                                })
+                                .or_else(by_locator)
                         } else {
                             let old_pages = Paginator::legacy_paginate_with(
                                 &doc,
@@ -2507,7 +2546,11 @@ impl AppState {
                                 &scaled,
                                 layout,
                             );
-                            reader::map_legacy_page_words(&pages, &old_pages, saved.page_index)
+                            reader::legacy_page_index(&old_pages, saved.page_index, &saved.locator)
+                                .and_then(|old| {
+                                    reader::map_legacy_page_words(&pages, &old_pages, old)
+                                })
+                                .or_else(by_locator)
                         }
                     };
                     if let Some(page_idx) = mapped {
@@ -2537,11 +2580,11 @@ impl AppState {
                                 page_index: page_idx,
                                 total_pages: self.books[idx].total_pages,
                                 percent: self.books[idx].percent,
-                                updated_at: Utc::now().to_rfc3339(),
+                                updated_at: saved.updated_at.clone(),
                                 remote_locator: saved.remote_locator.clone(),
                                 remote_percent: saved.remote_percent,
                                 remote_updated_at: saved.remote_updated_at.clone(),
-                                dirty: true,
+                                dirty: saved.dirty,
                             });
                         }
                     }
@@ -2892,7 +2935,20 @@ impl AppState {
                 book.current_page = pdf_page.min(book.total_pages.saturating_sub(1));
                 book.chapter_title = book.page_title_at(book.current_page);
             } else if ok {
-                let text_page = book.text_page_for_pdf_page(pdf_page);
+                let restored = if book.pdf_anchor.is_none() {
+                    book.saved_progress.as_ref().and_then(|prog| {
+                        (prog.total_pages == book.pages.len()
+                            && prog.page_index < book.pages.len()
+                            && book
+                                .pages
+                                .get(prog.page_index)
+                                .is_some_and(|p| p.locator == prog.locator))
+                        .then_some(prog.page_index)
+                    })
+                } else {
+                    None
+                };
+                let text_page = restored.unwrap_or_else(|| book.text_page_for_pdf_page(pdf_page));
                 book.current_page = text_page;
                 book.total_pages = book.pages.len().max(1);
                 if book.pdf_anchor.is_some_and(|(tp, _)| tp == usize::MAX) {
@@ -2909,6 +2965,9 @@ impl AppState {
                 book.current_page = pdf_page.min(book.total_pages.saturating_sub(1));
                 book.chapter_title = format!("Page {}", book.current_page + 1);
             }
+        }
+        if idx == self.active_book_index {
+            self.persist_open_book();
         }
         let loaded_book = self.books.get(idx);
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
@@ -3216,6 +3275,14 @@ impl AppState {
         true
     }
 
+    /// Saves the position after a reflow. Outside the reader this must not
+    /// run: a position read on another device would lose to this one.
+    fn persist_open_book(&mut self) {
+        if self.screen.in_book() {
+            self.persist_active_progress();
+        }
+    }
+
     fn persist_active_progress(&mut self) {
         let Some(book) = self.books.get_mut(self.active_book_index) else {
             return;
@@ -3261,6 +3328,7 @@ impl AppState {
                 remote_updated_at: None,
                 dirty: true,
             });
+            sync_reading_status_from_progress(book);
             return;
         }
         // The running head follows the page even when nothing is saved.
@@ -3307,6 +3375,7 @@ impl AppState {
             remote_updated_at: None,
             dirty: true,
         });
+        sync_reading_status_from_progress(book);
     }
 
     pub fn highlights_for_book(&self, book_id: &str) -> usize {
@@ -4039,6 +4108,7 @@ impl AppState {
         f(&mut self.typography);
         self.persist_typography();
         self.repaginate_all();
+        self.persist_open_book();
     }
 
     /// Typography change that also changes the renderer's page frame (font
@@ -4053,6 +4123,7 @@ impl AppState {
         self.page_frame = Some(frame(&self.typography));
         self.persist_typography();
         self.repaginate_all();
+        self.persist_open_book();
     }
 
     /// Light or dark page palette for the whole interface. Saved in the same
@@ -4605,7 +4676,7 @@ fn resolve_highlight_position_for(
         let mut flex_best: Option<(usize, usize)> = None;
         for ch in book.document.chapters.iter() {
             for (pi, p) in ch.paragraphs.iter().enumerate() {
-                if paragraph_contains_flexible(p, &flex_key) {
+                if find_flexible_span(p, &flex_key).is_some() {
                     let cand = (ch.index, pi);
                     let dist = |c: (usize, usize)| {
                         c.0.abs_diff(fallback.0) * 100_000 + c.1.abs_diff(fallback.1)
@@ -4625,28 +4696,6 @@ fn resolve_highlight_position_for(
 
 fn nonspace_chars(s: &str) -> Vec<char> {
     s.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-fn paragraph_contains_flexible(para: &str, key: &str) -> bool {
-    let pattern = nonspace_chars(key);
-    if pattern.len() < 4 {
-        return false;
-    }
-    let mut j = 0usize;
-    for ch in para.chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        if ch == pattern[j] {
-            j += 1;
-            if j == pattern.len() {
-                return true;
-            }
-        } else {
-            j = if ch == pattern[0] { 1 } else { 0 };
-        }
-    }
-    false
 }
 
 fn find_flexible_span(para: &str, selected: &str) -> Option<(usize, usize)> {
