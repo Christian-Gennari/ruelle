@@ -18,7 +18,9 @@ fn simple_font(doc: &mut Document) -> lopdf::ObjectId {
 
 fn stream_for(doc: &mut Document, operations: Vec<Operation>) -> lopdf::ObjectId {
     let content = Content { operations };
-    doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()))
+    let mut stream = Stream::new(dictionary! {}, content.encode().unwrap());
+    stream.compress().unwrap();
+    doc.add_object(stream)
 }
 
 fn text_ops(text: &str) -> Vec<Operation> {
@@ -33,7 +35,7 @@ fn text_ops(text: &str) -> Vec<Operation> {
 
 fn form_stream(ops: Vec<Operation>, resources: lopdf::ObjectId) -> Stream {
     let content = Content { operations: ops };
-    Stream::new(
+    let mut stream = Stream::new(
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Form",
@@ -41,7 +43,9 @@ fn form_stream(ops: Vec<Operation>, resources: lopdf::ObjectId) -> Stream {
             "Resources" => resources,
         },
         content.encode().unwrap(),
-    )
+    );
+    stream.compress().unwrap();
+    stream
 }
 
 fn finish_single_page(
@@ -344,6 +348,105 @@ fn text_positions_break_lines() {
         paragraphs,
         &vec!["First line".to_string(), "Second line".to_string()]
     );
+}
+
+#[test]
+fn deeply_nested_forms_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deep.pdf");
+
+    let mut doc = Document::with_version("1.5");
+    let font_id = simple_font(&mut doc);
+    let text_resources = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let mut child_id = doc.add_object(form_stream(text_ops("Too deep to reach."), text_resources));
+    for _ in 0..64 {
+        let resources = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Next" => child_id },
+        });
+        child_id = doc.add_object(form_stream(
+            vec![Operation::new("Do", vec!["Next".into()])],
+            resources,
+        ));
+    }
+    let page_resources = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+        "XObject" => dictionary! { "Fm" => child_id },
+    });
+    let mut ops = text_ops("Top level text.");
+    ops.push(Operation::new("Do", vec!["Fm".into()]));
+    let content_id = stream_for(&mut doc, ops);
+    let mut doc = finish_single_page(doc, page_resources, content_id);
+    save_doc(&mut doc, &path);
+
+    let text = page_text(&path);
+    assert!(text.contains("Top level text."), "got: {text}");
+}
+
+#[test]
+fn empty_pages_keep_their_original_page_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.pdf");
+
+    let mut doc = Document::with_version("1.5");
+    let font_id = simple_font(&mut doc);
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let first_content = stream_for(&mut doc, Vec::new());
+    let second_content = stream_for(
+        &mut doc,
+        vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![50.into(), 700.into()]),
+            Operation::new(
+                "Tj",
+                vec![Object::string_literal("Text on the second page.")],
+            ),
+            Operation::new("ET", vec![]),
+        ],
+    );
+    let pages_id = doc.new_object_id();
+    let page1 = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => first_content,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+    });
+    let page2 = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => second_content,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page1.into(), page2.into()],
+            "Count" => 2,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    save_doc(&mut doc, &path);
+
+    let doc = BookDocument::open(&path).unwrap();
+    assert_eq!(doc.chapters.len(), 2);
+    assert_eq!(doc.chapters[0].paragraphs, vec!["[PDF Page 1]"]);
+    assert!(doc.chapters[1]
+        .paragraphs
+        .join(" ")
+        .contains("Text on the second page."));
+    assert_eq!(doc.chapters[1].index, 1);
 }
 
 #[test]
