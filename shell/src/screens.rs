@@ -10,7 +10,7 @@ use crate::ui::{
     count_label, fit_wrapped_text, ButtonIcon, CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H,
     CONTROL_COL, NAV_H, TAP_H,
 };
-use crate::{Action, Metrics, Shell, SliderKind, SliderZone};
+use crate::{Action, FontPack, Metrics, NotesLayout, Shell, SliderKind, SliderZone};
 use ruelle_core::reader::{BookFormat, Typeface};
 use ruelle_core::{
     DisplayTab, DownloadPolicy, LibraryFilter, NotesFilter, PdfViewMode, PdfZoom, Screen,
@@ -38,6 +38,45 @@ fn brand_amber() -> Color {
 /// One topic chip on the annotation sheet: id, label, kind, attached.
 type SheetChip = (String, String, Option<String>, bool);
 type SheetRows = Vec<Vec<SheetChip>>;
+
+fn passage_height_for(
+    fonts: &FontPack,
+    m: Metrics,
+    w: f32,
+    quote: &str,
+    note: &str,
+    has_topics: bool,
+) -> f32 {
+    let max_w = w - m.margin(w) * 2.0;
+    let qs = m.sp(34.0);
+    let mut h = m.px(36.0) + m.sp(20.0) + m.px(18.0);
+    h += wrap_clamped_len(&fonts.serif, quote, qs, max_w, 4) as f32 * qs * 1.42;
+    if !note.trim().is_empty() {
+        let ns = m.sp(30.0);
+        h += m.px(10.0)
+            + wrap_clamped_len(&fonts.serif_italic, note, ns, max_w, 2) as f32 * ns * 1.4;
+    }
+    if has_topics {
+        h += m.px(14.0) + m.sp(22.0);
+    }
+    h + m.px(32.0)
+}
+
+fn note_heights_for(
+    fonts: &FontPack,
+    m: Metrics,
+    w: f32,
+    highlights: &[ruelle_core::Highlight],
+    has_topics: &[bool],
+) -> Vec<f32> {
+    highlights
+        .iter()
+        .zip(has_topics)
+        .map(|(hl, &has_topics)| {
+            passage_height_for(fonts, m, w, &hl.selected_text, &hl.note, has_topics)
+        })
+        .collect()
+}
 
 impl Shell {
     /// The `r.` glyph centred on `cx` with its top at `y`.
@@ -633,7 +672,12 @@ impl Shell {
             y += row_h;
         }
 
-        if self.state.library_entries().is_empty() {
+        if !self
+            .state
+            .books
+            .iter()
+            .any(|b| b.has_file || b.file_path.is_some())
+        {
             self.draw_library_empty(pixmap, m, y, bottom, is_color);
             if show_keyboard {
                 self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
@@ -789,28 +833,21 @@ impl Shell {
             y += m.px(8.0);
         }
 
-        let filtered: Vec<(usize, String, String, u8, bool)> = self
+        let filtered: Vec<usize> = self
             .state
             .filtered_books()
             .into_iter()
-            .map(|(i, b)| {
-                (
-                    i,
-                    b.title.clone(),
-                    b.author.clone(),
-                    b.percent,
-                    b.needs_download,
-                )
-            })
+            .map(|(i, _)| i)
             .collect();
-        self.last_library_filtered_count = filtered.len();
+        let filtered_len = filtered.len();
+        self.last_library_filtered_count = filtered_len;
         let count = if search_has_query {
-            match filtered.len() {
+            match filtered_len {
                 1 => "1 match".to_string(),
                 n => format!("{n} matches"),
             }
         } else {
-            match filtered.len() {
+            match filtered_len {
                 1 => "1 book".to_string(),
                 n => format!("{n} books"),
             }
@@ -836,7 +873,7 @@ impl Shell {
             Some(&count),
         );
 
-        if filtered.is_empty() {
+        if filtered_len == 0 {
             let cy = (y + bottom) / 2.0 - m.px(48.0);
             let msg = if search_has_query {
                 let q = truncate_to_width(
@@ -918,10 +955,10 @@ impl Shell {
         };
         let per_first = fit(avail_first).0 * cols;
         let per_rest = fit(avail_rest).0 * cols;
-        let total_pages = if filtered.len() <= per_first {
+        let total_pages = if filtered_len <= per_first {
             1
         } else {
-            1 + (filtered.len() - per_first).div_ceil(per_rest)
+            1 + (filtered_len - per_first).div_ceil(per_rest)
         };
         self.last_library_total_pages = total_pages;
         if self.state.library_page >= total_pages {
@@ -937,12 +974,23 @@ impl Shell {
         } else {
             per_first + (page - 1) * per_rest
         }
-        .min(filtered.len());
-        let end = (start + per_page).min(filtered.len());
+        .min(filtered_len);
+        let end = (start + per_page).min(filtered_len);
+        let visible: Vec<(usize, String, String, u8, bool)> = filtered[start..end]
+            .iter()
+            .map(|&idx| {
+                let b = &self.state.books[idx];
+                (
+                    idx,
+                    b.title.clone(),
+                    b.author.clone(),
+                    b.percent,
+                    b.needs_download,
+                )
+            })
+            .collect();
 
-        for (n, (idx, title, author, percent, needs_download)) in
-            filtered[start..end].iter().enumerate()
-        {
+        for (n, (idx, title, author, percent, needs_download)) in visible.iter().enumerate() {
             let col = n % cols;
             let row = n / cols;
             let x = margin + col as f32 * (cover_w + gap);
@@ -1322,53 +1370,51 @@ impl Shell {
         y = self.tabs(pixmap, m, y + m.px(8.0), &tabs, None);
         draw_hline(pixmap, margin, y, w - margin, ink::wash(), m.px(2.0));
 
-        let topics: Vec<TopicRow> = self
-            .state
-            .filtered_topics("")
-            .into_iter()
-            .map(|t| {
-                (
-                    t.id.clone(),
-                    t.name.clone(),
-                    self.state
-                        .kind_name(t.kind_id.as_deref())
-                        .map(str::to_string),
-                    t.description.clone(),
-                    self.state.highlights_for_topic(&t.id),
-                )
-            })
-            .collect();
-
-        if topics.is_empty() {
-            let cy = (y + bottom) / 2.0 - m.px(40.0);
-            draw_text_centered(
-                pixmap,
-                &self.fonts.display,
-                "No topics yet",
-                m.sp(52.0),
-                w / 2.0,
-                cy,
-                ink::ink(),
-            );
-            return;
-        }
-
         let gutter = m.px(84.0);
         let row_h = m.px(132.0);
         let list_top = y + m.px(8.0);
         let pager_h = m.px(TAP_H);
         let per_page = (((bottom - list_top - pager_h) / row_h).floor() as usize).max(1);
-        let total_pages = topics.len().div_ceil(per_page).max(1);
-        if self.state.topics_page >= total_pages {
-            self.state.topics_page = total_pages - 1;
-        }
-        let page = self.state.topics_page;
-        let start = page * per_page;
-        let end = (start + per_page).min(topics.len());
+        let (total_pages, page, visible) = {
+            let topics = self.state.filtered_topics("");
+            if topics.is_empty() {
+                let cy = (y + bottom) / 2.0 - m.px(40.0);
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.display,
+                    "No topics yet",
+                    m.sp(52.0),
+                    w / 2.0,
+                    cy,
+                    ink::ink(),
+                );
+                return;
+            }
+            let total_pages = topics.len().div_ceil(per_page).max(1);
+            let page = self.state.topics_page.min(total_pages - 1);
+            let start = (page * per_page).min(topics.len());
+            let end = (start + per_page).min(topics.len());
+            let visible: Vec<TopicRow> = topics[start..end]
+                .iter()
+                .map(|t| {
+                    (
+                        t.id.clone(),
+                        t.name.clone(),
+                        self.state
+                            .kind_name(t.kind_id.as_deref())
+                            .map(str::to_string),
+                        t.description.clone(),
+                        self.state.highlights_for_topic(&t.id),
+                    )
+                })
+                .collect();
+            (total_pages, page, visible)
+        };
+        self.state.topics_page = page;
 
         let mut last_letter: Option<char> = None;
         let mut ry = list_top;
-        for (tid, name, kind, desc, count) in &topics[start..end] {
+        for (tid, name, kind, desc, count) in &visible {
             let letter = name
                 .chars()
                 .next()
@@ -1639,19 +1685,31 @@ impl Shell {
 
     /// Height `passage` will use for an entry, without drawing it.
     fn passage_height(&self, m: Metrics, w: f32, quote: &str, note: &str, has_topics: bool) -> f32 {
-        let max_w = w - m.margin(w) * 2.0;
-        let qs = m.sp(34.0);
-        let mut h = m.px(36.0) + m.sp(20.0) + m.px(18.0);
-        h += wrap_clamped_len(&self.fonts.serif, quote, qs, max_w, 4) as f32 * qs * 1.42;
-        if !note.trim().is_empty() {
-            let ns = m.sp(30.0);
-            h += m.px(10.0)
-                + wrap_clamped_len(&self.fonts.serif_italic, note, ns, max_w, 2) as f32 * ns * 1.4;
+        passage_height_for(&self.fonts, m, w, quote, note, has_topics)
+    }
+
+    /// Same page split as `page_ranges`, reading heights through `indices`.
+    fn page_ranges_for_indices(
+        heights: &[f32],
+        indices: &[usize],
+        avail: f32,
+    ) -> Vec<(usize, usize)> {
+        let mut pages = Vec::new();
+        let mut start = 0;
+        let mut used = 0.0;
+        for (pos, &idx) in indices.iter().enumerate() {
+            let h = heights.get(idx).copied().unwrap_or(0.0);
+            if pos > start && used + h > avail {
+                pages.push((start, pos));
+                start = pos;
+                used = 0.0;
+            }
+            used += h;
         }
-        if has_topics {
-            h += m.px(14.0) + m.sp(22.0);
+        if start < indices.len() || pages.is_empty() {
+            pages.push((start, indices.len()));
         }
-        h + m.px(32.0)
+        pages
     }
 
     /// Split entries of the given heights into pages that each fit `avail`.
@@ -1829,19 +1887,41 @@ impl Shell {
 
         let pager_h = m.px(TAP_H);
         let limit = bottom - pager_h;
-        let heights: Vec<f32> = indices
-            .iter()
-            .map(|&i| {
-                self.state.highlights.get(i).map_or(0.0, |hl| {
-                    let has_topics = hl
-                        .topic_ids
+        let font_scale = m.sp(100.0).to_bits();
+        let cached = self.notes_layout.as_ref().is_some_and(|layout| {
+            layout.width == pixmap.width()
+                && layout.font_scale == font_scale
+                && layout.highlight_len == self.state.highlights.len()
+        });
+        if !cached {
+            let has_topics: Vec<bool> = self
+                .state
+                .highlights
+                .iter()
+                .map(|hl| {
+                    hl.topic_ids
                         .iter()
-                        .any(|t| self.state.topic_name(t).is_some());
-                    self.passage_height(m, w, &hl.selected_text, &hl.note, has_topics)
+                        .any(|t| self.state.topic_name(t).is_some())
                 })
-            })
-            .collect();
-        let pages = Self::page_ranges(&heights, limit - y);
+                .collect();
+            let highlights = &self.state.highlights;
+            let fonts = &self.fonts;
+            let heights = note_heights_for(fonts, m, w, highlights, &has_topics);
+            self.notes_layout = Some(NotesLayout {
+                width: pixmap.width(),
+                font_scale,
+                highlight_len: self.state.highlights.len(),
+                heights,
+            });
+        }
+        let pages = {
+            let heights = &self
+                .notes_layout
+                .as_ref()
+                .expect("notes layout cached")
+                .heights;
+            Self::page_ranges_for_indices(heights, &indices, limit - y)
+        };
         let total_pages = pages.len();
         if self.state.notes_page >= total_pages {
             self.state.notes_page = total_pages - 1;
