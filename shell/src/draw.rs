@@ -1428,23 +1428,41 @@ pub fn decode_image_to_pixmap(bytes: &[u8]) -> Option<Pixmap> {
     decode_image_to_pixmap_with_fonts(bytes, None)
 }
 
+/// Largest image payload handed to the decoder.
+const MAX_DECODED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest image side the decoder will accept.
+const MAX_IMAGE_DIM: u32 = 6000;
+/// Largest image pixel count the decoder will allocate for (about 16 MB + pixmap).
+const MAX_IMAGE_PIXELS: u64 = 4_000_000;
+
 /// Decode PNG, JPEG or simple SVG bytes. SVG text uses the bundled fonts when
 /// a `FontPack` is supplied.
 pub fn decode_image_to_pixmap_with_fonts(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
+    if bytes.is_empty() || bytes.len() > MAX_DECODED_IMAGE_BYTES {
+        return None;
+    }
     if let Some(pm) = try_decode_svg(bytes, fonts) {
         return Some(pm);
     }
-    const MAX_DIM: u32 = 6000;
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().ok()?;
         let info = reader.info();
         let (w, h) = (info.width, info.height);
-        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        if w == 0
+            || h == 0
+            || w > MAX_IMAGE_DIM
+            || h > MAX_IMAGE_DIM
+            || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS
+        {
             return None;
         }
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let buf_len = reader.output_buffer_size();
+        if buf_len as u64 > MAX_IMAGE_PIXELS * 4 {
+            return None;
+        }
+        let mut buf = vec![0u8; buf_len];
         let out_info = reader.next_frame(&mut buf).ok()?;
         let raw = &buf[..out_info.buffer_size()];
         let mut pm = Pixmap::new(w, h)?;
@@ -1503,7 +1521,12 @@ pub fn decode_image_to_pixmap_with_fonts(bytes: &[u8], fonts: Option<&FontPack>)
         let mut decoder = zune_jpeg::JpegDecoder::new_with_options(bytes, opts);
         decoder.decode_headers().ok()?;
         let (w, h) = decoder.dimensions()?;
-        if w == 0 || h == 0 || w as u32 > MAX_DIM || h as u32 > MAX_DIM {
+        if w == 0
+            || h == 0
+            || w as u32 > MAX_IMAGE_DIM
+            || h as u32 > MAX_IMAGE_DIM
+            || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
+        {
             return None;
         }
         let rgba = decoder.decode().ok()?;
@@ -2362,9 +2385,24 @@ fn xml_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Largest SVG coordinate or length accepted.
+const MAX_SVG_NUMBER: f32 = 1_000_000.0;
+/// Largest SVG output side (pixels).
+const MAX_SVG_SIDE: f32 = 1600.0;
+/// Largest SVG transform ratio accepted from viewBox units to pixels.
+const MAX_SVG_SCALE: f32 = 10_000.0;
+/// Most SVG elements rasterised from one file.
+const MAX_SVG_ELEMENTS: usize = 20_000;
+/// Most tokens accepted in one path `d` attribute.
+const MAX_SVG_PATH_TOKENS: usize = 100_000;
+/// Longest text label drawn from one SVG `<text>` element (bytes).
+const MAX_SVG_TEXT_BYTES: usize = 4096;
+
 fn parse_svg_num(raw: &str) -> Option<f32> {
     let t = raw.trim().trim_end_matches("px").trim();
-    t.parse::<f32>().ok()
+    t.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && v.abs() <= MAX_SVG_NUMBER)
 }
 
 fn parse_svg_color(raw: &str) -> Option<Color> {
@@ -2373,6 +2411,9 @@ fn parse_svg_color(raw: &str) -> Option<Color> {
         return None;
     }
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         let parse = |a: &str| u8::from_str_radix(a, 16).ok();
         return match hex.len() {
             3 => {
@@ -2450,7 +2491,12 @@ fn svg_path_data(d: &str) -> Option<tiny_skia::Path> {
     let mut cx = 0.0f32;
     let mut cy = 0.0f32;
     let mut started = false;
+    let mut seen = 0usize;
     while let Some(tok) = tokens.next() {
+        seen += 1;
+        if seen > MAX_SVG_PATH_TOKENS {
+            return None;
+        }
         if tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
             cmd = tok.chars().next().unwrap();
             if cmd == 'Z' || cmd == 'z' {
@@ -2458,7 +2504,7 @@ fn svg_path_data(d: &str) -> Option<tiny_skia::Path> {
                 continue;
             }
         }
-        let num = |t: Option<&str>| t.and_then(|s| s.parse::<f32>().ok());
+        let num = |t: Option<&str>| t.and_then(parse_svg_num);
         match cmd {
             'M' | 'm' => {
                 let x = num(Some(tok))?;
@@ -2543,9 +2589,13 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
             let nums: Vec<f32> = v
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter_map(|n| n.parse().ok())
+                .filter(|v: &f32| v.is_finite() && v.abs() <= MAX_SVG_NUMBER)
                 .collect();
-            (nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0)
-                .then_some((nums[0], nums[1], nums[2], nums[3]))
+            if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                Some((nums[0], nums[1], nums[2], nums[3]))
+            } else {
+                None
+            }
         });
     let (vbx, vby, vbw, vbh) = vb.unwrap_or((0.0, 0.0, 600.0, 900.0));
     let w = xml_attr(root_tag, "width")
@@ -2556,19 +2606,34 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
         .and_then(|s| parse_svg_num(&s))
         .filter(|v| *v > 0.0)
         .unwrap_or(vbh);
-    let cap = 1600.0f32;
-    let scale = (cap / w.max(h)).clamp(0.01, 1.0);
-    let out_w = (w * scale).round().max(1.0) as u32;
-    let out_h = (h * scale).round().max(1.0) as u32;
+    let max_dim = w.max(h);
+    let scale = if max_dim > MAX_SVG_SIDE {
+        MAX_SVG_SIDE / max_dim
+    } else {
+        1.0
+    };
+    let out_w = (w * scale).round().clamp(1.0, MAX_SVG_SIDE) as u32;
+    let out_h = (h * scale).round().clamp(1.0, MAX_SVG_SIDE) as u32;
     let mut pm = Pixmap::new(out_w, out_h)?;
     pm.fill(Color::WHITE);
     let sx = out_w as f32 / vbw;
     let sy = out_h as f32 / vbh;
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || sx <= 0.0
+        || sy <= 0.0
+        || sx > MAX_SVG_SCALE
+        || sy > MAX_SVG_SCALE
+    {
+        return None;
+    }
     let tx = |x: f32| (x - vbx) * sx;
     let ty = |y: f32| (y - vby) * sy;
 
     let mut i = svg_tag_end + 1;
     let lower = text.to_ascii_lowercase();
+    let mut elements = 0usize;
+    let mut has_text_close = true;
     while let Some(rel_start) = lower[i..].find('<') {
         let start = i + rel_start;
         let Some(rel_end) = text[start..].find('>') else {
@@ -2577,6 +2642,10 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
         let end = start + rel_end;
         let tag_content = text[start + 1..end].trim();
         i = end + 1;
+        elements += 1;
+        if elements > MAX_SVG_ELEMENTS {
+            break;
+        }
         if tag_content.is_empty() || tag_content.starts_with('!') || tag_content.starts_with('?') {
             continue;
         }
@@ -2679,13 +2748,13 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
             }),
             "path" => get_attr("d").and_then(|d| svg_path_data(&d)),
             "text" => {
-                if !self_close {
+                if !self_close && has_text_close {
                     if let Some(close_rel) = lower[i..].find("</text>") {
                         let content_start = i;
                         let content_end = i + close_rel;
                         let content = text[content_start..content_end].trim();
                         if let Some(fonts) = fonts {
-                            if !content.is_empty() {
+                            if !content.is_empty() && content.len() <= MAX_SVG_TEXT_BYTES {
                                 let x =
                                     get_attr("x").and_then(|v| parse_svg_num(&v)).unwrap_or(0.0);
                                 let y =
@@ -2712,6 +2781,8 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
                             }
                         }
                         i = content_end + "</text>".len();
+                    } else {
+                        has_text_close = false;
                     }
                 }
                 continue;
