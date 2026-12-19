@@ -53,7 +53,6 @@ pub enum Action {
     ToggleReaderOverlay,
     CloseReaderOverlay,
     CloseReaderModal,
-    ToggleFooterProgress,
     ScrubberPreview(usize),
     ConfirmScrubberJump,
     OpenGoToPage,
@@ -76,7 +75,6 @@ pub enum Action {
     CycleLineHeight,
     ToggleTypeface,
     SetFullRefreshInterval(u32),
-    SetPageChrome(bool),
     /// Long-press on a library book: Not started / Reading / Finished.
     OpenStatusMenu(usize),
     CloseStatusMenu,
@@ -417,7 +415,6 @@ impl Shell {
             m,
             spec.height as f32,
             typo.font_size_px,
-            typo.page_chrome,
         ));
 
         let mode = match requested_mode {
@@ -1254,10 +1251,6 @@ impl Shell {
                 self.active_selection = None;
                 self.render(display, RefreshMode::Partial);
             }
-            Action::ToggleFooterProgress => {
-                self.state.toggle_footer_progress();
-                self.render_typing(display);
-            }
             Action::ScrubberPreview(page) => {
                 let last = self
                     .state
@@ -1417,10 +1410,6 @@ impl Shell {
                     }
                     self.render(display, RefreshMode::Partial);
                 }
-            }
-            Action::SetPageChrome(shown) => {
-                self.state.set_page_chrome(shown);
-                self.render(display, RefreshMode::Full);
             }
             Action::SetFullRefreshInterval(pages) => {
                 self.state.set_full_refresh_interval(pages);
@@ -2137,31 +2126,115 @@ mod tests {
     }
 
     #[test]
-    fn hidden_header_and_footer_give_the_text_more_lines() {
+    fn reading_is_full_screen_and_centre_tap_opens_menu_without_reflowing() {
         let fonts = FontPack::load_default().expect("fonts embedded");
-        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut state = AppState::sample();
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..30 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Paragraph {i}: Tranquillity is nothing else than the good ordering of the mind, kept steady on every page."
+                ));
+            }
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        let mut shell = Shell::new(state, fonts);
         let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
         shell.apply_action(Action::OpenBook(0), &mut display);
-        let text_height = |shell: &Shell| {
-            let f = shell.state.page_frame.expect("frame set by render");
-            f.last_baseline - f.first_baseline
-        };
-        let with_chrome = text_height(&shell);
-        assert!(shell.hit_center(&Action::ToggleFooterProgress).is_some());
+        let w = 1072i32;
+        let h = 1448i32;
 
-        shell.apply_action(Action::SetPageChrome(false), &mut display);
-        assert!(!shell.state.typography.page_chrome);
-        assert!(shell.hit_center(&Action::ToggleFooterProgress).is_none());
-        assert!(
-            text_height(&shell) > with_chrome + 100.0,
-            "text height {with_chrome} with header and footer, {} without",
-            text_height(&shell)
+        // Pure page: no running head or footer, the text frame uses the
+        // whole screen and no footer toggle exists.
+        let frame = shell.state.page_frame.expect("frame set by render");
+        assert!(frame.first_baseline < 120.0);
+        assert!(frame.last_baseline > 1380.0);
+        assert!(shell.hit_center(&Action::ToggleTypography).is_none());
+
+        let before_total = shell.state.active_book().unwrap().total_pages;
+        let before_locators: Vec<_> = shell
+            .state
+            .active_book()
+            .unwrap()
+            .pages
+            .iter()
+            .map(|p| p.locator.clone())
+            .collect();
+        let before_first = shell.state.active_book().unwrap().pages[0]
+            .paragraphs
+            .first()
+            .map(|p| p.text.clone())
+            .unwrap();
+        assert!(before_total >= 3);
+
+        // Centre third opens the reader menu.
+        assert!(shell.handle_input(InputEvent::TouchUp { x: w / 2, y: h / 2 }, &mut display));
+        assert!(shell.state.reader_overlay_open);
+        assert!(shell.hit_center(&Action::OpenBookSearch).is_some());
+        assert!(shell.hit_center(&Action::ToggleToc).is_some());
+        assert!(shell.hit_center(&Action::ToggleHighlightsPanel).is_some());
+        assert!(shell.hit_center(&Action::ToggleTypography).is_some());
+        assert!(shell.hit_center(&Action::OpenGoToPage).is_some());
+        // Opening the menu does not change pagination or the visible text.
+        let book = shell.state.active_book().unwrap();
+        assert_eq!(book.total_pages, before_total);
+        assert_eq!(book.current_page, 0);
+        assert_eq!(
+            book.pages
+                .iter()
+                .map(|p| p.locator.clone())
+                .collect::<Vec<_>>(),
+            before_locators
         );
-        // The reader menu still opens from the top of the page.
-        assert!(shell.hit_center(&Action::ToggleReaderOverlay).is_some());
+        assert_eq!(
+            book.pages[0]
+                .paragraphs
+                .first()
+                .map(|p| p.text.clone())
+                .unwrap(),
+            before_first
+        );
 
-        shell.apply_action(Action::SetPageChrome(true), &mut display);
-        assert_eq!(text_height(&shell), with_chrome);
+        // A second centre tap on the free page hides the menu.
+        assert!(shell.handle_input(InputEvent::TouchUp { x: w / 2, y: h / 2 }, &mut display));
+        assert!(!shell.state.reader_overlay_open);
+
+        // Side taps turn pages; the centre is not a page-turn zone.
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: w * 5 / 6,
+                y: h / 2
+            },
+            &mut display
+        ));
+        assert_eq!(shell.state.active_book().unwrap().current_page, 1);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: w / 6, y: h / 2 }, &mut display));
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+        assert!(shell.handle_input(InputEvent::TouchUp { x: w / 2, y: h / 2 }, &mut display));
+        assert!(shell.state.reader_overlay_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+    }
+
+    #[test]
+    fn old_typography_json_with_page_chrome_loads() {
+        let old = r#"{
+            "font_size_px": 52.0,
+            "line_height": 1.6,
+            "margin_px": 88,
+            "typeface": "sans",
+            "full_refresh_interval": 12,
+            "night_mode": false,
+            "footer_progress": "chapter",
+            "page_chrome": true
+        }"#;
+        let typo: ruelle_core::reader::TypographySettings =
+            serde_json::from_str(old).expect("old settings load");
+        assert_eq!(typo.font_size_px, 52.0);
+        assert_eq!(typo.line_height, 1.6);
+        assert_eq!(typo.margin_px, 88);
+        assert_eq!(typo.typeface, ruelle_core::reader::Typeface::Sans);
+        assert_eq!(typo.full_refresh_interval, 12);
+        assert!(!typo.night_mode);
     }
 
     #[test]
@@ -2476,100 +2549,85 @@ mod tests {
     }
 
     #[test]
-    fn footer_tap_toggles_book_and_chapter_progress_and_persists() {
-        use ruelle_core::reader::FooterProgressMode;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = dir.path().join("ruelle.db");
+    fn reading_position_keeps_the_same_text_across_typography_changes() {
         let fonts = FontPack::load_default().expect("fonts embedded");
-        let mut state = AppState::open(&db, 1072, 1448).expect("open");
-        // Seed a two-chapter book with multiple pages in chapter 1.
-        let mut doc = ruelle_core::reader::BookDocument::from_paragraphs(
-            "Test Book",
-            "Author",
-            "Chapter One",
-            (0..14)
-                .map(|i| {
-                    format!(
-                        "Chapter one paragraph {i}: A calm sea never made a skilled sailor, so read on through many lines of prose."
-                    )
-                })
-                .collect(),
-        );
-        doc.chapters.push(ruelle_core::reader::Chapter {
-            index: 1,
-            spine_index: 1,
-            title: "Chapter Two".into(),
-            href: "ch2.xhtml".into(),
-            paragraphs: vec!["Chapter two begins cleanly on a fresh page.".into()],
-        });
-        doc.toc.push(ruelle_core::reader::TocEntry {
-            title: "Chapter Two".into(),
-            chapter_index: 1,
-        });
-        let mut book = ruelle_core::Book {
-            id: "b-footer".into(),
-            work_id: None,
-            has_file: true,
-            title: doc.title.clone(),
-            author: doc.author.clone(),
-            format: ruelle_core::reader::BookFormat::Epub,
-            file_path: None,
-            file_size: 1024,
-            reading_status: "unread".into(),
-            shelf_tags: Vec::new(),
-            percent: 0,
-            current_page: 0,
-            total_pages: 1,
-            chapter_title: "Chapter One".into(),
-            remote_percent: None,
-            remote_locator: None,
-            last_opened_at: "2026-12-06T12:00:00Z".into(),
-            document: std::sync::Arc::new(doc),
-            pages: std::sync::Arc::new(Vec::new()),
-            chapter_page_ranges: std::sync::Arc::new(Vec::new()),
-            jump_back_page: None,
-            loaded: true,
-            saved_progress: None,
-            reflow_anchor: None,
-            open_failed: false,
-            needs_download: false,
-        };
-        book.repaginate(1072, 1448, &state.typography);
-        state.books.push(book);
-
+        let mut state = AppState::sample();
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            for i in 0..20 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Paragraph {i}: The first visible words should stay on the screen when the type changes size or measure."
+                ));
+            }
+        }
+        state.books[0].repaginate(1072, 1448, &state.typography);
         let mut shell = Shell::new(state, fonts);
         let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
         shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+        let start_words: Vec<String> = {
+            let book = shell.state.active_book().unwrap();
+            let text = book
+                .active_page()
+                .unwrap()
+                .paragraphs
+                .iter()
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+                .join(" ");
+            text.split_whitespace()
+                .take(5)
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(start_words.len(), 5);
+        for action in [
+            Action::FontLarger,
+            Action::CycleMargin,
+            Action::CycleLineHeight,
+            Action::ToggleTypeface,
+        ] {
+            shell.apply_action(action, &mut display);
+            let book = shell.state.active_book().unwrap();
+            let page_text = book
+                .active_page()
+                .unwrap()
+                .paragraphs
+                .iter()
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                page_text.contains(&start_words.join(" ")),
+                "first words {:?} moved off the page after typography change: {:?}",
+                start_words,
+                page_text
+            );
+        }
+    }
 
-        assert_eq!(
-            shell.state.typography.footer_progress,
-            FooterProgressMode::Book
-        );
-        let (first, last) = shell.state.active_book().unwrap().current_chapter_bounds();
-        assert_eq!(first, 0);
-        assert!(last >= 1, "chapter one should span multiple pages");
-        assert_eq!(
-            shell.state.active_book().unwrap().chapter_progress().0,
-            last
-        );
-
-        // Tap the footer -> switches to Chapter progress without turning page.
-        let (fx, fy) = shell
-            .hit_center(&Action::ToggleFooterProgress)
-            .expect("footer tap zone");
-        assert!(shell.handle_input(InputEvent::TouchUp { x: fx, y: fy }, &mut display));
-        assert_eq!(
-            shell.state.typography.footer_progress,
-            FooterProgressMode::Chapter
-        );
-        assert_eq!(shell.state.active_book().unwrap().current_page, 0);
-
-        // Persists across restart.
-        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
-        assert_eq!(
-            reopened.typography.footer_progress,
-            FooterProgressMode::Chapter
-        );
+    #[test]
+    fn menu_bars_show_book_title_chapter_and_percent() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        assert!(shell.state.reader_overlay_open);
+        // The top bar still has all five actions.
+        for action in [
+            Action::OpenLibrary,
+            Action::OpenBookSearch,
+            Action::ToggleToc,
+            Action::ToggleHighlightsPanel,
+            Action::ToggleTypography,
+        ] {
+            assert!(shell.hit_center(&action).is_some(), "missing {action:?}");
+        }
+        // The bottom bar carries the page scrubber and Go to page.
+        assert!(shell.scrubber_track.is_some());
+        assert!(shell.hit_center(&Action::OpenGoToPage).is_some());
     }
 
     #[test]

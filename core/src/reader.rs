@@ -74,14 +74,6 @@ pub enum Typeface {
     Sans,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum FooterProgressMode {
-    #[default]
-    Book,
-    Chapter,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TypographySettings {
@@ -92,10 +84,6 @@ pub struct TypographySettings {
     /// Pages between full e-ink flashes. `0` means only on chapter boundaries.
     pub full_refresh_interval: u32,
     pub night_mode: bool,
-    pub footer_progress: FooterProgressMode,
-    /// Running head and progress footer around the page. `false` gives the
-    /// text the whole screen; the reader menu still shows progress.
-    pub page_chrome: bool,
 }
 
 impl Default for TypographySettings {
@@ -108,8 +96,6 @@ impl Default for TypographySettings {
             typeface: Typeface::Serif,
             full_refresh_interval: 6,
             night_mode: false,
-            footer_progress: FooterProgressMode::Book,
-            page_chrome: true,
         }
     }
 }
@@ -127,8 +113,6 @@ impl TypographySettings {
             typeface: self.typeface,
             full_refresh_interval: self.full_refresh_interval,
             night_mode: self.night_mode,
-            footer_progress: self.footer_progress,
-            page_chrome: self.page_chrome,
         }
     }
 
@@ -155,13 +139,6 @@ impl TypographySettings {
             1.68
         } else {
             1.30
-        };
-    }
-
-    pub fn toggle_footer_progress(&mut self) {
-        self.footer_progress = match self.footer_progress {
-            FooterProgressMode::Book => FooterProgressMode::Chapter,
-            FooterProgressMode::Chapter => FooterProgressMode::Book,
         };
     }
 
@@ -614,10 +591,11 @@ impl Paginator {
             .max(200) as f32;
         let line_h = (typo.font_size_px * typo.line_height).max(1.0);
         let frame = layout.map(|l| l.frame).unwrap_or_else(|| {
-            let vertical_chrome = ((viewport_h as f32) * 0.18).clamp(180.0, 270.0);
+            // The reader text owns the whole screen, with only narrow paper
+            // margins above the first and below the last baseline.
             PageFrame {
-                first_baseline: vertical_chrome * 0.55,
-                last_baseline: viewport_h as f32 - vertical_chrome * 0.45,
+                first_baseline: 36.0 + typo.font_size_px,
+                last_baseline: viewport_h as f32 - 36.0,
                 paragraph_gap: typo.font_size_px * 0.52,
             }
         });
