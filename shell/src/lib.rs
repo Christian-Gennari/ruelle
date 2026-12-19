@@ -355,7 +355,10 @@ fn changed_rect(old: &[u8], new: &[u8], width: u32, height: u32) -> Option<Rect>
 /// so pagination never puts more on a page than can be drawn.
 struct FontLineMeasure {
     serif: ab_glyph::FontArc,
+    serif_italic: ab_glyph::FontArc,
+    serif_bold: ab_glyph::FontArc,
     sans: ab_glyph::FontArc,
+    sans_bold: ab_glyph::FontArc,
 }
 
 impl ruelle_core::reader::LineMeasure for FontLineMeasure {
@@ -371,6 +374,24 @@ impl ruelle_core::reader::LineMeasure for FontLineMeasure {
             ruelle_core::reader::Typeface::Sans => &self.sans,
         };
         draw::wrap_text(font, text, font_px, max_w)
+    }
+
+    fn rich_layout_supported(&self) -> bool {
+        true
+    }
+
+    fn layout_rich(
+        &self,
+        request: &ruelle_core::layout::RichLayoutRequest<'_>,
+    ) -> Option<Vec<ruelle_core::layout::LaidItem>> {
+        Some(draw::layout_rich(
+            request,
+            &self.serif,
+            &self.serif_italic,
+            &self.serif_bold,
+            &self.sans,
+            &self.sans_bold,
+        ))
     }
 }
 
@@ -436,7 +457,10 @@ impl Shell {
     pub fn new(mut state: AppState, fonts: FontPack) -> Self {
         state.set_line_measure(std::sync::Arc::new(FontLineMeasure {
             serif: fonts.serif.clone(),
+            serif_italic: fonts.serif_italic.clone(),
+            serif_bold: fonts.display.clone(),
             sans: fonts.sans.clone(),
+            sans_bold: fonts.sans_bold.clone(),
         }));
         Self {
             state,

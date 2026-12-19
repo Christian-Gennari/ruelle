@@ -1,6 +1,11 @@
 //! Low-level e-ink typography and vector drawing primitives (`tiny-skia` + `ab_glyph`).
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
+use ruelle_core::layout::{
+    block_base_style, font_face, inline_style_at, is_nbsp, transform_text, FontFace, GlyphMeasure,
+    InlineStyle, LaidItem, RichImageBox, RichLayoutRequest, RichLineBox, RichParagraph,
+};
+use ruelle_core::reader::Typeface;
 use ruelle_protocol::HighlightColour;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -595,16 +600,19 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
     #[inline]
     fn ascii_kern(&mut self, prev_byte: u8, byte: u8) -> f32 {
         if self.metrics.ascii_kern.is_empty() {
-            let glyphs = self.metrics.ascii_glyphs;
-            let mut table = vec![0.0f32; 128 * 128];
-            for (prev, row) in table.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-                for (curr, slot) in row.iter_mut().enumerate() {
-                    *slot = self.scaled.kern(glyphs[prev], glyphs[curr]);
-                }
-            }
-            self.metrics.ascii_kern = table;
+            self.metrics.ascii_kern = vec![f32::NAN; 128 * 128];
         }
-        self.metrics.ascii_kern[((prev_byte as usize) << 7) | byte as usize]
+        let idx = ((prev_byte as usize) << 7) | byte as usize;
+        let kern = self.metrics.ascii_kern[idx];
+        if kern.is_nan() {
+            let first = self.metrics.ascii_glyphs[prev_byte as usize];
+            let second = self.metrics.ascii_glyphs[byte as usize];
+            let kern = self.scaled.kern(first, second);
+            self.metrics.ascii_kern[idx] = kern;
+            kern
+        } else {
+            kern
+        }
     }
 
     #[inline]
@@ -1247,6 +1255,15 @@ pub fn draw_tracked(
 /// paper-composited `tiny_skia::Pixmap`. Returns `None` on unsupported or
 /// malformed inputs or absurd dimensions.
 pub fn decode_image_to_pixmap(bytes: &[u8]) -> Option<Pixmap> {
+    decode_image_to_pixmap_with_fonts(bytes, None)
+}
+
+/// Decode PNG, JPEG or simple SVG bytes. SVG text uses the bundled fonts when
+/// a `FontPack` is supplied.
+pub fn decode_image_to_pixmap_with_fonts(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
+    if let Some(pm) = try_decode_svg(bytes, fonts) {
+        return Some(pm);
+    }
     const MAX_DIM: u32 = 6000;
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -1399,9 +1416,1043 @@ pub fn draw_pixmap_fit(
     (dx, dy, dw, dh)
 }
 
+// ---------------------------------------------------------------------------
+// Rich reader layout and line drawing
+// ---------------------------------------------------------------------------
+
+struct RichMeasurer<'a> {
+    cache: &'a mut FontMetricsCache,
+    serif: &'a FontArc,
+    serif_italic: &'a FontArc,
+    serif_bold: &'a FontArc,
+    sans: &'a FontArc,
+    sans_bold: &'a FontArc,
+}
+
+impl GlyphMeasure for RichMeasurer<'_> {
+    fn measure(&mut self, text: &str, face: FontFace, size_px: f32) -> f32 {
+        let font = match face {
+            FontFace::Serif => self.serif,
+            FontFace::SerifItalic => self.serif_italic,
+            FontFace::SerifBold => self.serif_bold,
+            FontFace::Sans => self.sans,
+            FontFace::SansBold => self.sans_bold,
+        };
+        let metrics = self.cache.get(font, size_px);
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            if bytes.is_empty() {
+                return 0.0;
+            }
+            if metrics.ascii_kern.is_empty() {
+                metrics.ascii_kern = vec![f32::NAN; 128 * 128];
+            }
+            let first = bytes[0] as usize;
+            let mut width = metrics.ascii_advances[first];
+            let mut prev = first;
+            for &b in &bytes[1..] {
+                let bi = b as usize;
+                let idx = (prev << 7) | bi;
+                let kern = metrics.ascii_kern[idx];
+                let kern = if kern.is_nan() {
+                    let scaled = font.as_scaled(PxScale::from(size_px));
+                    let k = scaled.kern(metrics.ascii_glyphs[prev], metrics.ascii_glyphs[bi]);
+                    metrics.ascii_kern[idx] = k;
+                    k
+                } else {
+                    kern
+                };
+                width += kern + metrics.ascii_advances[bi];
+                prev = bi;
+            }
+            return width;
+        }
+        let mut measurer = TextMeasurer {
+            font,
+            scaled: font.as_scaled(PxScale::from(size_px)),
+            metrics,
+        };
+        let mut width = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            let id = measurer.glyph_id(ch);
+            if let Some(p) = prev {
+                width += measurer.kern(p, id);
+            }
+            width += measurer.h_advance(id);
+            prev = Some(id);
+        }
+        width
+    }
+
+    fn space_and_hyphen(&mut self, face: FontFace, size_px: f32) -> (f32, f32) {
+        let font = match face {
+            FontFace::Serif => self.serif,
+            FontFace::SerifItalic => self.serif_italic,
+            FontFace::SerifBold => self.serif_bold,
+            FontFace::Sans => self.sans,
+            FontFace::SansBold => self.sans_bold,
+        };
+        let metrics = self.cache.get(font, size_px);
+        (
+            metrics.ascii_advances[b' ' as usize],
+            metrics.ascii_advances[b'-' as usize],
+        )
+    }
+
+    fn measure_batch(
+        &mut self,
+        text: &str,
+        ranges: &[(usize, usize)],
+        face: FontFace,
+        size_px: f32,
+        out: &mut [f32],
+    ) {
+        let font = match face {
+            FontFace::Serif => self.serif,
+            FontFace::SerifItalic => self.serif_italic,
+            FontFace::SerifBold => self.serif_bold,
+            FontFace::Sans => self.sans,
+            FontFace::SansBold => self.sans_bold,
+        };
+        let metrics = self.cache.get(font, size_px);
+        if metrics.ascii_kern.is_empty() {
+            metrics.ascii_kern = vec![f32::NAN; 128 * 128];
+        }
+        let bytes = text.as_bytes();
+        let advances = metrics.ascii_advances;
+        for (i, &(start, end)) in ranges.iter().enumerate() {
+            let Some(slot) = out.get_mut(i) else {
+                break;
+            };
+            let word = &bytes[start..end];
+            if word.is_empty() {
+                *slot = 0.0;
+                continue;
+            }
+            let first = word[0] as usize;
+            let mut width = advances[first];
+            let mut prev = first;
+            for &b in &word[1..] {
+                let bi = b as usize;
+                let idx = (prev << 7) | bi;
+                let mut k = metrics.ascii_kern[idx];
+                if k.is_nan() {
+                    let scaled = font.as_scaled(PxScale::from(size_px));
+                    k = scaled.kern(metrics.ascii_glyphs[prev], metrics.ascii_glyphs[bi]);
+                    metrics.ascii_kern[idx] = k;
+                }
+                width += k + advances[bi];
+                prev = bi;
+            }
+            *slot = width;
+        }
+    }
+}
+
+pub fn layout_rich(
+    request: &RichLayoutRequest<'_>,
+    serif: &FontArc,
+    serif_italic: &FontArc,
+    serif_bold: &FontArc,
+    sans: &FontArc,
+    sans_bold: &FontArc,
+) -> Vec<LaidItem> {
+    FONT_METRICS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut measurer = RichMeasurer {
+            cache: &mut cache,
+            serif,
+            serif_italic,
+            serif_bold,
+            sans,
+            sans_bold,
+        };
+        ruelle_core::layout::layout_paragraph(request, &mut measurer)
+    })
+}
+
+pub struct RichLineMetrics {
+    /// Absolute x position for each character boundary in the line, from the
+    /// line's start character through one past its end.
+    pub char_x: Vec<f32>,
+}
+
+fn font_for_face(fonts: &FontPack, face: FontFace) -> &FontArc {
+    match face {
+        FontFace::Serif => &fonts.serif,
+        FontFace::SerifItalic => &fonts.serif_italic,
+        FontFace::SerifBold => &fonts.display,
+        FontFace::Sans => &fonts.sans,
+        FontFace::SansBold => &fonts.sans_bold,
+    }
+}
+
+#[inline(always)]
+fn for_each_display_char(ch: char, style: InlineStyle, mut f: impl FnMut(char)) {
+    let needs_transform = style.contains(ruelle_core::layout::InlineStyle::SMALL_CAPS)
+        || style.contains(ruelle_core::layout::InlineStyle::UPPERCASE)
+        || style.contains(ruelle_core::layout::InlineStyle::LOWERCASE);
+    let transform_ascii = |c: char| -> char {
+        if style.contains(ruelle_core::layout::InlineStyle::SMALL_CAPS)
+            || style.contains(ruelle_core::layout::InlineStyle::UPPERCASE)
+        {
+            c.to_ascii_uppercase()
+        } else if style.contains(ruelle_core::layout::InlineStyle::LOWERCASE) {
+            c.to_ascii_lowercase()
+        } else {
+            c
+        }
+    };
+    if let Some(exp) = ruelle_core::layout::ligature_expansion(ch) {
+        for oc in exp.chars() {
+            f(if needs_transform && oc.is_ascii() {
+                transform_ascii(oc)
+            } else {
+                oc
+            });
+        }
+        return;
+    }
+    if !needs_transform {
+        f(ch);
+        return;
+    }
+    if ch.is_ascii() {
+        f(transform_ascii(ch));
+        return;
+    }
+    let single = ch.to_string();
+    let transformed = transform_text(&single, style);
+    for oc in transformed.chars() {
+        f(oc);
+    }
+}
+
+struct CachedGlyph {
+    min_x: i32,
+    min_y: i32,
+    width: usize,
+    height: usize,
+    cov: Vec<f32>,
+}
+
+thread_local! {
+    static GLYPH_CACHE: RefCell<HashMap<(usize, u32, u16), std::rc::Rc<CachedGlyph>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_glyph_outline(
+    font: &FontArc,
+    gid: GlyphId,
+    size: f32,
+    x: f32,
+    baseline: f32,
+    data: &mut [u8],
+    pw: i32,
+    ph: i32,
+    sr: f32,
+    sg: f32,
+    sb: f32,
+    sa: f32,
+) {
+    let key = (font.font_data().as_ptr() as usize, size.to_bits(), gid.0);
+    let cached = GLYPH_CACHE.with(|cell| cell.borrow().get(&key).cloned());
+    let glyph = match cached {
+        Some(g) => g,
+        None => {
+            let pos_glyph =
+                gid.with_scale_and_position(PxScale::from(size), ab_glyph::point(0.0, 0.0));
+            let Some(outlined) = font.outline_glyph(pos_glyph) else {
+                return;
+            };
+            let bounds = outlined.px_bounds();
+            let min_x = bounds.min.x as i32;
+            let min_y = bounds.min.y as i32;
+            let width = (bounds.max.x - bounds.min.x).round().max(0.0) as usize;
+            let height = (bounds.max.y - bounds.min.y).round().max(0.0) as usize;
+            if width == 0 || height == 0 {
+                return;
+            }
+            let mut cov = vec![0.0f32; width * height];
+            outlined.draw(|gx, gy, c| {
+                let idx = gy as usize * width + gx as usize;
+                if idx < cov.len() && c > cov[idx] {
+                    cov[idx] = c;
+                }
+            });
+            let entry = std::rc::Rc::new(CachedGlyph {
+                min_x,
+                min_y,
+                width,
+                height,
+                cov,
+            });
+            GLYPH_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+                cache.insert(key, entry.clone());
+            });
+            entry
+        }
+    };
+    let origin_x = x.round() as i32 + glyph.min_x;
+    let origin_y = baseline.round() as i32 + glyph.min_y;
+    let cov = &glyph.cov;
+    for gy in 0..glyph.height {
+        let py = origin_y + gy as i32;
+        if py < 0 || py >= ph {
+            continue;
+        }
+        let row = gy * glyph.width;
+        for gx in 0..glyph.width {
+            let c = cov[row + gx];
+            if c <= 0.004 {
+                continue;
+            }
+            let px = origin_x + gx as i32;
+            if px < 0 || px >= pw {
+                continue;
+            }
+            let alpha = if sa == 1.0 {
+                c.clamp(0.0, 1.0)
+            } else {
+                (c * sa).clamp(0.0, 1.0)
+            };
+            let idx = ((py * pw + px) * 4) as usize;
+            let inv = 1.0 - alpha;
+            data[idx] = (sr * alpha + data[idx] as f32 * inv).round() as u8;
+            data[idx + 1] = (sg * alpha + data[idx + 1] as f32 * inv).round() as u8;
+            data[idx + 2] = (sb * alpha + data[idx + 2] as f32 * inv).round() as u8;
+            data[idx + 3] = 255;
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn draw_rich_line(
+    pixmap: &mut Pixmap,
+    fonts: &FontPack,
+    typeface: Typeface,
+    paragraph: &RichParagraph,
+    text: &str,
+    line: &RichLineBox,
+) -> RichLineMetrics {
+    let start_byte = (line.start_byte as usize).min(text.len());
+    let end_byte = (line.end_byte as usize).min(text.len()).max(start_byte);
+    let slice = &text[start_byte..end_byte];
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let color = ink::ink();
+    let sr = (color.red() * 255.0).round();
+    let sg = (color.green() * 255.0).round();
+    let sb = (color.blue() * 255.0).round();
+    let sa = color.alpha();
+    let base_style = block_base_style(&paragraph.block);
+    let total_chars = line.end_char.saturating_sub(line.start_char) as usize;
+    let mut char_x: Vec<f32> = Vec::with_capacity(total_chars + 1);
+    let mut cursor_x = line.x;
+    let data = pixmap.data_mut();
+
+    FONT_METRICS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut rel_char = line.start_char;
+        let mut rest = slice;
+        let mut byte_in_slice = 0usize;
+        while !rest.is_empty() {
+            let style = base_style.merge(inline_style_at(paragraph, rel_char));
+            // Determine the contiguous run with the same inline style.
+            let mut run_len = 0usize;
+            let mut run_bytes = 0usize;
+            for (b, ch) in rest.char_indices() {
+                let ch_style =
+                    base_style.merge(inline_style_at(paragraph, rel_char + run_len as u32));
+                if ch_style != style {
+                    break;
+                }
+                run_len += 1;
+                run_bytes = b + ch.len_utf8();
+            }
+            let group = &rest[..run_bytes];
+            let face = font_face(typeface, style);
+            let font = font_for_face(fonts, face);
+            let factor = ruelle_core::layout::style_size_factor(style);
+            let size = (line.font_size * factor).max(1.0);
+            let baseline = line.baseline
+                + if style.contains(ruelle_core::layout::InlineStyle::SUPERSCRIPT) {
+                    -line.font_size * 0.30
+                } else if style.contains(ruelle_core::layout::InlineStyle::SUBSCRIPT) {
+                    line.font_size * 0.16
+                } else {
+                    0.0
+                };
+            let synthetic_bold = style.contains(ruelle_core::layout::InlineStyle::BOLD)
+                && matches!(face, FontFace::SerifItalic);
+            let bold_dx = if synthetic_bold { size * 0.026 } else { 0.0 };
+            let needs_transform = style.contains(ruelle_core::layout::InlineStyle::SMALL_CAPS)
+                || style.contains(ruelle_core::layout::InlineStyle::UPPERCASE)
+                || style.contains(ruelle_core::layout::InlineStyle::LOWERCASE);
+            let metrics = cache.get(font, size);
+            let scaled = font.as_scaled(PxScale::from(size));
+            let mut measurer = TextMeasurer {
+                font,
+                scaled,
+                metrics,
+            };
+            let mut prev: Option<GlyphId> = None;
+            for (char_in_group, ch) in group.chars().enumerate() {
+                char_x.push(cursor_x);
+                let abs_char = rel_char + char_in_group as u32;
+                if ch == '\u{ad}' || ch == '\u{200b}' {
+                    continue;
+                }
+                let extra_space_after =
+                    ch == ' ' && line.extra_space > 0.0 && !is_nbsp(paragraph, abs_char);
+                for_each_display_char(ch, style, |oc| {
+                    let gid = measurer.glyph_id(oc);
+                    if let Some(p) = prev {
+                        cursor_x += measurer.kern(p, gid);
+                    }
+                    draw_glyph_outline(
+                        font,
+                        gid,
+                        size,
+                        cursor_x + bold_dx,
+                        baseline,
+                        data,
+                        pw,
+                        ph,
+                        sr,
+                        sg,
+                        sb,
+                        sa,
+                    );
+                    if synthetic_bold {
+                        draw_glyph_outline(
+                            font, gid, size, cursor_x, baseline, data, pw, ph, sr, sg, sb, sa,
+                        );
+                    }
+                    cursor_x += measurer.h_advance(gid);
+                    if extra_space_after && oc == ' ' {
+                        cursor_x += line.extra_space;
+                    }
+                    prev = Some(gid);
+                });
+            }
+            let _ = needs_transform;
+            rel_char += run_len as u32;
+            byte_in_slice += run_bytes;
+            rest = &rest[run_bytes..];
+        }
+        // Synthetic hyphen at the end of a hyphenated line (not part of the
+        // highlighted text or word boxes).
+        char_x.push(cursor_x);
+        if line.flags & ruelle_core::layout::LINE_HYPHEN != 0 {
+            let face = font_face(typeface, base_style);
+            let font = font_for_face(fonts, face);
+            let size =
+                (line.font_size * ruelle_core::layout::style_size_factor(base_style)).max(1.0);
+            let metrics = cache.get(font, size);
+            let mut measurer = TextMeasurer {
+                font,
+                scaled: font.as_scaled(PxScale::from(size)),
+                metrics,
+            };
+            let gid = measurer.glyph_id('-');
+            let glyph = gid.with_scale_and_position(
+                PxScale::from(size),
+                ab_glyph::point(cursor_x, line.baseline),
+            );
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let min_x = bounds.min.x as i32;
+                let min_y = bounds.min.y as i32;
+                outlined.draw(|gx, gy, cov| {
+                    let alpha = cov.clamp(0.0, 1.0);
+                    if alpha <= 0.004 {
+                        return;
+                    }
+                    let px = min_x + gx as i32;
+                    let py = min_y + gy as i32;
+                    if px < 0 || py < 0 || px >= pw || py >= ph {
+                        return;
+                    }
+                    let idx = ((py * pw + px) * 4) as usize;
+                    let inv = 1.0 - alpha;
+                    data[idx] = (sr * alpha + data[idx] as f32 * inv).round() as u8;
+                    data[idx + 1] = (sg * alpha + data[idx + 1] as f32 * inv).round() as u8;
+                    data[idx + 2] = (sb * alpha + data[idx + 2] as f32 * inv).round() as u8;
+                    data[idx + 3] = 255;
+                });
+            }
+        }
+        let _ = byte_in_slice;
+    });
+    RichLineMetrics { char_x }
+}
+
+/// Character x positions for a rich line, used to place highlight marks
+/// under the glyphs before drawing the text itself.
+pub fn rich_line_positions(
+    fonts: &FontPack,
+    typeface: Typeface,
+    paragraph: &RichParagraph,
+    text: &str,
+    line: &RichLineBox,
+) -> RichLineMetrics {
+    let start_byte = (line.start_byte as usize).min(text.len());
+    let end_byte = (line.end_byte as usize).min(text.len()).max(start_byte);
+    let slice = &text[start_byte..end_byte];
+    let base_style = block_base_style(&paragraph.block);
+    let total_chars = line.end_char.saturating_sub(line.start_char) as usize;
+    let mut char_x: Vec<f32> = Vec::with_capacity(total_chars + 1);
+    let mut cursor_x = line.x;
+    FONT_METRICS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut rel_char = line.start_char;
+        let mut rest = slice;
+        while !rest.is_empty() {
+            let style = base_style.merge(inline_style_at(paragraph, rel_char));
+            let mut run_len = 0usize;
+            let mut run_bytes = 0usize;
+            for (b, ch) in rest.char_indices() {
+                let ch_style =
+                    base_style.merge(inline_style_at(paragraph, rel_char + run_len as u32));
+                if ch_style != style {
+                    break;
+                }
+                run_len += 1;
+                run_bytes = b + ch.len_utf8();
+            }
+            let group = &rest[..run_bytes];
+            let face = font_face(typeface, style);
+            let font = font_for_face(fonts, face);
+            let factor = ruelle_core::layout::style_size_factor(style);
+            let size = (line.font_size * factor).max(1.0);
+            let needs_transform = style.contains(ruelle_core::layout::InlineStyle::SMALL_CAPS)
+                || style.contains(ruelle_core::layout::InlineStyle::UPPERCASE)
+                || style.contains(ruelle_core::layout::InlineStyle::LOWERCASE);
+            let metrics = cache.get(font, size);
+            let scaled = font.as_scaled(PxScale::from(size));
+            let mut measurer = TextMeasurer {
+                font,
+                scaled,
+                metrics,
+            };
+            let mut prev: Option<GlyphId> = None;
+            for (char_in_group, ch) in group.chars().enumerate() {
+                char_x.push(cursor_x);
+                let abs_char = rel_char + char_in_group as u32;
+                if ch == '\u{ad}' || ch == '\u{200b}' {
+                    continue;
+                }
+                let extra_space_after =
+                    ch == ' ' && line.extra_space > 0.0 && !is_nbsp(paragraph, abs_char);
+                for_each_display_char(ch, style, |oc| {
+                    let gid = measurer.glyph_id(oc);
+                    if let Some(p) = prev {
+                        cursor_x += measurer.kern(p, gid);
+                    }
+                    cursor_x += measurer.h_advance(gid);
+                    if extra_space_after && oc == ' ' {
+                        cursor_x += line.extra_space;
+                    }
+                    prev = Some(gid);
+                });
+            }
+            let _ = needs_transform;
+            rel_char += run_len as u32;
+            rest = &rest[run_bytes..];
+        }
+    });
+    char_x.push(cursor_x);
+    RichLineMetrics { char_x }
+}
+
+// ---------------------------------------------------------------------------
+// EPUB images (PNG/JPEG/SVG) with a small decoded-page cache
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static RICH_IMAGE_CACHE: RefCell<Vec<(String, std::rc::Rc<Pixmap>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub fn draw_epub_image(
+    pixmap: &mut Pixmap,
+    doc: &ruelle_core::reader::BookDocument,
+    img: &RichImageBox,
+    fonts: &FontPack,
+    dark: bool,
+    is_color: bool,
+) {
+    let key = format!("{}\0{}\0{}", doc.file_sha256, img.href, dark);
+    let cached = RICH_IMAGE_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .iter()
+            .find(|(k, _)| k == &key)
+            .map(|(_, pm)| pm.clone())
+    });
+    let source = match cached {
+        Some(pm) => pm,
+        None => {
+            let Some(bytes) = ruelle_core::layout::load_image_bytes(doc, &img.href) else {
+                return;
+            };
+            let Some(mut pm) = decode_image_to_pixmap_with_fonts(&bytes, Some(fonts)) else {
+                return;
+            };
+            if dark {
+                for px in pm.data_mut().as_chunks_mut::<4>().0 {
+                    px[0] = 255u8.saturating_sub(px[0]);
+                    px[1] = 255u8.saturating_sub(px[1]);
+                    px[2] = 255u8.saturating_sub(px[2]);
+                }
+            }
+            let pm = std::rc::Rc::new(pm);
+            RICH_IMAGE_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                cache.push((key, pm.clone()));
+                while cache.len() > 4 {
+                    cache.remove(0);
+                }
+            });
+            pm
+        }
+    };
+    draw_pixmap_fit(
+        pixmap, &source, img.x, img.y, img.width, img.height, !is_color,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Minimal SVG rasteriser for EPUB SVG covers / illustrations
+// ---------------------------------------------------------------------------
+
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let n = name.as_bytes();
+    let mut i = 0usize;
+    while i + n.len() < bytes.len() {
+        if &bytes[i..i + n.len()] == n {
+            let prev_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b'<');
+            if prev_ok {
+                let mut j = i + n.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        let start = j + 1;
+                        if let Some(end_rel) = tag[start..].find(quote as char) {
+                            return Some(tag[start..start + end_rel].to_string());
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_svg_num(raw: &str) -> Option<f32> {
+    let t = raw.trim().trim_end_matches("px").trim();
+    t.parse::<f32>().ok()
+}
+
+fn parse_svg_color(raw: &str) -> Option<Color> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "none" || s == "transparent" {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        let parse = |a: &str| u8::from_str_radix(a, 16).ok();
+        return match hex.len() {
+            3 => {
+                let r = parse(&hex[0..1])?;
+                let g = parse(&hex[1..2])?;
+                let b = parse(&hex[2..3])?;
+                Some(Color::from_rgba8(r * 17, g * 17, b * 17, 255))
+            }
+            6 => {
+                let r = parse(&hex[0..2])?;
+                let g = parse(&hex[2..4])?;
+                let b = parse(&hex[4..6])?;
+                Some(Color::from_rgba8(r, g, b, 255))
+            }
+            _ => None,
+        };
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
+        let nums: Vec<u8> = inner
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u8>().ok())
+            .collect();
+        if nums.len() == 3 {
+            return Some(Color::from_rgba8(nums[0], nums[1], nums[2], 255));
+        }
+    }
+    match s.as_str() {
+        "black" => Some(Color::BLACK),
+        "white" => Some(Color::WHITE),
+        "gray" | "grey" => Some(Color::from_rgba8(128, 128, 128, 255)),
+        _ => None,
+    }
+}
+
+fn svg_circle_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
+    if rx <= 0.0 || ry <= 0.0 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    let steps = 40;
+    for i in 0..=steps {
+        let t = std::f32::consts::TAU * i as f32 / steps as f32;
+        let x = cx + rx * t.cos();
+        let y = cy + ry * t.sin();
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    pb.close();
+    pb.finish()
+}
+
+fn svg_rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y);
+    pb.line_to(x + w, y);
+    pb.line_to(x + w, y + h);
+    pb.line_to(x, y + h);
+    pb.close();
+    pb.finish()
+}
+
+fn svg_path_data(d: &str) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    let mut tokens = d
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .peekable();
+    let mut cmd = ' ';
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    let mut started = false;
+    while let Some(tok) = tokens.next() {
+        if tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            cmd = tok.chars().next().unwrap();
+            if cmd == 'Z' || cmd == 'z' {
+                pb.close();
+                continue;
+            }
+        }
+        let num = |t: Option<&str>| t.and_then(|s| s.parse::<f32>().ok());
+        match cmd {
+            'M' | 'm' => {
+                let x = num(Some(tok))?;
+                let y = num(tokens.next())?;
+                let (nx, ny) = if cmd == 'm' && started {
+                    (cx + x, cy + y)
+                } else {
+                    (x, y)
+                };
+                pb.move_to(nx, ny);
+                cx = nx;
+                cy = ny;
+                started = true;
+                cmd = if cmd == 'm' { 'l' } else { 'L' };
+            }
+            'L' | 'l' => {
+                let x = num(Some(tok))?;
+                let y = num(tokens.next())?;
+                let (nx, ny) = if cmd == 'l' { (cx + x, cy + y) } else { (x, y) };
+                pb.line_to(nx, ny);
+                cx = nx;
+                cy = ny;
+            }
+            'H' | 'h' => {
+                let x = num(Some(tok))?;
+                let nx = if cmd == 'h' { cx + x } else { x };
+                pb.line_to(nx, cy);
+                cx = nx;
+            }
+            'V' | 'v' => {
+                let y = num(Some(tok))?;
+                let ny = if cmd == 'v' { cy + y } else { y };
+                pb.line_to(cx, ny);
+                cy = ny;
+            }
+            _ => return None,
+        }
+    }
+    pb.finish()
+}
+
+fn draw_svg_paint(
+    pm: &mut Pixmap,
+    path: &tiny_skia::Path,
+    fill: Option<Color>,
+    stroke: Option<Color>,
+    stroke_width: f32,
+) {
+    if let Some(color) = fill {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pm.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(color) = stroke {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: stroke_width.max(0.5),
+            ..Stroke::default()
+        };
+        pm.stroke_path(path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    if !head.contains("<svg") && !head.contains("<?xml") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    if !text.to_ascii_lowercase().contains("<svg") {
+        return None;
+    }
+    let svg_tag_start = text.find("<svg")?;
+    let svg_tag_end = text[svg_tag_start..].find('>').map(|i| svg_tag_start + i)?;
+    let root_tag = &text[svg_tag_start..=svg_tag_end];
+    let vb: Option<(f32, f32, f32, f32)> = xml_attr(root_tag, "viewBox")
+        .or_else(|| xml_attr(root_tag, "viewbox"))
+        .and_then(|v| {
+            let nums: Vec<f32> = v
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            (nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0)
+                .then_some((nums[0], nums[1], nums[2], nums[3]))
+        });
+    let (vbx, vby, vbw, vbh) = vb.unwrap_or((0.0, 0.0, 600.0, 900.0));
+    let w = xml_attr(root_tag, "width")
+        .and_then(|s| parse_svg_num(&s))
+        .filter(|v| *v > 0.0)
+        .unwrap_or(vbw);
+    let h = xml_attr(root_tag, "height")
+        .and_then(|s| parse_svg_num(&s))
+        .filter(|v| *v > 0.0)
+        .unwrap_or(vbh);
+    let cap = 1600.0f32;
+    let scale = (cap / w.max(h)).clamp(0.01, 1.0);
+    let out_w = (w * scale).round().max(1.0) as u32;
+    let out_h = (h * scale).round().max(1.0) as u32;
+    let mut pm = Pixmap::new(out_w, out_h)?;
+    pm.fill(Color::WHITE);
+    let sx = out_w as f32 / vbw;
+    let sy = out_h as f32 / vbh;
+    let tx = |x: f32| (x - vbx) * sx;
+    let ty = |y: f32| (y - vby) * sy;
+
+    let mut i = svg_tag_end + 1;
+    let lower = text.to_ascii_lowercase();
+    while let Some(rel_start) = lower[i..].find('<') {
+        let start = i + rel_start;
+        let Some(rel_end) = text[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_end;
+        let tag_content = text[start + 1..end].trim();
+        i = end + 1;
+        if tag_content.is_empty() || tag_content.starts_with('!') || tag_content.starts_with('?') {
+            continue;
+        }
+        if let Some(rest) = tag_content.strip_prefix('/') {
+            let _ = rest;
+            continue;
+        }
+        let self_close = tag_content.ends_with('/');
+        let tag = tag_content.trim_end_matches('/').trim();
+        let name_end = tag.find(|c: char| c.is_whitespace()).unwrap_or(tag.len());
+        let name = tag[..name_end].to_ascii_lowercase();
+        let attrs = &tag[name_end..];
+        let style_attrs = xml_attr(attrs, "style").unwrap_or_default();
+        let get_attr = |key: &str| -> Option<String> {
+            xml_attr(attrs, key).or_else(|| xml_attr(&style_attrs, key))
+        };
+        let fill = get_attr("fill").and_then(|v| parse_svg_color(&v));
+        let stroke = get_attr("stroke").and_then(|v| parse_svg_color(&v));
+        let stroke_width = get_attr("stroke-width")
+            .and_then(|v| parse_svg_num(&v))
+            .unwrap_or(1.0)
+            * sx;
+        let path = match name.as_str() {
+            "rect" => {
+                let x = get_attr("x").and_then(|v| parse_svg_num(&v)).unwrap_or(0.0);
+                let y = get_attr("y").and_then(|v| parse_svg_num(&v)).unwrap_or(0.0);
+                let rw = get_attr("width")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let rh = get_attr("height")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                svg_rect_path(tx(x), ty(y), rw * sx, rh * sy)
+            }
+            "circle" => {
+                let cx = get_attr("cx")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let cy = get_attr("cy")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let r = get_attr("r").and_then(|v| parse_svg_num(&v)).unwrap_or(0.0);
+                svg_circle_path(tx(cx), ty(cy), r * sx, r * sy)
+            }
+            "ellipse" => {
+                let cx = get_attr("cx")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let cy = get_attr("cy")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let rx = get_attr("rx")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let ry = get_attr("ry")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                svg_circle_path(tx(cx), ty(cy), rx * sx, ry * sy)
+            }
+            "line" => {
+                let x1 = get_attr("x1")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let y1 = get_attr("y1")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let x2 = get_attr("x2")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let y2 = get_attr("y2")
+                    .and_then(|v| parse_svg_num(&v))
+                    .unwrap_or(0.0);
+                let mut pb = PathBuilder::new();
+                pb.move_to(tx(x1), ty(y1));
+                pb.line_to(tx(x2), ty(y2));
+                pb.finish()
+            }
+            "polygon" | "polyline" => get_attr("points").and_then(|pts| {
+                let nums: Vec<f32> = pts
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter_map(|n| n.parse().ok())
+                    .collect();
+                let mut pb = PathBuilder::new();
+                let mut k = 0;
+                let len = nums.len().min(200);
+                while k + 1 < len {
+                    let x = tx(nums[k]);
+                    let y = ty(nums[k + 1]);
+                    if k == 0 {
+                        pb.move_to(x, y);
+                    } else {
+                        pb.line_to(x, y);
+                    }
+                    k += 2;
+                }
+                if name == "polygon" {
+                    pb.close();
+                }
+                pb.finish()
+            }),
+            "path" => get_attr("d").and_then(|d| svg_path_data(&d)),
+            "text" => {
+                if !self_close {
+                    if let Some(close_rel) = lower[i..].find("</text>") {
+                        let content_start = i;
+                        let content_end = i + close_rel;
+                        let content = text[content_start..content_end].trim();
+                        if let Some(fonts) = fonts {
+                            if !content.is_empty() {
+                                let x =
+                                    get_attr("x").and_then(|v| parse_svg_num(&v)).unwrap_or(0.0);
+                                let y =
+                                    get_attr("y").and_then(|v| parse_svg_num(&v)).unwrap_or(0.0);
+                                let fs = get_attr("font-size")
+                                    .and_then(|v| parse_svg_num(&v))
+                                    .unwrap_or(16.0)
+                                    * sy;
+                                let family = get_attr("font-family").unwrap_or_default();
+                                let font = if family.to_ascii_lowercase().contains("sans") {
+                                    &fonts.sans
+                                } else {
+                                    &fonts.serif
+                                };
+                                let color = fill.unwrap_or(Color::BLACK);
+                                let anchor = get_attr("text-anchor").unwrap_or_default();
+                                let px = tx(x);
+                                let py = ty(y);
+                                if anchor == "middle" {
+                                    draw_text_centered(&mut pm, font, content, fs, px, py, color);
+                                } else {
+                                    draw_text(&mut pm, font, content, fs, px, py, color);
+                                }
+                            }
+                        }
+                        i = content_end + "</text>".len();
+                    }
+                }
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(path) = path {
+            draw_svg_paint(&mut pm, &path, fill, stroke, stroke_width);
+        }
+    }
+    Some(pm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simple_svg_cover_rasterizes_shapes_and_text() {
+        let fonts = FontPack::load_default().unwrap();
+        let svg = br##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="120" height="180" viewBox="0 0 120 180"><rect x="0" y="0" width="120" height="180" fill="#2f4858"/><circle cx="60" cy="60" r="30" fill="#f6f1e7"/><text x="60" y="130" font-size="20" text-anchor="middle" fill="#ffffff">Reading</text></svg>"##;
+        let pm = decode_image_to_pixmap_with_fonts(svg, Some(&fonts)).expect("svg decodes");
+        assert_eq!(pm.width(), 120);
+        assert_eq!(pm.height(), 180);
+        let data = pm.data();
+        let pixel = |x: u32, y: u32| {
+            let i = ((y * 120 + x) * 4) as usize;
+            (data[i], data[i + 1], data[i + 2])
+        };
+        assert_eq!(pixel(2, 2), (0x2f, 0x48, 0x58));
+        assert_eq!(pixel(60, 60), (0xf6, 0xf1, 0xe7));
+        assert!(data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 200 && px[1] > 200 && px[2] > 200));
+    }
 
     fn channel(color: Color) -> u8 {
         let r = (color.red() * 255.0).round() as u8;
