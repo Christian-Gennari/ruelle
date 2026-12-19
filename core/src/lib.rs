@@ -2,6 +2,7 @@
 //! core. Decoupled from framebuffer / hardware drivers so every flow runs
 //! identically in the Simulated E-Ink Backend and on real Kobo devices.
 
+mod pdf_text;
 pub mod reader;
 pub mod store;
 

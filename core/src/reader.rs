@@ -385,13 +385,13 @@ impl BookDocument {
         // a 512 MB Kobo. Drop image streams while parsing.
         let doc = lopdf::Document::load_with_options(
             &path,
-            lopdf::LoadOptions::with_filter(drop_pdf_images),
+            lopdf::LoadOptions::with_filter(crate::pdf_text::drop_pdf_images),
         )
         .map_err(|e| ReaderError::Pdf(e.to_string()))?;
 
         let (title, author) = extract_pdf_metadata(&doc, path.as_ref());
         let pages = doc.get_pages();
-        let mut extractor = PdfTextExtractor::new(&doc);
+        let mut extractor = crate::pdf_text::PdfTextExtractor::new(&doc);
         let page_nums: Vec<u32> = pages.keys().copied().collect();
         let texts: Vec<Vec<String>> = pages
             .values()
@@ -1971,121 +1971,6 @@ fn pdf_outline(doc: &lopdf::Document, page_nums: &[u32]) -> Vec<(usize, String)>
         .collect();
     sections.sort_by_key(|(idx, _)| *idx);
     sections
-}
-
-/// Extracts the text of PDF pages. It decodes each font's encoding (its
-/// ToUnicode CMap can take tens of milliseconds to parse) once per document,
-/// not once per page as `lopdf::Document::extract_text` does: a 266-page
-/// scanned book took 9 s on a desktop and much longer on a Kobo.
-struct PdfTextExtractor<'a> {
-    doc: &'a lopdf::Document,
-    encodings: HashMap<usize, Option<lopdf::Encoding<'a>>>,
-}
-
-impl<'a> PdfTextExtractor<'a> {
-    fn new(doc: &'a lopdf::Document) -> Self {
-        Self {
-            doc,
-            encodings: HashMap::new(),
-        }
-    }
-
-    fn page_text(&mut self, page_id: lopdf::ObjectId) -> String {
-        let doc = self.doc;
-        let fonts = doc.get_page_fonts(page_id).unwrap_or_default();
-        let mut by_name: HashMap<Vec<u8>, usize> = HashMap::new();
-        for (name, font) in fonts {
-            let key = font as *const lopdf::Dictionary as usize;
-            self.encodings.entry(key).or_insert_with(|| {
-                font.get_font_encoding_with_limit(doc, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
-                    .ok()
-            });
-            by_name.insert(name, key);
-        }
-        let Ok(data) =
-            doc.get_page_content_with_limit(page_id, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
-        else {
-            return String::new();
-        };
-        let Ok(content) = lopdf::content::Content::decode(&data) else {
-            return String::new();
-        };
-        let mut text = String::new();
-        let mut current: Option<&lopdf::Encoding> = None;
-        for op in &content.operations {
-            match op.operator.as_str() {
-                "Tf" => {
-                    current = op
-                        .operands
-                        .first()
-                        .and_then(|o| o.as_name().ok())
-                        .and_then(|n| by_name.get(n))
-                        .and_then(|k| self.encodings.get(k))
-                        .and_then(|e| e.as_ref());
-                }
-                "Tj" | "TJ" => {
-                    if let Some(enc) = current {
-                        collect_pdf_text(&mut text, enc, &op.operands);
-                    }
-                }
-                "'" | "\"" => {
-                    if let Some(enc) = current {
-                        if !text.is_empty() && !text.ends_with('\n') {
-                            text.push('\n');
-                        }
-                        let operand = if op.operator == "'" {
-                            op.operands.first()
-                        } else {
-                            op.operands.get(2)
-                        };
-                        if let Some(o) = operand {
-                            collect_pdf_text(&mut text, enc, std::slice::from_ref(o));
-                        }
-                    }
-                }
-                "T*" | "ET" if !text.is_empty() && !text.ends_with('\n') => text.push('\n'),
-                _ => {}
-            }
-        }
-        text
-    }
-}
-
-fn collect_pdf_text(text: &mut String, encoding: &lopdf::Encoding, operands: &[lopdf::Object]) {
-    for operand in operands {
-        match operand {
-            lopdf::Object::String(bytes, _) => {
-                let _ = encoding.write_to_string(bytes, text);
-            }
-            lopdf::Object::Array(items) => {
-                collect_pdf_text(text, encoding, items);
-                text.push(' ');
-            }
-            lopdf::Object::Integer(i) if *i < -100 => text.push(' '),
-            lopdf::Object::Real(r) if *r < -100.0 => text.push(' '),
-            _ => {}
-        }
-    }
-}
-
-fn drop_pdf_images(
-    id: (u32, u16),
-    object: &mut lopdf::Object,
-) -> Option<((u32, u16), lopdf::Object)> {
-    if let lopdf::Object::Stream(stream) = object {
-        let is_image = stream
-            .dict
-            .get(b"Subtype")
-            .and_then(|o| o.as_name())
-            .map(|n| n == b"Image")
-            .unwrap_or(false);
-        if is_image {
-            return None;
-        }
-    }
-    // lopdf keeps `object` itself for top-level objects and uses the returned
-    // copy only for objects inside object streams, so leave `object` intact.
-    Some((id, object.clone()))
 }
 
 fn extract_pdf_metadata(doc: &lopdf::Document, path: &Path) -> (String, String) {
