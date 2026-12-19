@@ -11,3 +11,5 @@ ruelle-platform = { path = "../platform" }
 ruelle-protocol = { path = "../protocol" }
 ruelle-shell = { path = "../shell" }
 png.workspace = true
+zip.workspace = true
+libc.workspace = true

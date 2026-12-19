@@ -1,8 +1,9 @@
 //! Low-level e-ink typography and vector drawing primitives (`tiny-skia` + `ab_glyph`).
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use ruelle_protocol::HighlightColour;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -492,26 +493,319 @@ pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
     }
 }
 
+const MAX_METRIC_ENTRIES: usize = 16;
+const KERN_SLOTS: usize = 2048;
+
+struct SizeMetrics {
+    advances: Vec<f32>,
+    ascii_glyphs: [GlyphId; 128],
+    ascii_advances: [f32; 128],
+    ascii_kern: Vec<f32>,
+    other_glyphs: HashMap<char, GlyphId>,
+    kern: Vec<(u32, f32)>,
+}
+
+impl SizeMetrics {
+    fn new(font: &FontArc, size: f32) -> Self {
+        let scaled = font.as_scaled(PxScale::from(size));
+        let mut ascii_glyphs = [GlyphId(0); 128];
+        let mut ascii_advances = [0.0f32; 128];
+        for byte in 0..128u8 {
+            let id = font.glyph_id(byte as char);
+            ascii_glyphs[byte as usize] = id;
+            ascii_advances[byte as usize] = scaled.h_advance(id);
+        }
+        Self {
+            advances: vec![f32::NAN; font.glyph_count()],
+            ascii_glyphs,
+            ascii_advances,
+            ascii_kern: Vec::new(),
+            other_glyphs: HashMap::new(),
+            kern: vec![(u32::MAX, 0.0); KERN_SLOTS],
+        }
+    }
+}
+
+struct FontMetricsCache {
+    entries: Vec<((usize, u32), SizeMetrics)>,
+}
+
+impl FontMetricsCache {
+    fn get(&mut self, font: &FontArc, size: f32) -> &mut SizeMetrics {
+        let key = (font.font_data().as_ptr() as usize, size.to_bits());
+        if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
+            return &mut self.entries[index].1;
+        }
+        if self.entries.len() >= MAX_METRIC_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, SizeMetrics::new(font, size)));
+        &mut self.entries.last_mut().expect("just pushed").1
+    }
+}
+
+thread_local! {
+    static FONT_METRICS: RefCell<FontMetricsCache> =
+        const { RefCell::new(FontMetricsCache { entries: Vec::new() }) };
+}
+
+fn with_measurer<R>(
+    font: &FontArc,
+    size: f32,
+    f: impl FnOnce(&mut TextMeasurer<'_, '_>) -> R,
+) -> R {
+    FONT_METRICS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let metrics = cache.get(font, size);
+        let mut measurer = TextMeasurer {
+            font,
+            scaled: font.as_scaled(PxScale::from(size)),
+            metrics,
+        };
+        f(&mut measurer)
+    })
+}
+
+/// One scaled font reused across a whole paragraph, so wrapping adds word
+/// widths incrementally instead of re-measuring the line from its start for
+/// every word. The floating-point operations happen in the same order as
+/// before, so line breaks and pixels stay identical. Glyph lookups, advances
+/// and kerning pairs are cached in a small bounded per-thread cache.
+struct TextMeasurer<'a, 'b> {
+    font: &'a FontArc,
+    scaled: ab_glyph::PxScaleFont<&'a FontArc>,
+    metrics: &'b mut SizeMetrics,
+}
+
+impl<'a, 'b> TextMeasurer<'a, 'b> {
+    #[inline]
+    fn glyph_id_ascii(&self, byte: u8) -> GlyphId {
+        self.metrics.ascii_glyphs[byte as usize]
+    }
+
+    #[inline]
+    fn ascii_glyph_and_advance(&self, byte: u8) -> (GlyphId, f32) {
+        let idx = byte as usize;
+        (
+            self.metrics.ascii_glyphs[idx],
+            self.metrics.ascii_advances[idx],
+        )
+    }
+
+    #[inline]
+    fn ascii_kern(&mut self, prev_byte: u8, byte: u8) -> f32 {
+        if self.metrics.ascii_kern.is_empty() {
+            let glyphs = self.metrics.ascii_glyphs;
+            let mut table = vec![0.0f32; 128 * 128];
+            for (prev, row) in table.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+                for (curr, slot) in row.iter_mut().enumerate() {
+                    *slot = self.scaled.kern(glyphs[prev], glyphs[curr]);
+                }
+            }
+            self.metrics.ascii_kern = table;
+        }
+        self.metrics.ascii_kern[((prev_byte as usize) << 7) | byte as usize]
+    }
+
+    #[inline]
+    fn glyph_id(&mut self, ch: char) -> GlyphId {
+        if ch.is_ascii() {
+            return self.metrics.ascii_glyphs[ch as usize];
+        }
+        if let Some(&id) = self.metrics.other_glyphs.get(&ch) {
+            return id;
+        }
+        let id = self.font.glyph_id(ch);
+        if self.metrics.other_glyphs.len() < 512 {
+            self.metrics.other_glyphs.insert(ch, id);
+        }
+        id
+    }
+
+    fn h_advance(&mut self, id: GlyphId) -> f32 {
+        if let Some(slot) = self.metrics.advances.get_mut(id.0 as usize) {
+            if !slot.is_nan() {
+                return *slot;
+            }
+            let advance = self.scaled.h_advance(id);
+            *slot = advance;
+            advance
+        } else {
+            self.scaled.h_advance(id)
+        }
+    }
+
+    fn kern(&mut self, first: GlyphId, second: GlyphId) -> f32 {
+        let key = ((first.0 as u32) << 16) | second.0 as u32;
+        if key == u32::MAX {
+            return self.scaled.kern(first, second);
+        }
+        let slot = ((key.wrapping_mul(0x9E37_79B1) >> 21) as usize) & (KERN_SLOTS - 1);
+        let (cached_key, cached) = self.metrics.kern[slot];
+        if cached_key == key {
+            return cached;
+        }
+        let kern = self.scaled.kern(first, second);
+        self.metrics.kern[slot] = (key, kern);
+        kern
+    }
+
+    fn width(&mut self, text: &str) -> f32 {
+        let mut width = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            let (next, id) = self.extend(width, prev, ch);
+            width = next;
+            prev = Some(id);
+        }
+        width
+    }
+
+    #[inline]
+    fn extend(&mut self, mut width: f32, prev: Option<GlyphId>, ch: char) -> (f32, GlyphId) {
+        let id = self.glyph_id(ch);
+        if let Some(p) = prev {
+            width += self.kern(p, id);
+        }
+        width += self.h_advance(id);
+        (width, id)
+    }
+
+    fn append_width(
+        &mut self,
+        mut width: f32,
+        mut prev: Option<GlyphId>,
+        extra: &str,
+    ) -> (f32, Option<GlyphId>) {
+        for ch in extra.chars() {
+            let (next, id) = self.extend(width, prev, ch);
+            width = next;
+            prev = Some(id);
+        }
+        (width, prev)
+    }
+
+    fn last_glyph(&mut self, text: &str) -> Option<GlyphId> {
+        text.chars().last().map(|ch| self.glyph_id(ch))
+    }
+}
+
+fn measure_word(measurer: &mut TextMeasurer<'_, '_>, word: &str) -> (f32, Option<GlyphId>) {
+    if word.is_ascii() {
+        let bytes = word.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return (0.0, None);
+        };
+        let (mut prev_id, advance) = measurer.ascii_glyph_and_advance(first);
+        let mut width = 0.0f32;
+        width += advance;
+        let mut prev_byte = first;
+        for &byte in &bytes[1..] {
+            let (id, advance) = measurer.ascii_glyph_and_advance(byte);
+            let kern = measurer.ascii_kern(prev_byte, byte);
+            width += kern;
+            width += advance;
+            prev_byte = byte;
+            prev_id = id;
+        }
+        return (width, Some(prev_id));
+    }
+    let mut width = 0.0f32;
+    let mut prev = None;
+    for ch in word.chars() {
+        let id = measurer.glyph_id(ch);
+        let advance = measurer.h_advance(id);
+        if let Some(p) = prev {
+            width += measurer.kern(p, id);
+        }
+        width += advance;
+        prev = Some(id);
+    }
+    (width, prev)
+}
+
+fn measure_word_after_space(
+    measurer: &mut TextMeasurer<'_, '_>,
+    word: &str,
+    current_width: f32,
+    current_prev: Option<GlyphId>,
+) -> (f32, Option<GlyphId>, f32, Option<GlyphId>) {
+    let space = measurer.glyph_id_ascii(b' ');
+    let space_advance = measurer.h_advance(space);
+    let mut candidate_width = current_width;
+    if let Some(p) = current_prev {
+        candidate_width += measurer.kern(p, space);
+    }
+    candidate_width += space_advance;
+    if word.is_ascii() {
+        let bytes = word.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return (0.0, None, candidate_width, Some(space));
+        };
+        let (mut prev_id, advance) = measurer.ascii_glyph_and_advance(first);
+        let mut word_width = 0.0f32;
+        word_width += advance;
+        candidate_width += measurer.ascii_kern(b' ', first);
+        candidate_width += advance;
+        let mut prev_byte = first;
+        for &byte in &bytes[1..] {
+            let (id, advance) = measurer.ascii_glyph_and_advance(byte);
+            let kern = measurer.ascii_kern(prev_byte, byte);
+            word_width += kern;
+            word_width += advance;
+            candidate_width += kern;
+            candidate_width += advance;
+            prev_byte = byte;
+            prev_id = id;
+        }
+        return (word_width, Some(prev_id), candidate_width, Some(prev_id));
+    }
+    let mut word_width = 0.0f32;
+    let mut candidate_prev = space;
+    let mut last = space;
+    let mut first = true;
+    for ch in word.chars() {
+        let id = measurer.glyph_id(ch);
+        let advance = measurer.h_advance(id);
+        if first {
+            word_width += advance;
+            candidate_width += measurer.kern(space, id);
+            candidate_width += advance;
+            first = false;
+        } else {
+            let kern = measurer.kern(candidate_prev, id);
+            word_width += kern;
+            word_width += advance;
+            candidate_width += kern;
+            candidate_width += advance;
+        }
+        candidate_prev = id;
+        last = id;
+    }
+    if word.is_empty() {
+        return (0.0, None, candidate_width, Some(space));
+    }
+    (word_width, Some(last), candidate_width, Some(last))
+}
+
 pub fn measure_text(font: &FontArc, text: &str, size: f32) -> f32 {
     measure_tracked(font, text, size, 0.0)
 }
 
 /// Text width with `tracking` extra px after every character but the last.
 pub fn measure_tracked(font: &FontArc, text: &str, size: f32, tracking: f32) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(size));
-    let mut width = 0.0f32;
-    let mut prev = None;
-    let mut count = 0usize;
-    for ch in text.chars() {
-        let id = font.glyph_id(ch);
-        if let Some(p) = prev {
-            width += scaled.kern(p, id);
+    with_measurer(font, size, |measurer| {
+        let mut width = 0.0f32;
+        let mut prev = None;
+        let mut count = 0usize;
+        for ch in text.chars() {
+            let (next, id) = measurer.extend(width, prev, ch);
+            width = next;
+            prev = Some(id);
+            count += 1;
         }
-        width += scaled.h_advance(id);
-        prev = Some(id);
-        count += 1;
-    }
-    width + tracking * count.saturating_sub(1) as f32
+        width + tracking * count.saturating_sub(1) as f32
+    })
 }
 
 /// Truncate `text` with a trailing ellipsis (`…`) if its measured pixel width
@@ -520,71 +814,297 @@ pub fn truncate_to_width(font: &FontArc, text: &str, size: f32, max_width: f32) 
     if max_width <= 0.0 {
         return String::new();
     }
-    if measure_text(font, text, size) <= max_width {
-        return text.to_string();
-    }
-    let ellipsis = "…";
-    let ellipsis_w = measure_text(font, ellipsis, size);
-    let budget = (max_width - ellipsis_w).max(0.0);
-    let mut out = String::new();
-    for ch in text.chars() {
-        out.push(ch);
-        if measure_text(font, &out, size) > budget {
-            out.pop();
-            break;
+    with_measurer(font, size, |measurer| {
+        if measurer.width(text) <= max_width {
+            return text.to_string();
         }
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
+        let ellipsis = "…";
+        let ellipsis_w = measurer.width(ellipsis);
+        let budget = (max_width - ellipsis_w).max(0.0);
+        let mut out = String::new();
+        let mut width = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            let (next, id) = measurer.extend(width, prev, ch);
+            out.push(ch);
+            if next > budget {
+                out.pop();
+                break;
+            }
+            width = next;
+            prev = Some(id);
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+        out
+    })
 }
 
 pub fn wrap_text(font: &FontArc, text: &str, size: f32, max_width: f32) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        // A word wider than the whole line (a URL, a long identifier) is
-        // broken into pieces instead of running off the edge of the screen.
-        let pieces = if measure_text(font, word, size) > max_width {
-            break_long_word(font, word, size, max_width)
-        } else {
-            vec![word.to_string()]
-        };
-        for piece in pieces {
-            let candidate = if current.is_empty() {
-                piece.clone()
-            } else {
-                format!("{current} {piece}")
-            };
-            if !current.is_empty() && measure_text(font, &candidate, size) > max_width {
+    with_measurer(font, size, |measurer| {
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        let mut current_width = 0.0f32;
+        let mut current_prev = None;
+        for word in text.split_whitespace() {
+            if current.is_empty() {
+                // Measure the word once; it becomes the current line.
+                let (width, prev) = measure_word(measurer, word);
+                if width <= max_width {
+                    current.push_str(word);
+                    current_width = width;
+                    current_prev = prev;
+                } else {
+                    // A word wider than the whole line (a URL, a long identifier)
+                    // is broken into pieces instead of running off the edge.
+                    for piece in break_long_word(measurer, word, max_width) {
+                        let piece_width = if piece == word {
+                            width
+                        } else {
+                            measurer.width(&piece)
+                        };
+                        place_piece(
+                            measurer,
+                            &piece,
+                            piece_width,
+                            max_width,
+                            &mut lines,
+                            &mut current,
+                            &mut current_width,
+                            &mut current_prev,
+                        );
+                    }
+                }
+                continue;
+            }
+            // Measure both the word alone (for an overlong-word check and a
+            // new line) and the word after the space in one pass, adding in
+            // the same order as measure_text so breaks stay identical.
+            let (word_width, word_prev, candidate_width, candidate_prev) =
+                measure_word_after_space(measurer, word, current_width, current_prev);
+            if word_width > max_width {
+                for piece in break_long_word(measurer, word, max_width) {
+                    let piece_width = if piece == word {
+                        word_width
+                    } else {
+                        measurer.width(&piece)
+                    };
+                    place_piece(
+                        measurer,
+                        &piece,
+                        piece_width,
+                        max_width,
+                        &mut lines,
+                        &mut current,
+                        &mut current_width,
+                        &mut current_prev,
+                    );
+                }
+            } else if candidate_width > max_width {
                 lines.push(std::mem::take(&mut current));
-                current.push_str(&piece);
+                current.push_str(word);
+                current_width = word_width;
+                current_prev = word_prev;
             } else {
-                current = candidate;
+                current.push(' ');
+                current.push_str(word);
+                current_width = candidate_width;
+                current_prev = candidate_prev;
             }
         }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+        lines
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_piece(
+    measurer: &mut TextMeasurer<'_, '_>,
+    piece: &str,
+    piece_width: f32,
+    max_width: f32,
+    lines: &mut Vec<String>,
+    current: &mut String,
+    current_width: &mut f32,
+    current_prev: &mut Option<GlyphId>,
+) {
+    let piece_prev = measurer.last_glyph(piece);
+    if current.is_empty() {
+        current.push_str(piece);
+        *current_width = piece_width;
+        *current_prev = piece_prev;
+        return;
     }
-    if !current.is_empty() {
-        lines.push(current);
+    let (candidate_width, candidate_prev) =
+        measurer.append_width(*current_width, *current_prev, " ");
+    let (candidate_width, candidate_prev) =
+        measurer.append_width(candidate_width, candidate_prev, piece);
+    if candidate_width > max_width {
+        lines.push(std::mem::take(current));
+        current.push_str(piece);
+        *current_width = piece_width;
+        *current_prev = piece_prev;
+    } else {
+        current.push(' ');
+        current.push_str(piece);
+        *current_width = candidate_width;
+        *current_prev = candidate_prev;
     }
-    lines
+}
+
+/// Number of lines `wrap_clamped` would return, without building the line
+/// strings. Used when only a passage's height is needed.
+pub fn wrap_clamped_len(
+    font: &FontArc,
+    text: &str,
+    size: f32,
+    max_width: f32,
+    max_lines: usize,
+) -> usize {
+    with_measurer(font, size, |measurer| {
+        let mut lines = 0usize;
+        let mut has_current = false;
+        let mut current_width = 0.0f32;
+        let mut current_prev = None;
+        for word in text.split_whitespace() {
+            if !has_current {
+                let (width, prev) = measure_word(measurer, word);
+                if width <= max_width {
+                    has_current = true;
+                    lines += 1;
+                    if max_lines > 0 && lines >= max_lines {
+                        return max_lines;
+                    }
+                    current_width = width;
+                    current_prev = prev;
+                } else {
+                    for piece in break_long_word(measurer, word, max_width) {
+                        let piece_width = if piece == word {
+                            width
+                        } else {
+                            measurer.width(&piece)
+                        };
+                        if place_piece_len(
+                            measurer,
+                            &piece,
+                            piece_width,
+                            max_width,
+                            &mut has_current,
+                            &mut current_width,
+                            &mut current_prev,
+                            &mut lines,
+                            max_lines,
+                        ) {
+                            return max_lines;
+                        }
+                    }
+                }
+                continue;
+            }
+            let (word_width, word_prev, candidate_width, candidate_prev) =
+                measure_word_after_space(measurer, word, current_width, current_prev);
+            if word_width > max_width {
+                for piece in break_long_word(measurer, word, max_width) {
+                    let piece_width = if piece == word {
+                        word_width
+                    } else {
+                        measurer.width(&piece)
+                    };
+                    if place_piece_len(
+                        measurer,
+                        &piece,
+                        piece_width,
+                        max_width,
+                        &mut has_current,
+                        &mut current_width,
+                        &mut current_prev,
+                        &mut lines,
+                        max_lines,
+                    ) {
+                        return max_lines;
+                    }
+                }
+            } else if candidate_width > max_width {
+                lines += 1;
+                if max_lines > 0 && lines >= max_lines {
+                    return max_lines;
+                }
+                current_width = word_width;
+                current_prev = word_prev;
+            } else {
+                current_width = candidate_width;
+                current_prev = candidate_prev;
+            }
+        }
+        if max_lines > 0 {
+            lines.min(max_lines)
+        } else {
+            lines
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_piece_len(
+    measurer: &mut TextMeasurer<'_, '_>,
+    piece: &str,
+    piece_width: f32,
+    max_width: f32,
+    has_current: &mut bool,
+    current_width: &mut f32,
+    current_prev: &mut Option<GlyphId>,
+    lines: &mut usize,
+    max_lines: usize,
+) -> bool {
+    let piece_prev = measurer.last_glyph(piece);
+    if !*has_current {
+        *has_current = true;
+        *lines += 1;
+        if max_lines > 0 && *lines >= max_lines {
+            return true;
+        }
+        *current_width = piece_width;
+        *current_prev = piece_prev;
+        return false;
+    }
+    let (candidate_width, candidate_prev) =
+        measurer.append_width(*current_width, *current_prev, " ");
+    let (candidate_width, candidate_prev) =
+        measurer.append_width(candidate_width, candidate_prev, piece);
+    if candidate_width > max_width {
+        *lines += 1;
+        if max_lines > 0 && *lines >= max_lines {
+            return true;
+        }
+        *current_width = piece_width;
+        *current_prev = piece_prev;
+    } else {
+        *current_width = candidate_width;
+        *current_prev = candidate_prev;
+    }
+    false
 }
 
 /// Split one overlong word into pieces that each fit `max_width`, preferring
 /// to break after `/ - . _ ? & =` so URLs stay readable.
-fn break_long_word(font: &FontArc, word: &str, size: f32, max_width: f32) -> Vec<String> {
+fn break_long_word(measurer: &mut TextMeasurer<'_, '_>, word: &str, max_width: f32) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut rest: Vec<char> = word.chars().collect();
     while !rest.is_empty() {
         let mut fit = 0;
-        let mut chunk = String::new();
+        let mut width = 0.0f32;
+        let mut prev = None;
         for (i, c) in rest.iter().enumerate() {
-            chunk.push(*c);
-            if measure_text(font, &chunk, size) > max_width {
+            let (next, id) = measurer.extend(width, prev, *c);
+            if next > max_width {
                 break;
             }
+            width = next;
+            prev = Some(id);
             fit = i + 1;
         }
         if fit == rest.len() {
@@ -673,55 +1193,54 @@ pub fn draw_tracked(
     color: Color,
     tracking: f32,
 ) {
-    let scaled = font.as_scaled(PxScale::from(size));
-    let mut cursor_x = start_x;
-    let mut prev = None;
-
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
-    let data = pixmap.data_mut();
-
     let sr = (color.red() * 255.0).round();
     let sg = (color.green() * 255.0).round();
     let sb = (color.blue() * 255.0).round();
     let sa = color.alpha();
+    let scale = PxScale::from(size);
+    let data = pixmap.data_mut();
 
-    for ch in text.chars() {
-        let gid = font.glyph_id(ch);
-        if let Some(p) = prev {
-            cursor_x += scaled.kern(p, gid) + tracking;
+    with_measurer(font, size, |measurer| {
+        let mut cursor_x = start_x;
+        let mut prev = None;
+        for ch in text.chars() {
+            let gid = measurer.glyph_id(ch);
+            if let Some(p) = prev {
+                cursor_x += measurer.kern(p, gid) + tracking;
+            }
+            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let min_x = bounds.min.x as i32;
+                let min_y = bounds.min.y as i32;
+                outlined.draw(|gx, gy, cov| {
+                    let alpha = if sa == 1.0 {
+                        cov.clamp(0.0, 1.0)
+                    } else {
+                        (cov * sa).clamp(0.0, 1.0)
+                    };
+                    if alpha <= 0.004 {
+                        return;
+                    }
+                    let px = min_x + gx as i32;
+                    let py = min_y + gy as i32;
+                    if px < 0 || py < 0 || px >= pw || py >= ph {
+                        return;
+                    }
+                    let idx = ((py * pw + px) * 4) as usize;
+                    let inv = 1.0 - alpha;
+                    data[idx] = (sr * alpha + data[idx] as f32 * inv).round() as u8;
+                    data[idx + 1] = (sg * alpha + data[idx + 1] as f32 * inv).round() as u8;
+                    data[idx + 2] = (sb * alpha + data[idx + 2] as f32 * inv).round() as u8;
+                    data[idx + 3] = 255;
+                });
+            }
+            cursor_x += measurer.h_advance(gid);
+            prev = Some(gid);
         }
-        let glyph =
-            gid.with_scale_and_position(PxScale::from(size), ab_glyph::point(cursor_x, baseline_y));
-        if let Some(outlined) = font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let alpha = (cov * sa).clamp(0.0, 1.0);
-                if alpha <= 0.004 {
-                    return;
-                }
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
-                if px < 0 || py < 0 || px >= pw || py >= ph {
-                    return;
-                }
-                let idx = ((py * pw + px) * 4) as usize;
-                let inv = 1.0 - alpha;
-                data[idx] = (sr * alpha + data[idx] as f32 * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 1] = (sg * alpha + data[idx + 1] as f32 * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 2] = (sb * alpha + data[idx + 2] as f32 * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 3] = 255;
-            });
-        }
-        cursor_x += scaled.h_advance(gid);
-        prev = Some(gid);
-    }
+    });
 }
 
 /// Decode raw PNG or JPEG image bytes (e.g. an EPUB cover) into an opaque

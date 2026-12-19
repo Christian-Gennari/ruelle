@@ -4,7 +4,7 @@ use crate::draw::{
     decode_image_to_pixmap, draw_chevron, draw_hline, draw_pen_mark, draw_pixmap_fit,
     draw_ruelle_glyph, draw_ruelle_mark, draw_search_icon, draw_text, draw_text_centered,
     fill_circle, fill_rect, ink, measure_text, stroke_rect, truncate_to_width, wrap_clamped,
-    wrap_text,
+    wrap_clamped_len, wrap_text,
 };
 use crate::ui::{CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H, NAV_H, TAP_H};
 use crate::{Action, Metrics, Shell, SliderKind, SliderZone};
@@ -1515,13 +1515,11 @@ impl Shell {
         let max_w = w - m.margin(w) * 2.0;
         let qs = m.sp(34.0);
         let mut h = m.px(36.0) + m.sp(20.0) + m.px(18.0);
-        h += wrap_clamped(&self.fonts.serif, quote, qs, max_w, 4).len() as f32 * qs * 1.42;
+        h += wrap_clamped_len(&self.fonts.serif, quote, qs, max_w, 4) as f32 * qs * 1.42;
         if !note.trim().is_empty() {
             let ns = m.sp(30.0);
             h += m.px(10.0)
-                + wrap_clamped(&self.fonts.serif_italic, note, ns, max_w, 2).len() as f32
-                    * ns
-                    * 1.4;
+                + wrap_clamped_len(&self.fonts.serif_italic, note, ns, max_w, 2) as f32 * ns * 1.4;
         }
         if has_topics {
             h += m.px(14.0) + m.sp(22.0);

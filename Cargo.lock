@@ -984,11 +984,13 @@ dependencies = [
 name = "ruelle-sim"
 version = "0.3.4"
 dependencies = [
+ "libc",
  "png",
  "ruelle-core",
  "ruelle-platform",
  "ruelle-protocol",
  "ruelle-shell",
+ "zip",
 ]
 
 [[package]]

@@ -302,12 +302,14 @@ fn lazy_book(
         .as_ref()
         .map(|p| p.updated_at.clone())
         .unwrap_or_else(|| sb.updated_at.clone());
-    let file_size = sb
-        .file_path
-        .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-        .filter(|&len| len > 0)
-        .unwrap_or(sb.file_size);
+    let file_size = if sb.file_size > 0 {
+        sb.file_size
+    } else {
+        sb.file_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0)
+    };
     let mut book = Book {
         document: Arc::new(placeholder_document(&sb.title, &sb.author, downloaded)),
         id: sb.id,
@@ -340,7 +342,11 @@ fn lazy_book(
         open_failed: false,
         needs_download: !downloaded,
     };
-    book.repaginate(viewport_w, viewport_h, typography);
+    // A downloaded book is paginated on open; its placeholder has no reader
+    // page to show yet.
+    if book.loaded {
+        book.repaginate(viewport_w, viewport_h, typography);
+    }
     book
 }
 
@@ -634,6 +640,31 @@ pub struct Topic {
     pub description: Option<String>,
 }
 
+fn build_topic_index(topics: &[Topic]) -> std::collections::HashMap<String, usize> {
+    topics
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.id.clone(), i))
+        .collect()
+}
+
+fn count_highlights(
+    highlights: &[Highlight],
+) -> (
+    std::collections::HashMap<String, usize>,
+    std::collections::HashMap<String, usize>,
+) {
+    let mut by_book = std::collections::HashMap::new();
+    let mut by_topic = std::collections::HashMap::new();
+    for h in highlights {
+        *by_book.entry(h.book_id.clone()).or_insert(0) += 1;
+        for tid in &h.topic_ids {
+            *by_topic.entry(tid.clone()).or_insert(0) += 1;
+        }
+    }
+    (by_book, by_topic)
+}
+
 #[derive(Debug, Clone)]
 pub struct Highlight {
     pub id: String,
@@ -676,6 +707,9 @@ pub struct AppState {
     pub active_kind_filter: Option<String>,
     pub selected_topic_id: Option<String>,
     pub highlights: Vec<Highlight>,
+    pub book_highlight_counts: std::collections::HashMap<String, usize>,
+    pub topic_highlight_counts: std::collections::HashMap<String, usize>,
+    topic_index: std::collections::HashMap<String, usize>,
     pub active_highlight_index: Option<usize>,
     pub active_pen: HighlightColour,
 
@@ -806,26 +840,25 @@ impl AppState {
             .collect();
 
         let stored_books = store.list_books()?;
+        let mut progress = store.list_progress()?;
         let mut books = Vec::new();
         for sb in stored_books {
-            let prog = store.get_progress(&sb.id)?;
+            let prog = progress.remove(&sb.id);
             books.push(lazy_book(sb, prog, viewport_w, viewport_h, &typography));
         }
 
-        let stored_anns = store.list_all_annotations()?;
+        let stored_anns = store.list_highlight_rows()?;
+        let book_index: std::collections::HashMap<&str, &Book> =
+            books.iter().map(|b| (b.id.as_str(), b)).collect();
         let highlights: Vec<Highlight> = stored_anns
             .into_iter()
             .map(|a| {
                 let selected = a.selected_text.unwrap_or_default();
-                let (chapter_idx, para_idx) = resolve_highlight_position(
-                    &books,
-                    &a.book_id,
-                    a.cfi_range.as_deref(),
-                    &selected,
-                );
-                let (start_char, end_char) = resolve_highlight_span(
-                    &books,
-                    &a.book_id,
+                let book = book_index.get(a.book_id.as_str()).copied();
+                let (chapter_idx, para_idx) =
+                    resolve_highlight_position_for(book, a.cfi_range.as_deref(), &selected);
+                let (start_char, end_char) = resolve_highlight_span_for(
+                    book,
                     chapter_idx,
                     para_idx,
                     a.cfi_range.as_deref(),
@@ -847,6 +880,8 @@ impl AppState {
                 }
             })
             .collect();
+        let (book_highlight_counts, topic_highlight_counts) = count_highlights(&highlights);
+        let topic_index = build_topic_index(&topics);
 
         let server_url = store
             .get_kv("server_url")?
@@ -912,6 +947,9 @@ impl AppState {
             active_kind_filter: None,
             selected_topic_id: None,
             highlights,
+            book_highlight_counts,
+            topic_highlight_counts,
+            topic_index,
             active_highlight_index: None,
             active_pen,
             reader_overlay_open: false,
@@ -1285,6 +1323,8 @@ impl AppState {
                 description: t.description,
             })
             .collect();
+        let (book_highlight_counts, topic_highlight_counts) = count_highlights(&highlights);
+        let topic_index = build_topic_index(&topics);
 
         Self {
             store,
@@ -1303,6 +1343,9 @@ impl AppState {
             active_kind_filter: None,
             selected_topic_id: Some("t-solitude".into()),
             highlights,
+            book_highlight_counts,
+            topic_highlight_counts,
+            topic_index,
             active_highlight_index: Some(0),
             active_pen: HighlightColour::default(),
             reader_overlay_open: false,
@@ -1489,7 +1532,13 @@ impl AppState {
     }
 
     pub fn repaginate_all(&mut self) {
+        let has_measure = self.line_measure.is_some();
         for i in 0..self.books.len() {
+            // Unloaded downloaded books paginate when opened; there is no
+            // reader page to reflow in a placeholder.
+            if has_measure && !self.books[i].loaded && self.books[i].file_path.is_some() {
+                continue;
+            }
             self.repaginate_book(i);
         }
     }
@@ -1545,35 +1594,36 @@ impl AppState {
                 description: t.description,
             })
             .collect();
+        self.topic_index = build_topic_index(&self.topics);
 
         let stored_books = self.store.list_books()?;
+        let mut progress = self.store.list_progress()?;
         let mut books = Vec::new();
+        let scaled = self.scaled_typography();
         for sb in stored_books {
-            let prog = self.store.get_progress(&sb.id)?;
+            let prog = progress.remove(&sb.id);
             books.push(lazy_book(
                 sb,
                 prog,
                 self.viewport_w,
                 self.viewport_h,
-                &self.scaled_typography(),
+                &scaled,
             ));
         }
         self.books = books;
 
-        let stored_anns = self.store.list_all_annotations()?;
+        let stored_anns = self.store.list_highlight_rows()?;
+        let book_index: std::collections::HashMap<&str, &Book> =
+            self.books.iter().map(|b| (b.id.as_str(), b)).collect();
         self.highlights = stored_anns
             .into_iter()
             .map(|a| {
                 let selected = a.selected_text.unwrap_or_default();
-                let (chapter_idx, para_idx) = resolve_highlight_position(
-                    &self.books,
-                    &a.book_id,
-                    a.cfi_range.as_deref(),
-                    &selected,
-                );
-                let (start_char, end_char) = resolve_highlight_span(
-                    &self.books,
-                    &a.book_id,
+                let book = book_index.get(a.book_id.as_str()).copied();
+                let (chapter_idx, para_idx) =
+                    resolve_highlight_position_for(book, a.cfi_range.as_deref(), &selected);
+                let (start_char, end_char) = resolve_highlight_span_for(
+                    book,
                     chapter_idx,
                     para_idx,
                     a.cfi_range.as_deref(),
@@ -1595,6 +1645,10 @@ impl AppState {
                 }
             })
             .collect();
+
+        let (book_highlight_counts, topic_highlight_counts) = count_highlights(&self.highlights);
+        self.book_highlight_counts = book_highlight_counts;
+        self.topic_highlight_counts = topic_highlight_counts;
 
         if let Some(url) = self.store.get_kv("server_url")? {
             if !url.trim().is_empty() {
@@ -1800,17 +1854,16 @@ impl AppState {
         }
         let book = &mut self.books[idx];
         let book_id = book.id.clone();
+        let loaded_book = self.books.get(idx);
         // Highlights could only be placed on paragraphs once the text exists.
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
-            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position(
-                &self.books,
-                &hl.book_id,
+            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_for(
+                loaded_book,
                 hl.cfi_range.as_deref(),
                 &hl.selected_text,
             );
-            (hl.start_char, hl.end_char) = resolve_highlight_span(
-                &self.books,
-                &hl.book_id,
+            (hl.start_char, hl.end_char) = resolve_highlight_span_for(
+                loaded_book,
                 hl.chapter_index,
                 hl.paragraph_index,
                 hl.cfi_range.as_deref(),
@@ -2048,17 +2101,17 @@ impl AppState {
     }
 
     pub fn highlights_for_book(&self, book_id: &str) -> usize {
-        self.highlights
-            .iter()
-            .filter(|h| h.book_id == book_id)
-            .count()
+        self.book_highlight_counts
+            .get(book_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn highlights_for_topic(&self, topic_id: &str) -> usize {
-        self.highlights
-            .iter()
-            .filter(|h| h.topic_ids.iter().any(|id| id == topic_id))
-            .count()
+        self.topic_highlight_counts
+            .get(topic_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn book_title(&self, book_id: &str) -> &str {
@@ -2078,6 +2131,13 @@ impl AppState {
     }
 
     pub fn topic_name(&self, topic_id: &str) -> Option<&str> {
+        if let Some(&index) = self.topic_index.get(topic_id) {
+            if let Some(topic) = self.topics.get(index) {
+                if topic.id == topic_id {
+                    return Some(topic.name.as_str());
+                }
+            }
+        }
         self.topics
             .iter()
             .find(|t| t.id == topic_id)
@@ -2464,6 +2524,7 @@ impl AppState {
         match self.store.ensure_topic(name, kind_id.as_deref(), None) {
             Ok(stored) => {
                 let id = stored.topic_id.clone();
+                self.topic_index.insert(id.clone(), self.topics.len());
                 self.topics.push(Topic {
                     id: stored.topic_id,
                     name: stored.name,
@@ -2478,6 +2539,7 @@ impl AppState {
                 // The store could not be written (locked, read-only or full).
                 // Keep the reader usable with an in-memory topic.
                 let id = Uuid::now_v7().to_string();
+                self.topic_index.insert(id.clone(), self.topics.len());
                 self.topics.push(Topic {
                     id: id.clone(),
                     name: name.trim().to_string(),
@@ -2590,6 +2652,13 @@ impl AppState {
             }
         };
 
+        *self
+            .book_highlight_counts
+            .entry(book_id.clone())
+            .or_insert(0) += 1;
+        for tid in &stored_topic_ids {
+            *self.topic_highlight_counts.entry(tid.clone()).or_insert(0) += 1;
+        }
         self.highlights.push(Highlight {
             id,
             book_id,
@@ -2690,9 +2759,16 @@ impl AppState {
         };
         if let Some(pos) = h.topic_ids.iter().position(|id| id == topic_id) {
             h.topic_ids.remove(pos);
+            if let Some(count) = self.topic_highlight_counts.get_mut(topic_id) {
+                *count = count.saturating_sub(1);
+            }
             let _ = self.store.detach_topic(&h.id, topic_id);
         } else {
             h.topic_ids.push(topic_id.to_string());
+            *self
+                .topic_highlight_counts
+                .entry(topic_id.to_string())
+                .or_insert(0) += 1;
             let _ = self.store.attach_topic(&h.id, topic_id);
         }
         h.synced = false;
@@ -2705,17 +2781,22 @@ impl AppState {
         for name in linked {
             new_tids.push(self.ensure_topic(&name, None));
         }
+        let mut added_topics = Vec::new();
         if let Some(idx) = self.active_highlight_index {
             if let Some(h) = self.highlights.get_mut(idx) {
                 h.note = draft.clone();
                 for tid in new_tids {
                     if !h.topic_ids.contains(&tid) {
-                        h.topic_ids.push(tid);
+                        h.topic_ids.push(tid.clone());
+                        added_topics.push(tid);
                     }
                 }
                 h.synced = false;
                 let _ = self.store.update_annotation_note(&h.id, &draft);
             }
+        }
+        for tid in added_topics {
+            *self.topic_highlight_counts.entry(tid).or_insert(0) += 1;
         }
         self.screen = Screen::Reader;
         self.annotation_sheet_open = true;
@@ -2725,6 +2806,14 @@ impl AppState {
         if let Some(idx) = self.active_highlight_index.take() {
             if idx < self.highlights.len() {
                 let removed = self.highlights.remove(idx);
+                if let Some(count) = self.book_highlight_counts.get_mut(&removed.book_id) {
+                    *count = count.saturating_sub(1);
+                }
+                for tid in &removed.topic_ids {
+                    if let Some(count) = self.topic_highlight_counts.get_mut(tid) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
                 let _ = self.store.soft_delete_annotation(&removed.id);
             }
         }
@@ -2739,6 +2828,20 @@ impl AppState {
 
     pub fn adjust_typography(&mut self, f: impl FnOnce(&mut TypographySettings)) {
         f(&mut self.typography);
+        self.persist_typography();
+        self.repaginate_all();
+    }
+
+    /// Typography change that also changes the renderer's page frame (font
+    /// size): store the new frame before the single repagination instead of
+    /// repaginating once here and again in the next frame.
+    pub fn adjust_typography_with_page_frame(
+        &mut self,
+        f: impl FnOnce(&mut TypographySettings),
+        frame: impl FnOnce(&TypographySettings) -> PageFrame,
+    ) {
+        f(&mut self.typography);
+        self.page_frame = Some(frame(&self.typography));
         self.persist_typography();
         self.repaginate_all();
     }
@@ -3071,6 +3174,21 @@ fn page_start_keys(pages: &[RenderedPage]) -> Vec<(usize, usize, usize)> {
     keys
 }
 
+/// `normalize_for_match(p).contains(key)` without allocating when `p` is
+/// plain single-spaced printable ASCII (where normalization is the identity).
+fn paragraph_contains(p: &str, key: &str) -> bool {
+    let bytes = p.as_bytes();
+    let plain = !bytes.is_empty()
+        && bytes[0] != b' '
+        && bytes[bytes.len() - 1] != b' '
+        && bytes.iter().all(|&b| b == b' ' || b.is_ascii_graphic());
+    let single_spaced = plain && !bytes.windows(2).any(|pair| pair == b"  ");
+    if single_spaced {
+        return p.contains(key);
+    }
+    normalize_for_match(p).contains(key)
+}
+
 /// Fold the differences between Nostos' stored selection and the text Ruelle
 /// extracts: curly quotes, dashes, soft hyphens and runs of whitespace.
 fn normalize_for_match(s: &str) -> String {
@@ -3112,6 +3230,7 @@ fn selection_key(selected_text: &str) -> String {
     norm.chars().take(48).collect()
 }
 
+#[cfg(test)]
 fn resolve_highlight_position(
     books: &[Book],
     book_id: &str,
@@ -3119,6 +3238,14 @@ fn resolve_highlight_position(
     selected_text: &str,
 ) -> (usize, usize) {
     let book = books.iter().find(|b| b.id == book_id);
+    resolve_highlight_position_for(book, cfi_range, selected_text)
+}
+
+fn resolve_highlight_position_for(
+    book: Option<&Book>,
+    cfi_range: Option<&str>,
+    selected_text: &str,
+) -> (usize, usize) {
     let fallback = locator_position(book, cfi_range);
     let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
         return fallback;
@@ -3127,11 +3254,39 @@ fn resolve_highlight_position(
     if key.chars().count() < 4 {
         return fallback;
     }
+    // The locator already names a chapter and paragraph. Any match in that
+    // chapter beats one in another chapter, so look outward from the locator
+    // paragraph (nearer first, then lower index for ties) and stop at the
+    // first match. Most CFIs are exact or off by one paragraph, avoiding a
+    // full-book scan per highlight.
+    if let Some(ch) = book
+        .document
+        .chapters
+        .iter()
+        .find(|c| c.index == fallback.0)
+    {
+        if ch.paragraphs.len() < 100_000 && fallback.1 < ch.paragraphs.len() {
+            let max_delta = fallback.1.max(ch.paragraphs.len() - 1 - fallback.1);
+            for delta in 0..=max_delta {
+                if let Some(idx) = fallback.1.checked_sub(delta) {
+                    if paragraph_contains(&ch.paragraphs[idx], &key) {
+                        return (fallback.0, idx);
+                    }
+                }
+                if delta > 0 {
+                    let idx = fallback.1 + delta;
+                    if idx < ch.paragraphs.len() && paragraph_contains(&ch.paragraphs[idx], &key) {
+                        return (fallback.0, idx);
+                    }
+                }
+            }
+        }
+    }
     // Several matches (a repeated phrase): prefer the one nearest the locator.
     let mut best: Option<(usize, usize)> = None;
     for ch in book.document.chapters.iter() {
         for (pi, p) in ch.paragraphs.iter().enumerate() {
-            if normalize_for_match(p).contains(&key) {
+            if paragraph_contains(p, &key) {
                 let cand = (ch.index, pi);
                 let dist = |c: (usize, usize)| {
                     c.0.abs_diff(fallback.0) * 100_000 + c.1.abs_diff(fallback.1)
@@ -3156,10 +3311,18 @@ fn resolve_highlight_span(
     cfi_range: Option<&str>,
     selected_text: &str,
 ) -> (Option<usize>, Option<usize>) {
-    let Some(book) = books
-        .iter()
-        .find(|b| b.id == book_id && (b.loaded || b.file_path.is_none()))
-    else {
+    let book = books.iter().find(|b| b.id == book_id);
+    resolve_highlight_span_for(book, chapter_idx, para_idx, cfi_range, selected_text)
+}
+
+fn resolve_highlight_span_for(
+    book: Option<&Book>,
+    chapter_idx: usize,
+    para_idx: usize,
+    cfi_range: Option<&str>,
+    selected_text: &str,
+) -> (Option<usize>, Option<usize>) {
+    let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
         return (None, None);
     };
     let Some(para) = book

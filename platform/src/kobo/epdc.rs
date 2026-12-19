@@ -192,13 +192,42 @@ pub fn pack_rgba_to_fb(
     fmt: PixelFormat,
     flipped_180: bool,
 ) {
+    pack_rgba_to_fb_rect(
+        src_rgba,
+        dst_fb,
+        width,
+        height,
+        line_length,
+        fmt,
+        flipped_180,
+        Rect::full(width, height),
+    );
+}
+
+/// Pack only the pixels inside `rect`; pixels outside keep their existing
+/// framebuffer values (they are unchanged since the previous flush).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_rgba_to_fb_rect(
+    src_rgba: &[u8],
+    dst_fb: &mut [u8],
+    width: u32,
+    height: u32,
+    line_length: usize,
+    fmt: PixelFormat,
+    flipped_180: bool,
+    rect: Rect,
+) {
     let w = width as usize;
     let h = height as usize;
+    let x0 = (rect.x as usize).min(w);
+    let y0 = (rect.y as usize).min(h);
+    let x1 = (rect.x as usize + rect.width as usize).min(w);
+    let y1 = (rect.y as usize + rect.height as usize).min(h);
 
-    for y in 0..h {
+    for y in y0..y1 {
         let dst_y = if flipped_180 { h - 1 - y } else { y };
         let row_off = dst_y * line_length;
-        for x in 0..w {
+        for x in x0..x1 {
             let dst_x = if flipped_180 { w - 1 - x } else { x };
             let sidx = (y * w + x) * 4;
             let r = src_rgba[sidx];
@@ -530,7 +559,7 @@ impl Display for KoboDisplay {
                 self.mmap_len - self.fb_offset,
             )
         };
-        pack_rgba_to_fb(
+        pack_rgba_to_fb_rect(
             &self.staging,
             fb_slice,
             self.spec.width,
@@ -538,6 +567,7 @@ impl Display for KoboDisplay {
             self.line_length,
             self.pixel_format,
             self.flipped_180,
+            rect,
         );
         self.dispatch_epdc_update(rect, mode);
     }
@@ -657,5 +687,47 @@ mod tests {
         // Pixel 0 becomes white, pixel 1 becomes BGRA red (0, 0, 255, 255)
         assert_eq!(&bgra_flipped[0..4], &[255, 255, 255, 255]);
         assert_eq!(&bgra_flipped[4..8], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn rect_packing_updates_only_the_requested_region() {
+        let src = [255u8, 0, 0, 255, 255, 255, 255, 255];
+        let mut partial = [7u8; 4];
+        pack_rgba_to_fb_rect(
+            &src,
+            &mut partial,
+            2,
+            1,
+            2,
+            PixelFormat::Gray8,
+            false,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 1,
+            },
+        );
+        assert_eq!(partial, [7u8; 4]);
+        pack_rgba_to_fb_rect(
+            &src,
+            &mut partial,
+            2,
+            1,
+            2,
+            PixelFormat::Gray8,
+            false,
+            Rect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        );
+        assert_eq!(partial[0], 7);
+        assert_eq!(partial[1], 255);
+        let mut full = [0u8; 2];
+        pack_rgba_to_fb(&src, &mut full, 2, 1, 2, PixelFormat::Gray8, false);
+        assert_eq!(&partial[1..2], &full[1..2]);
     }
 }

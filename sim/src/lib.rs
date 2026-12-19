@@ -1,6 +1,8 @@
 //! Simulated Kobo e-ink display backend (`SimDisplay`) with 16-level grayscale
 //! and Kaleido 3 color quantization, refresh-mode accounting, and PNG export.
 
+pub mod measure;
+
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
