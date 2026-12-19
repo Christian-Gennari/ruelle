@@ -242,8 +242,11 @@ impl KoboInput {
         self.decoder.set_flipped_180(flipped);
     }
 
-    /// Poll all attached `/dev/input/event*` descriptors and return decoded events.
-    pub fn poll_events(&mut self) -> Vec<InputEvent> {
+    /// Poll all attached `/dev/input/event*` descriptors and return decoded
+    /// events with the kernel's time of each one in milliseconds. A slow screen
+    /// update can delay this call, so only the kernel knows how long a finger
+    /// was down.
+    pub fn poll_events(&mut self) -> Vec<(i64, InputEvent)> {
         let mut out = Vec::new();
         let ev_size = std::mem::size_of::<libc::input_event>();
         let mut raw_buf = vec![0u8; ev_size];
@@ -261,7 +264,10 @@ impl KoboInput {
                             code: ev.code,
                             value: ev.value,
                         }) {
-                            out.push(decoded);
+                            // `time_t` is 32 bits wide on some targets.
+                            #[allow(clippy::unnecessary_cast)]
+                            let ms = ev.time.tv_sec as i64 * 1000 + ev.time.tv_usec as i64 / 1000;
+                            out.push((ms, decoded));
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
