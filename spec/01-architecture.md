@@ -55,7 +55,7 @@ Ruelle takes the **kiosk userspace takeover** path:
 | `daemon/` (`ruelled`) | GPL-3.0-or-later | Local IPC server, Wi-Fi power control, Nostos sync client, USB mass storage toggle, OTA updates. |
 | `protocol/` (`ruelle-protocol`) | MIT | Shared wire types for `spec/02-sync-protocol.md` (Nostos + Ruelle). |
 | `sim/` (`ruelle-sim`) | GPL-3.0-or-later | Desktop window + headless scripted screenshot/input runner for local development and CI. |
-| `kobo/` | GPL-3.0-or-later | `KoboRoot.tgz` packager, boot takeover shim, uninstall trigger, and Kobo dev-harness (Dropbear SSH + FBInk capture + `uinput` injector). |
+| `kobo/` | GPL-3.0-or-later | `KoboRoot.tgz` packager, boot takeover shim, uninstall trigger, and Kobo dev-harness (Dropbear SSH + FBInk capture + touch injector). |
 | `dev/` | GPL-3.0-or-later | Docker build container (Rust + ARMv7 cross-toolchain + `qemu-arm` + test fonts/fixtures). |
 
 ## 4. The `Platform` Abstraction
@@ -118,7 +118,7 @@ curves, Hall-sensor sleep/wake, and Wi-Fi bring-up on a physical Kobo:
    - Lightweight **Dropbear SSH** server (key-only auth, disabled in release
      builds) reachable over local Wi-Fi / Tailscale or USBNet (`usb0`).
    - `fbgrab` / FBInk PNG framebuffer dump over SSH.
-   - Tiny `uinput` event injector so the dev machine can script real taps,
+   - Tiny input event injector so the dev machine can script real taps,
      swipes, and page-turn presses on the Kobo.
 2. **Automated iterate command (`make kobo-deploy` / `make kobo-shot`):**
    - Cross-compile ARM binary in Docker → `scp` to `/mnt/onboard/.adds/ruelle/`
