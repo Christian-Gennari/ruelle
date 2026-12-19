@@ -227,6 +227,51 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
 }
 
 #[test]
+fn pdf_text_view_keeps_the_banner_strip_and_page_view_stays_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("strip.pdf");
+    text_pdf(&pdf);
+    let mut shell = Shell::new(
+        state_with_pdf(dir.path(), &pdf),
+        FontPack::load_default().unwrap(),
+    );
+    let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Text), &mut display);
+    wait_for(&mut shell, &mut display, |shell, _| {
+        shell.state.books[0].pdf_text_loaded
+    });
+    shell.state.books[0].percent = 0;
+    shell.state.books[0].remote_percent = Some(44);
+    shell.render(&mut display, RefreshMode::Full);
+    assert_eq!(shell.state.books[0].pdf_view_mode, PdfViewMode::Text);
+    let (w, h) = (1072u32, 1448u32);
+    let strip_top = h - 108;
+    let top = |d: &TestDisplay| d.pixels[..strip_top as usize * w as usize * 4].to_vec();
+    let before = top(&display);
+    for action in [Action::JumpToRemoteProgress, Action::DismissRemoteProgress] {
+        let rect = shell
+            .hit_areas()
+            .into_iter()
+            .find(|(_, a)| *a == action)
+            .map(|(r, _)| r)
+            .unwrap_or_else(|| panic!("{action:?} missing on PDF text page"));
+        assert!(rect.y >= strip_top, "{action:?} covers PDF text: {rect:?}");
+        assert!(
+            rect.width >= 107 && rect.height >= 107,
+            "{action:?} {rect:?}"
+        );
+    }
+    shell.apply_action(Action::DismissRemoteProgress, &mut display);
+    assert_eq!(before, top(&display), "PDF text pixels stayed put");
+
+    shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Page), &mut display);
+    assert!(shell.state.books[0].is_pdf_page_view());
+    assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
+    assert!(shell.hit_center(&Action::JumpToRemoteProgress).is_none());
+}
+
+#[test]
 fn switching_pdf_to_text_loads_background_and_keeps_text_controls() {
     let dir = tempfile::tempdir().unwrap();
     let pdf = dir.path().join("book.pdf");

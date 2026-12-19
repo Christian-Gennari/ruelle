@@ -2823,6 +2823,68 @@ mod tests {
     }
 
     #[test]
+    fn wiki_links_show_as_names_in_read_only_views_and_stay_in_the_editor() {
+        let raw =
+            "Direct echo of Montaigne's back shop — compare with [[Solitude]] and [[Stoicism]].";
+        let plain = "Direct echo of Montaigne's back shop — compare with Solitude and Stoicism.";
+        let state = |note: &str| {
+            let mut state = AppState::sample();
+            state.highlights[0].note = note.into();
+            state
+        };
+        type Setup = fn(&mut Shell, &mut TestDisplay);
+        let views: [(&str, Setup); 4] = [
+            ("notes", |s, d| s.apply_action(Action::OpenNotes, d)),
+            ("topic detail", |s, d| {
+                s.apply_action(Action::OpenTopicDetail("t-solitude".into()), d)
+            }),
+            ("highlights panel", |s, d| {
+                s.apply_action(Action::OpenBook(0), d);
+                s.apply_action(Action::ToggleReaderOverlay, d);
+                s.apply_action(Action::ToggleHighlightsPanel, d);
+            }),
+            ("annotation sheet", |s, d| {
+                s.apply_action(Action::OpenBook(0), d);
+                s.apply_action(Action::OpenHighlight(0), d);
+            }),
+        ];
+        for (name, setup) in views {
+            let mut raw_shell = Shell::new(
+                state(raw),
+                FontPack::load_default().expect("fonts embedded"),
+            );
+            let mut raw_display = TestDisplay::new(DeviceProfile::ClaraBw);
+            setup(&mut raw_shell, &mut raw_display);
+            let mut plain_shell = Shell::new(
+                state(plain),
+                FontPack::load_default().expect("fonts embedded"),
+            );
+            let mut plain_display = TestDisplay::new(DeviceProfile::ClaraBw);
+            setup(&mut plain_shell, &mut plain_display);
+            assert_eq!(
+                raw_display.pixels, plain_display.pixels,
+                "{name}: raw wiki brackets must display like the plain name"
+            );
+            assert_eq!(
+                raw_shell.state.highlights[0].note, raw,
+                "{name}: stored note must stay unchanged"
+            );
+        }
+
+        // The note editor keeps the raw markup for editing.
+        let mut shell = Shell::new(
+            state(raw),
+            FontPack::load_default().expect("fonts embedded"),
+        );
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::OpenHighlight(0), &mut display);
+        shell.apply_action(Action::OpenNoteComposer, &mut display);
+        assert_eq!(shell.state.note_draft, raw);
+        assert_eq!(shell.state.highlights[0].note, raw);
+    }
+
+    #[test]
     fn a_highlight_is_drawn_only_in_its_own_paragraph() {
         let fonts = FontPack::load_default().expect("fonts embedded");
         let mut shell = Shell::new(AppState::sample(), fonts);
@@ -2983,7 +3045,8 @@ mod tests {
         // whole screen and no footer toggle exists.
         let frame = shell.state.page_frame.expect("frame set by render");
         assert!(frame.first_baseline < 120.0);
-        assert!(frame.last_baseline > 1380.0);
+        assert!(frame.last_baseline > 1250.0);
+        assert!(frame.last_baseline + 48.0 * 0.32 < h as f32 - 108.0);
         assert!(shell.hit_center(&Action::ToggleTypography).is_none());
 
         let before_total = shell.state.active_book().unwrap().total_pages;
@@ -3048,6 +3111,170 @@ mod tests {
         assert!(shell.handle_input(InputEvent::TouchUp { x: w / 2, y: h / 2 }, &mut display));
         assert!(shell.state.reader_overlay_open);
         assert_eq!(shell.state.active_book().unwrap().current_page, 0);
+    }
+
+    fn long_reader_state(remote_percent: Option<u8>) -> AppState {
+        let mut state = AppState::sample();
+        let mut paragraphs = state.books[0].document.chapters[0].paragraphs.clone();
+        for i in 29..149 {
+            paragraphs.push(format!(
+                "Paragraph {i}: Men seek retreats for themselves, houses in the country, sea-shores, and mountains; and thou too art wont to desire such things very much."
+            ));
+        }
+        state.books[0].document =
+            std::sync::Arc::new(ruelle_core::reader::BookDocument::from_paragraphs(
+                "Meditations",
+                "Marcus Aurelius",
+                "Book IV",
+                paragraphs,
+            ));
+        state.books[0].percent = 0;
+        state.books[0].remote_percent = remote_percent;
+        state
+    }
+
+    fn pixels_above(pixels: &[u8], width: u32, strip_top: f32) -> Vec<u8> {
+        let rows = strip_top.floor().max(0.0) as usize;
+        pixels[..rows * width as usize * 4].to_vec()
+    }
+
+    #[test]
+    fn reader_strips_never_cover_text_or_change_pagination() {
+        for profile in [DeviceProfile::ClaraBw, DeviceProfile::Elipsa2e] {
+            let spec = profile.spec();
+            for (font, margin, dark) in [
+                (36.0, 48, false),
+                (48.0, 64, true),
+                (84.0, 96, false),
+                (84.0, 48, true),
+            ] {
+                let mut state = long_reader_state(Some(44));
+                state.typography.font_size_px = font;
+                state.typography.margin_px = margin;
+                state.typography.night_mode = dark;
+                let mut shell =
+                    Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+                let mut display = TestDisplay::new(profile);
+                shell.apply_action(Action::OpenBook(0), &mut display);
+
+                let m = Metrics::for_dpi(spec.dpi);
+                let (strip_top, strip_h) = screens::reader_banner_strip(m, spec.height as f32);
+                let scaled_font = shell.state.typography.scaled_for_dpi(spec.dpi).font_size_px;
+                let frame = shell.state.page_frame.expect("frame");
+                assert!(
+                    frame.last_baseline + scaled_font * 0.32 <= strip_top + 0.01,
+                    "{profile:?} font={font} margin={margin}: line box reaches strip {frame:?} vs {strip_top}"
+                );
+
+                let locators = |shell: &Shell| -> Vec<String> {
+                    shell
+                        .state
+                        .active_book()
+                        .unwrap()
+                        .pages
+                        .iter()
+                        .map(|p| p.locator.clone())
+                        .collect()
+                };
+                let before_pages = locators(&shell);
+                let before_page = shell.state.active_book().unwrap().current_page;
+                let before_pixels = pixels_above(&display.pixels, spec.width, strip_top);
+                let min_tap = m.px(TAP_H) - 1.0;
+                let strip_top_i = strip_top.floor() as u32;
+                for action in [Action::JumpToRemoteProgress, Action::DismissRemoteProgress] {
+                    let rect = shell
+                        .hit_areas()
+                        .into_iter()
+                        .find(|(_, a)| *a == action)
+                        .map(|(r, _)| r)
+                        .unwrap_or_else(|| panic!("{action:?} missing"));
+                    assert!(rect.width as f32 >= min_tap, "{action:?} {rect:?}");
+                    assert!(rect.height as f32 >= min_tap, "{action:?} {rect:?}");
+                    assert!(rect.y >= strip_top_i, "{action:?} above strip {rect:?}");
+                    assert!(
+                        rect.y + rect.height <= spec.height,
+                        "{action:?} below screen {rect:?}"
+                    );
+                    assert!(rect.height as f32 <= strip_h + 1.0);
+                }
+
+                // Dismissing the notice touches only the reserved strip.
+                shell.apply_action(Action::DismissRemoteProgress, &mut display);
+                assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
+                assert_eq!(
+                    before_pixels,
+                    pixels_above(&display.pixels, spec.width, strip_top),
+                    "{profile:?} font={font}: banner changed page pixels"
+                );
+                assert_eq!(locators(&shell), before_pages);
+                assert_eq!(shell.state.active_book().unwrap().current_page, before_page);
+
+                // Jump-back chip sits in the same reserved strip.
+                let target = (shell.state.active_book().unwrap().total_pages - 1).min(4);
+                assert!(target >= 3, "fixture spans enough pages");
+                assert!(shell.state.jump_to_page(target));
+                shell.render(&mut display, RefreshMode::Full);
+                let chip_pixels = pixels_above(&display.pixels, spec.width, strip_top);
+                for action in [Action::JumpBack, Action::DismissJumpBack] {
+                    let rect = shell
+                        .hit_areas()
+                        .into_iter()
+                        .find(|(_, a)| *a == action)
+                        .map(|(r, _)| r)
+                        .unwrap_or_else(|| panic!("{action:?} missing"));
+                    assert!(rect.width as f32 >= min_tap, "{action:?} {rect:?}");
+                    assert!(rect.height as f32 >= min_tap, "{action:?} {rect:?}");
+                    assert!(rect.y >= strip_top_i, "{action:?} above strip {rect:?}");
+                    assert!(rect.y + rect.height <= spec.height);
+                }
+                let pages_with_chip = locators(&shell);
+                shell.apply_action(Action::DismissJumpBack, &mut display);
+                assert!(shell.hit_center(&Action::JumpBack).is_none());
+                assert_eq!(
+                    chip_pixels,
+                    pixels_above(&display.pixels, spec.width, strip_top),
+                    "{profile:?} font={font}: jump-back chip changed page pixels"
+                );
+                assert_eq!(locators(&shell), pages_with_chip);
+            }
+        }
+    }
+
+    #[test]
+    fn reader_strips_clear_themselves_after_a_few_page_turns() {
+        let mut shell = Shell::new(
+            long_reader_state(Some(44)),
+            FontPack::load_default().expect("fonts embedded"),
+        );
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert_eq!(shell.state.should_show_remote_progress_banner(), Some(44));
+        for _ in 0..ruelle_core::REMOTE_PROGRESS_AUTO_HIDE_TURNS - 1 {
+            shell.apply_action(Action::NextPage, &mut display);
+            assert!(shell.state.should_show_remote_progress_banner().is_some());
+            assert!(shell.hit_center(&Action::DismissRemoteProgress).is_some());
+        }
+        shell.apply_action(Action::NextPage, &mut display);
+        assert_eq!(shell.state.should_show_remote_progress_banner(), None);
+        assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
+
+        // Jump-back chip clears after three turns and pagination is unchanged.
+        let mut shell = Shell::new(
+            long_reader_state(None),
+            FontPack::load_default().expect("fonts embedded"),
+        );
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert!(shell.state.jump_to_page(4));
+        shell.render(&mut display, RefreshMode::Full);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, Some(0));
+        for _ in 0..ruelle_core::JUMP_BACK_AUTO_HIDE_TURNS - 1 {
+            shell.apply_action(Action::NextPage, &mut display);
+            assert!(shell.hit_center(&Action::JumpBack).is_some());
+        }
+        shell.apply_action(Action::NextPage, &mut display);
+        assert_eq!(shell.state.active_book().unwrap().jump_back_page, None);
+        assert!(shell.hit_center(&Action::JumpBack).is_none());
     }
 
     #[test]

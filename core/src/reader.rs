@@ -2626,19 +2626,40 @@ fn paragraph_continues(prev: &str, next: &str) -> bool {
     }
 }
 
+fn line_ends_sentence(line: &str) -> bool {
+    let mut chars = line.trim_end().chars().rev().peekable();
+    while matches!(
+        chars.peek(),
+        Some('"') | Some('\'') | Some('”') | Some('’') | Some(')') | Some(']')
+    ) {
+        chars.next();
+    }
+    matches!(
+        chars.next(),
+        Some('.' | '!' | '?' | ':' | '…' | '。' | '！' | '？')
+    )
+}
+
 /// Turns one page of extracted PDF text (one line per text line) into
-/// paragraphs: words broken across lines are joined again, and a paragraph
-/// ends at a blank line, at a short line that ends a sentence, or at a very
-/// short line (a heading, a page number).
+/// paragraphs: broken lines in the middle of a sentence are joined again,
+/// hyphenated line breaks are repaired, ligatures are expanded to ASCII, and
+/// a paragraph ends at a blank line, at a short line that ends a sentence, or
+/// at a heading line.
 fn pdf_page_paragraphs(text: &str) -> Vec<String> {
-    let lines: Vec<String> = text.lines().map(normalize_whitespace).collect();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let expanded = crate::layout::expand_ligatures(line);
+            normalize_whitespace(&expanded)
+        })
+        .collect();
     let mut lengths: Vec<usize> = lines
         .iter()
         .map(|l| l.chars().count())
         .filter(|&n| n > 20)
         .collect();
     lengths.sort_unstable();
-    let typical = lengths.get(lengths.len() / 2).copied().unwrap_or(60) as f32;
+    let typical = lengths.get((lengths.len() * 3) / 4).copied().unwrap_or(60) as f32;
 
     let mut paragraphs = Vec::new();
     let mut current = String::new();
@@ -2649,28 +2670,54 @@ fn pdf_page_paragraphs(text: &str) -> Vec<String> {
         }
         current.clear();
     };
-    for line in &lines {
+    for (i, line) in lines.iter().enumerate() {
         if line.is_empty() {
             flush(&mut current, &mut paragraphs);
             continue;
         }
-        let hyphen_break = current.ends_with('-')
-            && current
-                .chars()
-                .rev()
-                .nth(1)
-                .is_some_and(|c| c.is_lowercase())
-            && line.chars().next().is_some_and(|c| c.is_lowercase());
-        if current.ends_with('\u{ad}') || hyphen_break {
-            current.pop();
-        } else if !current.is_empty() {
-            current.push(' ');
+        if !current.is_empty() {
+            if current.ends_with('\u{ad}') {
+                current.pop();
+            } else if current.ends_with('-') {
+                let broken = current
+                    .chars()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|c| c.is_lowercase())
+                    && line.chars().next().is_some_and(|c| c.is_lowercase());
+                if broken {
+                    current.pop();
+                } else if current.ends_with(" -") {
+                    current.push(' ');
+                }
+            } else {
+                current.push(' ');
+            }
         }
         current.push_str(line);
         let len = line.chars().count() as f32;
-        let ends_sentence = line.ends_with(['.', '?', '!', ':', '"', '\u{201d}']);
-        let broken_word = line.ends_with(['-', '\u{ad}']);
-        if !broken_word && (len < typical * 0.6 || (ends_sentence && len < typical * 0.85)) {
+        let trimmed = line.trim_end();
+        let ends_sentence = line_ends_sentence(trimmed);
+        let broken_word = trimmed.ends_with(['-', '\u{ad}']);
+        let next = lines.get(i + 1).map(String::as_str).unwrap_or("");
+        let next_starts_lower = next
+            .chars()
+            .find(|c| !c.is_whitespace())
+            .is_some_and(|c| c.is_lowercase());
+        let continuation_punct = trimmed
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, ',' | ';' | ':' | '-' | '–' | '—'));
+        let flush_line = if ends_sentence {
+            len < typical * 0.85
+        } else if continuation_punct {
+            false
+        } else if len < typical * 0.6 {
+            !next_starts_lower
+        } else {
+            false
+        };
+        if !broken_word && flush_line {
             flush(&mut current, &mut paragraphs);
         }
     }
@@ -2740,36 +2787,107 @@ fn running_head_key(line: &str) -> String {
 
 fn is_page_number(line: &str) -> bool {
     let t = line.trim();
-    !t.is_empty()
-        && t.len() <= 6
-        && (t.chars().all(|c| c.is_ascii_digit())
-            || t.chars()
-                .all(|c| matches!(c.to_ascii_lowercase(), 'i' | 'v' | 'x' | 'l')))
+    if t.is_empty() || t.chars().count() > 18 {
+        return false;
+    }
+    let core = t.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '-' | '–'
+                    | '—'
+                    | '−'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '·'
+                    | '•'
+                    | '|'
+                    | '~'
+                    | '*'
+                    | '\''
+                    | '"'
+                    | '<'
+                    | '>'
+                    | '.'
+            )
+    });
+    if core.is_empty() {
+        return false;
+    }
+    let roman = |s: &str| {
+        !s.is_empty()
+            && s.chars().count() <= 10
+            && s.chars()
+                .all(|c| matches!(c.to_ascii_lowercase(), 'i' | 'v' | 'x' | 'l'))
+    };
+    if core.chars().all(|c| c.is_ascii_digit()) || roman(core) {
+        return true;
+    }
+    let lower = core.to_ascii_lowercase();
+    for prefix in ["page ", "page. ", "p. ", "p ", "pg. ", "pg "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() && (rest.chars().all(|c| c.is_ascii_digit()) || roman(rest)) {
+                return true;
+            }
+        }
+    }
+    let parts: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '-' | '–' | '—' | '|'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.len() == 2
+        && parts[0].chars().all(|c| c.is_ascii_digit())
+        && parts[1].chars().all(|c| c.is_ascii_digit())
+}
+
+/// A repeated running-head candidate at the top of a page, ignoring a page
+/// number printed above the header: `(line_index, alphabetic key)`.
+fn running_head_candidate(lines: &[String]) -> Option<(usize, String)> {
+    let mut index = 0usize;
+    while index < lines.len() && index < 2 && is_page_number(&lines[index]) {
+        index += 1;
+    }
+    let line = lines.get(index)?;
+    if line.chars().count() > 80 {
+        return None;
+    }
+    let key = running_head_key(line);
+    (key.chars().count() >= 3).then_some((index, key))
 }
 
 /// Printed books repeat the chapter (or book) title and the page number at
 /// the top of each page. Read as text they break paragraphs in the middle of
-/// a sentence. A short first line that occurs at the top of 3 or more pages
-/// is a running head: remove it, and use the chapter heads as sections. A
-/// chapter's opening page has no running head, so its section starts there.
+/// a sentence. A short top line that occurs at the top of 3 or more pages
+/// (2 on a two-page document) is a running head: remove it, and use the
+/// chapter heads as sections. A chapter's opening page has no running head,
+/// so its section starts there.
 fn pdf_layout(pages: &[Vec<String>], book_title: &str) -> PdfLayout {
-    let head_of = |lines: &Vec<String>| -> Option<String> {
-        let first = lines.first()?;
-        if first.chars().count() > 80 {
-            return None;
-        }
-        let key = running_head_key(first);
-        (key.chars().count() >= 3).then_some(key)
+    let min_repeat = if pages.len() >= 3 {
+        3
+    } else if pages.len() == 2 {
+        2
+    } else {
+        usize::MAX
     };
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for lines in pages {
-        if let Some(key) = head_of(lines) {
-            *counts.entry(key).or_default() += 1;
-        }
-    }
-    let heads: Vec<Option<String>> = pages
+    let candidates: Vec<Option<(usize, String)>> = pages
         .iter()
-        .map(|l| head_of(l).filter(|k| counts.get(k).copied().unwrap_or(0) >= 3))
+        .map(|lines| running_head_candidate(lines))
+        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (_, key) in candidates.iter().flatten() {
+        *counts.entry(key.clone()).or_default() += 1;
+    }
+    let heads: Vec<Option<String>> = candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .as_ref()
+                .filter(|(_, key)| counts.get(key).copied().unwrap_or(0) >= min_repeat)
+                .map(|(_, key)| key.clone())
+        })
         .collect();
 
     let mut out = PdfLayout::default();
@@ -2777,19 +2895,33 @@ fn pdf_layout(pages: &[Vec<String>], book_title: &str) -> PdfLayout {
     for (lines, head) in pages.iter().zip(&heads) {
         let mut lines = lines.clone();
         if let Some(key) = head {
-            let title: String = lines
-                .remove(0)
+            let index = lines
+                .iter()
+                .position(|line| !is_page_number(line) && running_head_key(line) == *key)
+                .unwrap_or(0);
+            let raw = lines.remove(index);
+            let title: String = raw
                 .split_whitespace()
                 .filter(|w| !is_page_number(w))
                 .collect::<Vec<_>>()
                 .join(" ");
             head_titles.entry(key.clone()).or_insert(title);
         }
-        if lines.first().is_some_and(|l| is_page_number(l)) {
-            lines.remove(0);
+        // Standalone page numbers can sit above the running head or below
+        // it; remove them from both page edges.
+        for _ in 0..2 {
+            if lines.first().is_some_and(|l| is_page_number(l)) {
+                lines.remove(0);
+            } else {
+                break;
+            }
         }
-        if lines.last().is_some_and(|l| is_page_number(l)) {
-            lines.pop();
+        for _ in 0..2 {
+            if lines.last().is_some_and(|l| is_page_number(l)) {
+                lines.pop();
+            } else {
+                break;
+            }
         }
         out.pages.push(lines);
     }
