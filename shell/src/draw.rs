@@ -450,7 +450,7 @@ const KERN_SLOTS: usize = 2048;
 
 struct SizeMetrics {
     advances: Vec<f32>,
-    ascii_glyphs: [Option<GlyphId>; 128],
+    ascii_glyphs: [GlyphId; 128],
     ascii_advances: [f32; 128],
     ascii_kern: Vec<f32>,
     other_glyphs: HashMap<char, GlyphId>,
@@ -458,11 +458,19 @@ struct SizeMetrics {
 }
 
 impl SizeMetrics {
-    fn new(font: &FontArc) -> Self {
+    fn new(font: &FontArc, size: f32) -> Self {
+        let scaled = font.as_scaled(PxScale::from(size));
+        let mut ascii_glyphs = [GlyphId(0); 128];
+        let mut ascii_advances = [0.0f32; 128];
+        for byte in 0..128u8 {
+            let id = font.glyph_id(byte as char);
+            ascii_glyphs[byte as usize] = id;
+            ascii_advances[byte as usize] = scaled.h_advance(id);
+        }
         Self {
             advances: vec![f32::NAN; font.glyph_count()],
-            ascii_glyphs: [None; 128],
-            ascii_advances: [f32::NAN; 128],
+            ascii_glyphs,
+            ascii_advances,
             ascii_kern: Vec::new(),
             other_glyphs: HashMap::new(),
             kern: vec![(u32::MAX, 0.0); KERN_SLOTS],
@@ -483,7 +491,7 @@ impl FontMetricsCache {
         if self.entries.len() >= MAX_METRIC_ENTRIES {
             self.entries.remove(0);
         }
-        self.entries.push((key, SizeMetrics::new(font)));
+        self.entries.push((key, SizeMetrics::new(font, size)));
         &mut self.entries.last_mut().expect("just pushed").1
     }
 }
@@ -523,64 +531,47 @@ struct TextMeasurer<'a, 'b> {
 
 impl<'a, 'b> TextMeasurer<'a, 'b> {
     #[inline]
-    fn glyph_id_ascii(&mut self, byte: u8) -> GlyphId {
-        let idx = byte as usize;
-        if let Some(id) = self.metrics.ascii_glyphs[idx] {
-            return id;
-        }
-        let id = self.font.glyph_id(byte as char);
-        self.metrics.ascii_glyphs[idx] = Some(id);
-        id
+    fn glyph_id_ascii(&self, byte: u8) -> GlyphId {
+        self.metrics.ascii_glyphs[byte as usize]
     }
 
     #[inline]
-    fn ascii_glyph_and_advance(&mut self, byte: u8) -> (GlyphId, f32) {
+    fn ascii_glyph_and_advance(&self, byte: u8) -> (GlyphId, f32) {
         let idx = byte as usize;
-        let id = self.glyph_id_ascii(byte);
-        let advance = self.metrics.ascii_advances[idx];
-        if !advance.is_nan() {
-            return (id, advance);
-        }
-        let advance = self.scaled.h_advance(id);
-        self.metrics.ascii_advances[idx] = advance;
-        (id, advance)
+        (
+            self.metrics.ascii_glyphs[idx],
+            self.metrics.ascii_advances[idx],
+        )
     }
 
     #[inline]
-    fn ascii_kern(&mut self, prev_byte: u8, prev_id: GlyphId, byte: u8, id: GlyphId) -> f32 {
+    fn ascii_kern(&mut self, prev_byte: u8, byte: u8) -> f32 {
         if self.metrics.ascii_kern.is_empty() {
-            self.metrics.ascii_kern = vec![f32::NAN; 128 * 128];
+            let glyphs = self.metrics.ascii_glyphs;
+            let mut table = vec![0.0f32; 128 * 128];
+            for (prev, row) in table.chunks_exact_mut(128).enumerate() {
+                for (curr, slot) in row.iter_mut().enumerate() {
+                    *slot = self.scaled.kern(glyphs[prev], glyphs[curr]);
+                }
+            }
+            self.metrics.ascii_kern = table;
         }
-        let idx = ((prev_byte as usize) << 7) | byte as usize;
-        let cached = self.metrics.ascii_kern[idx];
-        if !cached.is_nan() {
-            return cached;
-        }
-        let kern = self.scaled.kern(prev_id, id);
-        self.metrics.ascii_kern[idx] = kern;
-        kern
+        self.metrics.ascii_kern[((prev_byte as usize) << 7) | byte as usize]
     }
 
     #[inline]
     fn glyph_id(&mut self, ch: char) -> GlyphId {
         if ch.is_ascii() {
-            let idx = ch as usize;
-            if let Some(id) = self.metrics.ascii_glyphs[idx] {
-                return id;
-            }
-            let id = self.font.glyph_id(ch);
-            self.metrics.ascii_glyphs[idx] = Some(id);
-            id
-        } else {
-            if let Some(&id) = self.metrics.other_glyphs.get(&ch) {
-                return id;
-            }
-            let id = self.font.glyph_id(ch);
-            if self.metrics.other_glyphs.len() < 512 {
-                self.metrics.other_glyphs.insert(ch, id);
-            }
-            id
+            return self.metrics.ascii_glyphs[ch as usize];
         }
+        if let Some(&id) = self.metrics.other_glyphs.get(&ch) {
+            return id;
+        }
+        let id = self.font.glyph_id(ch);
+        if self.metrics.other_glyphs.len() < 512 {
+            self.metrics.other_glyphs.insert(ch, id);
+        }
+        id
     }
 
     fn h_advance(&mut self, id: GlyphId) -> f32 {
@@ -663,7 +654,7 @@ fn measure_word(measurer: &mut TextMeasurer<'_, '_>, word: &str) -> (f32, Option
         let mut prev_byte = first;
         for &byte in &bytes[1..] {
             let (id, advance) = measurer.ascii_glyph_and_advance(byte);
-            let kern = measurer.ascii_kern(prev_byte, prev_id, byte, id);
+            let kern = measurer.ascii_kern(prev_byte, byte);
             width += kern;
             width += advance;
             prev_byte = byte;
@@ -706,12 +697,12 @@ fn measure_word_after_space(
         let (mut prev_id, advance) = measurer.ascii_glyph_and_advance(first);
         let mut word_width = 0.0f32;
         word_width += advance;
-        candidate_width += measurer.ascii_kern(b' ', space, first, prev_id);
+        candidate_width += measurer.ascii_kern(b' ', first);
         candidate_width += advance;
         let mut prev_byte = first;
         for &byte in &bytes[1..] {
             let (id, advance) = measurer.ascii_glyph_and_advance(byte);
-            let kern = measurer.ascii_kern(prev_byte, prev_id, byte, id);
+            let kern = measurer.ascii_kern(prev_byte, byte);
             word_width += kern;
             word_width += advance;
             candidate_width += kern;
