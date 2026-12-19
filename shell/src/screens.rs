@@ -3238,6 +3238,7 @@ impl Shell {
 
     /// Page palette row with Light and Dark page swatches, shared by the
     /// reader's Display sheet and the Settings Display tab.
+    #[allow(clippy::too_many_arguments)]
     fn draw_page_choice_row(
         &mut self,
         pixmap: &mut Pixmap,

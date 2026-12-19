@@ -5070,7 +5070,7 @@ mod tests {
             version: "0.3.3".into(),
         };
         shell.render(&mut display, RefreshMode::Full);
-        assert!(has_hit(&shell, Action::CheckForUpdate) == false);
+        assert!(!has_hit(&shell, Action::CheckForUpdate));
         shell.state.update_state = ruelle_core::UpdateState::Idle;
         shell.apply_action(Action::ArmRevertToNickel, &mut display);
         assert!(has_hit(&shell, Action::ConfirmRevertToNickel));
