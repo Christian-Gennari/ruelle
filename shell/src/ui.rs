@@ -8,9 +8,9 @@
 //! All sizes are 300-PPI reference pixels scaled through [`Metrics`].
 
 use crate::draw::{
-    draw_chevron, draw_dotted_hline, draw_hline, draw_ruelle_glyph, draw_search_icon, draw_text,
-    draw_text_centered, draw_tracked, fill_circle, fill_rect, fill_rounded_rect, ink, measure_text,
-    measure_tracked, stroke_circle, stroke_rect, stroke_rect_dashed, truncate_to_width,
+    draw_chevron, draw_hline, draw_ruelle_glyph, draw_search_icon, draw_text, draw_text_centered,
+    draw_tracked, fill_circle, fill_rect, fill_rounded_rect, ink, measure_text, measure_tracked,
+    stroke_circle, stroke_rect, stroke_rect_dashed, truncate_to_width, truncate_tracked_to_width,
 };
 use crate::{Action, Metrics, Shell};
 use ab_glyph::FontArc;
@@ -21,12 +21,19 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 pub(crate) const HEAD_H: f32 = 112.0;
 /// Bottom navigation height.
 pub(crate) const NAV_H: f32 = 112.0;
-/// Status banner height.
-pub(crate) const BANNER_H: f32 = 96.0;
-/// Standard button height (~9 mm).
-pub(crate) const BUTTON_H: f32 = 104.0;
-/// Minimum touch target (~9 mm) for text links and tabs.
+/// Minimum touch target (~9 mm) for text links, buttons and tabs.
 pub(crate) const TAP_H: f32 = 108.0;
+/// Status banner height.
+pub(crate) const BANNER_H: f32 = TAP_H;
+/// Standard button height (~9 mm).
+pub(crate) const BUTTON_H: f32 = TAP_H;
+/// Width of the label column on aligned pages, matching Settings.
+pub(crate) const CONTROL_COL: f32 = 196.0;
+
+/// Small pure plural helper seen by UI tests: `1 book`, `0 books`, `500 books`.
+pub(crate) fn count_label(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
 
 /// Left side of a running head.
 pub(crate) enum Head<'a> {
@@ -86,6 +93,34 @@ impl Shell {
             size,
             size * 0.16,
         )
+    }
+
+    /// Letter-spaced caps fitted to `max_w` with a measured ellipsis when cut.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn caps_fit(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        size: f32,
+        x: f32,
+        baseline: f32,
+        max_w: f32,
+        color: Color,
+    ) -> f32 {
+        let upper = text.to_uppercase();
+        let tracking = size * 0.16;
+        let fitted = truncate_tracked_to_width(&self.fonts.sans_bold, &upper, size, max_w, 0.16);
+        draw_tracked(
+            pixmap,
+            &self.fonts.sans_bold,
+            &fitted,
+            size,
+            x,
+            baseline,
+            color,
+            tracking,
+        );
+        measure_tracked(&self.fonts.sans_bold, &fitted, size, tracking)
     }
 
     /// Draw `text` truncated to `max_w`; returns the drawn width.
@@ -152,28 +187,26 @@ impl Shell {
             }
         }
 
-        let mut rx = w - margin;
+        let rx = w - margin;
         match right {
             HeadRight::Full | HeadRight::FullWithSearch { .. } => {
                 let search_opt = match right {
                     HeadRight::FullWithSearch { action, active } => Some((action, active)),
                     _ => None,
                 };
-                rx = self.battery(pixmap, m, rx, mid);
-                rx -= m.px(40.0);
-                // Settings gear
+                let cell = m.px(TAP_H);
+                let gap = m.px(6.0);
+                // Battery sits at the right edge; the gear, Sync and search
+                // each own a full TAP_H cell so neighbours never overlap.
+                let battery_left = self.battery(pixmap, m, rx, mid);
+                let gear_right = (battery_left - m.px(14.0)).max(cell);
+                let gear_x = gear_right - cell;
+                let gcx = gear_x + cell / 2.0;
                 let gr = m.px(17.0);
-                let gcx = rx - gr;
                 draw_gear(pixmap, gcx, mid, gr, ink::ink());
-                self.register_hit(
-                    gcx - m.px(44.0),
-                    0.0,
-                    m.px(88.0),
-                    head_h,
-                    Action::OpenSettings,
-                );
-                rx = gcx - gr - m.px(40.0);
-                // Sync + pending count
+                self.register_hit(gear_x, 0.0, cell, head_h, Action::OpenSettings);
+
+                // Sync + pending count, right aligned inside its own cell.
                 let pending = self.state.pending_sync_count();
                 let sf = m.sp(24.0);
                 let mut sync_w = measure_text(&self.fonts.sans_bold, "Sync", sf);
@@ -181,7 +214,11 @@ impl Shell {
                 if pending > 0 {
                     sync_w += m.px(24.0) + measure_text(&self.fonts.sans, &count, sf);
                 }
-                let sx = rx - sync_w;
+                let sync_cell_w = (sync_w + m.px(24.0)).max(cell);
+                let sync_right = (gear_x - gap).max(sync_cell_w);
+                let sync_x = sync_right - sync_cell_w;
+                let content_right = sync_right - m.px(12.0);
+                let sx = content_right - sync_w;
                 draw_text(
                     pixmap,
                     &self.fonts.sans_bold,
@@ -204,16 +241,12 @@ impl Shell {
                         ink::muted(),
                     );
                 }
-                self.register_hit(
-                    sx - m.px(20.0),
-                    0.0,
-                    sync_w + m.px(40.0),
-                    head_h,
-                    Action::OpenSync,
-                );
+                self.register_hit(sync_x, 0.0, sync_cell_w, head_h, Action::OpenSync);
                 if let Some((search_action, active)) = search_opt {
+                    let search_right = (sync_x - gap).max(cell);
+                    let search_x = search_right - cell;
+                    let scx = search_x + cell / 2.0;
                     let sr = m.px(13.0);
-                    let scx = sx - m.px(46.0) - sr;
                     draw_search_icon(pixmap, scx, mid, sr, ink::ink(), m.px(3.5));
                     if active {
                         fill_rect(
@@ -225,7 +258,7 @@ impl Shell {
                             ink::ink(),
                         );
                     }
-                    self.register_hit(scx - m.px(44.0), 0.0, m.px(88.0), head_h, search_action);
+                    self.register_hit(search_x, 0.0, cell, head_h, search_action);
                 }
             }
             HeadRight::Battery => {
@@ -235,7 +268,9 @@ impl Shell {
                 let lf = m.sp(24.0);
                 let lw = measure_text(&self.fonts.sans_bold, text, lf);
                 self.text_link(pixmap, m, text, rx - lw, mid + lf * 0.36);
-                self.register_hit(rx - lw - m.px(24.0), 0.0, lw + m.px(48.0), head_h, action);
+                let hit_w = (lw + m.px(48.0)).max(m.px(TAP_H));
+                let hit_x = rx - lw - m.px(24.0);
+                self.register_hit(hit_x, 0.0, hit_w, head_h, action);
             }
         }
 
@@ -311,30 +346,55 @@ impl Shell {
         }
         let ts = m.sp(80.0);
         y += ts * 0.78;
-        let tw = self.text_fit(
-            pixmap,
-            &self.fonts.display.clone(),
+        let fitted = fit_wrapped_text(
+            &self.fonts.display,
             title,
-            ts,
-            margin,
-            y,
             max_w - m.px(24.0),
-            ink::ink(),
+            2,
+            ts,
+            m.sp(44.0),
+            0.0,
         );
+        let line_h = fitted.size * 1.06;
+        let lines = if fitted.lines.is_empty() {
+            vec![String::new()]
+        } else {
+            fitted.lines
+        };
+        let mut baseline = y;
+        for line in &lines {
+            draw_text(
+                pixmap,
+                &self.fonts.display,
+                line,
+                fitted.size,
+                margin,
+                baseline,
+                ink::ink(),
+            );
+            baseline += line_h;
+        }
+        let last_baseline = baseline - line_h;
         if dot {
+            let tw = measure_text(
+                &self.fonts.display,
+                lines.last().map(String::as_str).unwrap_or(""),
+                fitted.size,
+            );
             fill_circle(
                 pixmap,
                 margin + tw + m.px(12.0),
-                y - m.px(8.0),
+                last_baseline - m.px(8.0),
                 m.px(8.0),
                 ink::ink(),
             );
         }
-        y += m.px(32.0);
+        y = last_baseline + m.px(32.0);
         if let Some(sub) = subtitle {
             let ss = m.sp(32.0);
-            let lines = crate::draw::wrap_clamped(&self.fonts.serif_italic, sub, ss, max_w, 2);
-            for line in lines {
+            let fitted_sub =
+                fit_wrapped_text(&self.fonts.serif_italic, sub, max_w, 2, ss, ss * 0.72, 0.0);
+            for line in fitted_sub.lines {
                 y += ss * 1.3;
                 draw_text(
                     pixmap,
@@ -456,7 +516,9 @@ impl Shell {
             let cbase = top + row_h / 2.0 + ctrl_size * 0.36;
             self.caps(pixmap, label, ctrl_size, cx, cbase, ink::ink());
             fill_rect(pixmap, cx, cbase + m.px(10.0), cw, m.px(2.0), ink::ink());
-            self.register_hit(cx - m.px(16.0), top, cw + m.px(32.0), row_h, action);
+            let hit_w = (cw + m.px(32.0)).max(m.px(TAP_H));
+            let hit_x = cx - (hit_w - cw) / 2.0;
+            self.register_hit(hit_x, top, hit_w, row_h, action);
         }
         row_top + row_h
     }
@@ -520,103 +582,6 @@ impl Shell {
         // The status banner is drawn over the bottom of the content; it never
         // changes how much room the screen below it has.
         b
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn leader_row(
-        &mut self,
-        pixmap: &mut Pixmap,
-        m: Metrics,
-        top: f32,
-        indent: f32,
-        numeral: Option<&str>,
-        label: &str,
-        value: &str,
-        action: Option<Action>,
-        divider: bool,
-    ) -> f32 {
-        let row_h = m.px(BUTTON_H);
-        self.leader_row_with_height(
-            pixmap, m, top, row_h, indent, numeral, label, value, action, divider,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn leader_row_with_height(
-        &mut self,
-        pixmap: &mut Pixmap,
-        m: Metrics,
-        top: f32,
-        row_h: f32,
-        indent: f32,
-        numeral: Option<&str>,
-        label: &str,
-        value: &str,
-        action: Option<Action>,
-        divider: bool,
-    ) -> f32 {
-        let w = pixmap.width() as f32;
-        let margin = m.margin(w);
-        let ls = m.sp(36.0);
-        let base = top + row_h / 2.0 + ls * 0.34;
-        let mut x = margin + indent;
-        if let Some(n) = numeral {
-            draw_text(
-                pixmap,
-                &self.fonts.serif_italic,
-                n,
-                m.sp(28.0),
-                margin,
-                base,
-                ink::faint(),
-            );
-            x = margin + m.px(48.0);
-        }
-        let vs = m.sp(24.0);
-        let vw = measure_text(&self.fonts.sans, value, vs);
-        let lw = self.text_fit(
-            pixmap,
-            &self.fonts.serif.clone(),
-            label,
-            ls,
-            x,
-            base,
-            w - margin - x - vw - m.px(40.0),
-            ink::ink(),
-        );
-        draw_text(
-            pixmap,
-            &self.fonts.sans,
-            value,
-            vs,
-            w - margin - vw,
-            base,
-            ink::muted(),
-        );
-        if !value.is_empty() {
-            draw_dotted_hline(
-                pixmap,
-                x + lw + m.px(14.0),
-                base - m.px(2.0),
-                w - margin - vw - m.px(14.0),
-                ink::rule(),
-                m.px(2.0),
-            );
-        }
-        if divider {
-            draw_hline(
-                pixmap,
-                x,
-                top + row_h - m.px(2.0),
-                w - margin,
-                ink::wash(),
-                m.px(2.0),
-            );
-        }
-        if let Some(a) = action {
-            self.register_hit(margin, top, w - margin * 2.0, row_h, a);
-        }
-        top + row_h
     }
 
     // ---------------------------------------------------------------------
@@ -878,7 +843,8 @@ impl Shell {
                 );
             }
         }
-        self.register_hit(x, y, cw, h, action);
+        let hit_h = m.px(TAP_H).max(h);
+        self.register_hit(x, y + (h - hit_h) / 2.0, cw.max(m.px(TAP_H)), hit_h, action);
         cw
     }
 
@@ -1713,5 +1679,20 @@ mod tests {
                 measure_tracked(&fonts.sans_bold, line, fitted.size, fitted.size * 0.16) <= 168.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod plural_tests {
+    use super::count_label;
+
+    #[test]
+    fn count_labels_use_singular_for_one_and_plural_otherwise() {
+        assert_eq!(count_label(0, "book", "books"), "0 books");
+        assert_eq!(count_label(1, "book", "books"), "1 book");
+        assert_eq!(count_label(2, "book", "books"), "2 books");
+        assert_eq!(count_label(500, "book", "books"), "500 books");
+        assert_eq!(count_label(1, "passage", "passages"), "1 passage");
+        assert_eq!(count_label(0, "change", "changes"), "0 changes");
     }
 }
