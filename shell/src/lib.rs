@@ -358,7 +358,10 @@ fn changed_rect(old: &[u8], new: &[u8], width: u32, height: u32) -> Option<Rect>
 /// so pagination never puts more on a page than can be drawn.
 struct FontLineMeasure {
     serif: ab_glyph::FontArc,
+    serif_italic: ab_glyph::FontArc,
+    serif_bold: ab_glyph::FontArc,
     sans: ab_glyph::FontArc,
+    sans_bold: ab_glyph::FontArc,
 }
 
 impl ruelle_core::reader::LineMeasure for FontLineMeasure {
@@ -374,6 +377,24 @@ impl ruelle_core::reader::LineMeasure for FontLineMeasure {
             ruelle_core::reader::Typeface::Sans => &self.sans,
         };
         draw::wrap_text(font, text, font_px, max_w)
+    }
+
+    fn rich_layout_supported(&self) -> bool {
+        true
+    }
+
+    fn layout_rich(
+        &self,
+        request: &ruelle_core::layout::RichLayoutRequest<'_>,
+    ) -> Option<Vec<ruelle_core::layout::LaidItem>> {
+        Some(draw::layout_rich(
+            request,
+            &self.serif,
+            &self.serif_italic,
+            &self.serif_bold,
+            &self.sans,
+            &self.sans_bold,
+        ))
     }
 }
 
@@ -439,7 +460,10 @@ impl Shell {
     pub fn new(mut state: AppState, fonts: FontPack) -> Self {
         state.set_line_measure(std::sync::Arc::new(FontLineMeasure {
             serif: fonts.serif.clone(),
+            serif_italic: fonts.serif_italic.clone(),
+            serif_bold: fonts.display.clone(),
             sans: fonts.sans.clone(),
+            sans_bold: fonts.sans_bold.clone(),
         }));
         Self {
             state,
@@ -2629,6 +2653,41 @@ mod tests {
         // Page buttons step through Notes pages.
         shell.apply_action(Action::NotesNextPage, &mut display);
         assert_eq!(shell.state.notes_page, 0, "one page clamps back to 0");
+    }
+
+    #[test]
+    fn a_highlight_is_drawn_only_in_its_own_paragraph() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let para = shell.word_boxes[0].paragraph_index;
+        assert!(shell.word_boxes.iter().any(|w| w.paragraph_index != para));
+        shell.apply_action(Action::HighlightParagraph(para), &mut display);
+        let idx = shell.state.active_highlight_index.expect("highlighted");
+        shell.state.highlights[idx].start_char = Some(0);
+        shell.state.highlights[idx].end_char = Some(12);
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        let own = shell
+            .paragraph_zones
+            .iter()
+            .find(|(_, p)| *p == para)
+            .expect("paragraph on the page")
+            .0;
+        let marks: Vec<_> = shell
+            .hit_zones
+            .iter()
+            .filter(|z| z.action == Action::OpenHighlight(idx))
+            .collect();
+        assert!(!marks.is_empty());
+        for mark in marks {
+            let middle = mark.rect.y + mark.rect.height / 2;
+            assert!(
+                middle >= own.y && middle < own.y + own.height,
+                "{:?} is outside {own:?}",
+                mark.rect
+            );
+        }
     }
 
     #[test]
