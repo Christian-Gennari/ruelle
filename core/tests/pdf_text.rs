@@ -142,6 +142,210 @@ fn nested_forms_with_their_own_resources_are_extracted() {
     assert!(text.contains("Nested form text."), "got: {text}");
 }
 
+fn text_doc_with_ops(ops: Vec<Operation>, path: &Path) {
+    let mut doc = Document::with_version("1.5");
+    let font_id = simple_font(&mut doc);
+    let page_resources = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let content_id = stream_for(&mut doc, ops);
+    let mut doc = finish_single_page(doc, page_resources, content_id);
+    save_doc(&mut doc, path);
+}
+
+#[test]
+fn ocr_words_placed_with_td_and_tm_get_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ocr-positions.pdf");
+    // Helvetica at 12 pt: "Hello" advances 27.336 pt, "Alpha" 30.684 pt.
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("Td", vec![50.into(), 700.into()]),
+        Operation::new("Tj", vec![Object::string_literal("Hello")]),
+        Operation::new("Td", vec![32.into(), 0.into()]),
+        Operation::new("Tj", vec![Object::string_literal("world")]),
+        Operation::new(
+            "Tm",
+            vec![
+                1.into(),
+                0.into(),
+                0.into(),
+                1.into(),
+                50.into(),
+                680.into(),
+            ],
+        ),
+        Operation::new("Tj", vec![Object::string_literal("Alpha")]),
+        Operation::new(
+            "Tm",
+            vec![
+                1.into(),
+                0.into(),
+                0.into(),
+                1.into(),
+                86.into(),
+                680.into(),
+            ],
+        ),
+        Operation::new("Tj", vec![Object::string_literal("Beta")]),
+        Operation::new("ET", vec![]),
+    ];
+    text_doc_with_ops(ops, &path);
+
+    let text = page_text(&path);
+    assert!(text.contains("Hello world"), "got: {text}");
+    assert!(text.contains("Alpha Beta"), "got: {text}");
+}
+
+#[test]
+fn tj_kerning_inside_a_word_does_not_insert_a_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kerned.pdf");
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("Td", vec![50.into(), 700.into()]),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![
+                Object::string_literal("W"),
+                (-80).into(),
+                Object::string_literal("orld"),
+            ])],
+        ),
+        Operation::new("ET", vec![]),
+    ];
+    text_doc_with_ops(ops, &path);
+
+    let text = page_text(&path);
+    assert!(text.contains("World"), "got: {text}");
+    assert!(!text.contains("W orld"), "got: {text}");
+}
+
+#[test]
+fn a_large_tj_offset_inserts_a_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tj-space.pdf");
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("Td", vec![50.into(), 700.into()]),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![
+                Object::string_literal("Hello"),
+                (-300).into(),
+                Object::string_literal("world"),
+            ])],
+        ),
+        Operation::new("ET", vec![]),
+    ];
+    text_doc_with_ops(ops, &path);
+
+    let text = page_text(&path);
+    assert!(text.contains("Hello world"), "got: {text}");
+}
+
+#[test]
+fn letters_drawn_one_by_one_stay_one_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("letters.pdf");
+    // Helvetica at 10 pt: C=7.22, a=5.56, t=2.78.
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 10.into()]),
+        Operation::new(
+            "Tm",
+            vec![
+                1.into(),
+                0.into(),
+                0.into(),
+                1.into(),
+                50.into(),
+                700.into(),
+            ],
+        ),
+        Operation::new("Tj", vec![Object::string_literal("C")]),
+        Operation::new(
+            "Tm",
+            vec![
+                1.into(),
+                0.into(),
+                0.into(),
+                1.into(),
+                57.22.into(),
+                700.into(),
+            ],
+        ),
+        Operation::new("Tj", vec![Object::string_literal("a")]),
+        Operation::new(
+            "Tm",
+            vec![
+                1.into(),
+                0.into(),
+                0.into(),
+                1.into(),
+                62.78.into(),
+                700.into(),
+            ],
+        ),
+        Operation::new("Tj", vec![Object::string_literal("t")]),
+        Operation::new("ET", vec![]),
+    ];
+    text_doc_with_ops(ops, &path);
+
+    let text = page_text(&path);
+    assert!(text.contains("Cat"), "got: {text}");
+    assert!(
+        !text.contains("C at") && !text.contains("Ca t"),
+        "got: {text}"
+    );
+}
+
+#[test]
+fn invisible_text_mode_is_extracted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invisible.pdf");
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("Tr", vec![3.into()]),
+        Operation::new("Td", vec![50.into(), 700.into()]),
+        Operation::new("Tj", vec![Object::string_literal("Hidden OCR text.")]),
+        Operation::new("ET", vec![]),
+    ];
+    text_doc_with_ops(ops, &path);
+
+    let text = page_text(&path);
+    assert!(text.contains("Hidden OCR text."), "got: {text}");
+}
+
+#[test]
+fn text_positions_break_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lines.pdf");
+    // Helvetica at 12 pt: first line ends after 52.946 pt.
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("TL", vec![14.into()]),
+        Operation::new("Td", vec![50.into(), 700.into()]),
+        Operation::new("Tj", vec![Object::string_literal("First line")]),
+        Operation::new("T*", vec![]),
+        Operation::new("Tj", vec![Object::string_literal("Second line")]),
+        Operation::new("ET", vec![]),
+    ];
+    text_doc_with_ops(ops, &path);
+
+    let doc = BookDocument::open(&path).unwrap();
+    let paragraphs = &doc.chapters[0].paragraphs;
+    assert_eq!(
+        paragraphs,
+        &vec!["First line".to_string(), "Second line".to_string()]
+    );
+}
+
 #[test]
 fn a_form_cycle_terminates_and_keeps_extracted_text() {
     let dir = tempfile::tempdir().unwrap();
