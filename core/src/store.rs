@@ -12,6 +12,7 @@ use ruelle_protocol::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -161,6 +162,19 @@ impl StoredAnnotation {
             deleted_at: self.deleted_at.clone(),
         }
     }
+}
+
+/// Only the fields AppState hydrates for a highlight row.
+#[derive(Debug, Clone)]
+pub struct StoredHighlightRow {
+    pub note_id: String,
+    pub book_id: String,
+    pub selected_text: Option<String>,
+    pub content: String,
+    pub highlight_colour: HighlightColour,
+    pub cfi_range: Option<String>,
+    pub topic_ids: Vec<String>,
+    pub dirty: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +700,22 @@ impl RuelleStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Every book's saved progress in one query, keyed by book ID.
+    pub fn list_progress(&self) -> Result<HashMap<String, StoredProgress>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT book_id, locator, chapter_index, page_index, total_pages, percent,
+                    updated_at, remote_locator, remote_percent, remote_updated_at, dirty
+             FROM progress",
+        )?;
+        let rows = stmt.query_map([], row_to_progress)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let progress = row?;
+            out.insert(progress.book_id.clone(), progress);
+        }
+        Ok(out)
     }
 
     pub fn dirty_progress(&self) -> Result<Vec<StoredProgress>> {
@@ -1374,10 +1404,25 @@ impl RuelleStore {
         let rows = stmt.query_map(params![book_id], row_to_annotation_no_topics)?;
         let mut out = Vec::new();
         for r in rows {
-            let mut ann = r?;
-            ann.topic_ids = fetch_topic_ids(&self.conn, &ann.note_id)?;
-            out.push(ann);
+            out.push(r?);
         }
+        drop(stmt);
+        let mut links = self.conn.prepare(
+            "SELECT at.note_id, at.topic_id
+             FROM annotation_topics at
+             JOIN annotations a ON a.note_id = at.note_id
+             WHERE a.book_id = ?1 AND a.deleted_at IS NULL
+             ORDER BY at.note_id ASC, at.topic_id ASC",
+        )?;
+        let mut topics: HashMap<String, Vec<String>> = HashMap::new();
+        let rows = links.query_map(params![book_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (note_id, topic_id) = row?;
+            topics.entry(note_id).or_default().push(topic_id);
+        }
+        attach_topic_ids(&mut out, topics);
         Ok(out)
     }
 
@@ -1395,9 +1440,70 @@ impl RuelleStore {
         let rows = stmt.query_map(params![topic_id], row_to_annotation_no_topics)?;
         let mut out = Vec::new();
         for r in rows {
-            let mut ann = r?;
-            ann.topic_ids = fetch_topic_ids(&self.conn, &ann.note_id)?;
-            out.push(ann);
+            out.push(r?);
+        }
+        drop(stmt);
+        let mut links = self.conn.prepare(
+            "SELECT at.note_id, at.topic_id
+             FROM annotation_topics at
+             JOIN annotations a ON a.note_id = at.note_id
+             WHERE at.topic_id = ?1 AND a.deleted_at IS NULL
+             ORDER BY at.note_id ASC, at.topic_id ASC",
+        )?;
+        let mut topics: HashMap<String, Vec<String>> = HashMap::new();
+        let rows = links.query_map(params![topic_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (note_id, topic_id) = row?;
+            topics.entry(note_id).or_default().push(topic_id);
+        }
+        attach_topic_ids(&mut out, topics);
+        Ok(out)
+    }
+
+    /// Lean annotation list for AppState startup/reload: avoids reading and
+    /// allocating the sync-only columns that the reader never uses.
+    pub fn list_highlight_rows(&self) -> Result<Vec<StoredHighlightRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT note_id, book_id, selected_text, content, highlight_colour, cfi_range, dirty
+             FROM annotations
+             WHERE deleted_at IS NULL
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let colour: String = r.get(4)?;
+            Ok(StoredHighlightRow {
+                note_id: r.get(0)?,
+                book_id: r.get(1)?,
+                selected_text: r.get(2)?,
+                content: r.get(3)?,
+                highlight_colour: str_to_colour(&colour),
+                cfi_range: r.get(5)?,
+                topic_ids: Vec::new(),
+                dirty: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        drop(stmt);
+        let mut links = self.conn.prepare(
+            "SELECT at.note_id, at.topic_id
+             FROM annotation_topics at
+             JOIN annotations a ON a.note_id = at.note_id
+             WHERE a.deleted_at IS NULL
+             ORDER BY at.note_id ASC, at.topic_id ASC",
+        )?;
+        let mut topics: HashMap<String, Vec<String>> = HashMap::new();
+        let rows = links.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (note_id, topic_id) = row?;
+            topics.entry(note_id).or_default().push(topic_id);
+        }
+        for row in &mut out {
+            row.topic_ids = topics.remove(&row.note_id).unwrap_or_default();
         }
         Ok(out)
     }
@@ -1415,10 +1521,23 @@ impl RuelleStore {
         let rows = stmt.query_map([], row_to_annotation_no_topics)?;
         let mut out = Vec::new();
         for r in rows {
-            let mut ann = r?;
-            ann.topic_ids = fetch_topic_ids(&self.conn, &ann.note_id)?;
-            out.push(ann);
+            out.push(r?);
         }
+        drop(stmt);
+        let mut links = self.conn.prepare(
+            "SELECT at.note_id, at.topic_id
+             FROM annotation_topics at
+             JOIN annotations a ON a.note_id = at.note_id
+             WHERE a.deleted_at IS NULL
+             ORDER BY at.note_id ASC, at.topic_id ASC",
+        )?;
+        let mut topics: HashMap<String, Vec<String>> = HashMap::new();
+        let rows = links.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (note_id, topic_id) = row?;
+            topics.entry(note_id).or_default().push(topic_id);
+        }
+        attach_topic_ids(&mut out, topics);
         Ok(out)
     }
 
@@ -1433,10 +1552,23 @@ impl RuelleStore {
         let rows = stmt.query_map([], row_to_annotation_no_topics)?;
         let mut out = Vec::new();
         for r in rows {
-            let mut ann = r?;
-            ann.topic_ids = fetch_topic_ids(&self.conn, &ann.note_id)?;
-            out.push(ann);
+            out.push(r?);
         }
+        drop(stmt);
+        let mut links = self.conn.prepare(
+            "SELECT at.note_id, at.topic_id
+             FROM annotation_topics at
+             JOIN annotations a ON a.note_id = at.note_id
+             WHERE a.dirty = 1
+             ORDER BY at.note_id ASC, at.topic_id ASC",
+        )?;
+        let mut topics: HashMap<String, Vec<String>> = HashMap::new();
+        let rows = links.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (note_id, topic_id) = row?;
+            topics.entry(note_id).or_default().push(topic_id);
+        }
+        attach_topic_ids(&mut out, topics);
         Ok(out)
     }
 
@@ -1675,6 +1807,15 @@ fn upsert_topic_tx(tx: &rusqlite::Transaction<'_>, topic: &StoredTopic) -> Resul
         )?;
     }
     Ok(())
+}
+
+fn attach_topic_ids(
+    annotations: &mut [StoredAnnotation],
+    mut topics: HashMap<String, Vec<String>>,
+) {
+    for ann in annotations {
+        ann.topic_ids = topics.remove(&ann.note_id).unwrap_or_default();
+    }
 }
 
 fn fetch_topic_ids(conn: &Connection, note_id: &str) -> Result<Vec<String>> {

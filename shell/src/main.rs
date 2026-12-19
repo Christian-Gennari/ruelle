@@ -118,7 +118,7 @@ fn radio_off_before_sleep(socket: &Path) {
 fn wake_requested(input: &mut KoboInput, delay: Duration) -> bool {
     let deadline = std::time::Instant::now() + delay;
     while std::time::Instant::now() < deadline {
-        if input.poll_events().into_iter().any(|ev| {
+        if input.poll_events().into_iter().any(|(_, ev)| {
             matches!(
                 ev,
                 InputEvent::ButtonPress(HardwareButton::Power) | InputEvent::CoverOpened
@@ -349,7 +349,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
             );
             last_input = std::time::Instant::now();
         }
-        for ev in events {
+        for (at_ms, ev) in events {
             match ev {
                 InputEvent::CoverClosed | InputEvent::ButtonPress(HardwareButton::Power) => {
                     sleep_until_woken(
@@ -361,7 +361,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                     );
                 }
                 other => {
-                    if shell.handle_input(other, &mut display) {
+                    if shell.handle_input_at(other, at_ms, &mut display) {
                         for sig in shell.take_signals() {
                             match sig {
                                 ShellSignal::FrontlightChanged { brightness, warmth } => {
