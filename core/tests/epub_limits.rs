@@ -53,6 +53,8 @@ fn oversized_zip_entry_shows_the_book_error_page_quickly() {
             reading_status: "unread".into(),
             updated_at: "2026-12-09T00:00:00Z".into(),
             deleted: false,
+            work_id: None,
+            has_file: true,
         })
         .unwrap();
     state.reload_from_store().unwrap();

@@ -478,7 +478,7 @@ impl Shell {
             self.content_bottom(m, h, true)
         };
 
-        if self.state.books.is_empty() {
+        if self.state.library_entries().is_empty() {
             self.draw_library_empty(pixmap, m, y, bottom, is_color);
             return;
         }
@@ -616,18 +616,10 @@ impl Shell {
             y += row_h;
         }
 
-        // Continue reading: the open book, else the first one in progress.
+        // Continue reading: the open work, else the first work in progress.
         // Hidden while searching so matching books appear immediately above the keyboard.
         let hero_book = if self.state.library_filter == LibraryFilter::All && !search_active {
-            let active = self.state.active_book_index;
-            match self.state.books.get(active) {
-                Some(b) if b.percent > 0 && b.percent < 100 => Some(active),
-                _ => self
-                    .state
-                    .books
-                    .iter()
-                    .position(|b| b.percent > 0 && b.percent < 100),
-            }
+            self.state.continue_reading_book()
         } else {
             None
         };
@@ -638,7 +630,7 @@ impl Shell {
         let hero_extra = m.px(354.0);
         if let Some(idx) = continue_idx {
             let book = self.state.books[idx].clone();
-            let hl = self.state.highlights_for_book(&book.id);
+            let hl = self.state.highlights_for_entry(idx);
             let cw = m.px(196.0);
             let ch = m.px(284.0);
             let top = y + m.px(36.0);
@@ -756,7 +748,7 @@ impl Shell {
                 n => format!("{n} matches"),
             }
         } else {
-            match self.state.books.len() {
+            match self.state.library_entries().len() {
                 1 => "1 book".to_string(),
                 n => format!("{n} books"),
             }
@@ -998,13 +990,30 @@ impl Shell {
         let Some(book) = self.state.books.get(idx) else {
             return;
         };
+        let book_id = book.id.clone();
         let (title, author, current) = (book.title.clone(), book.author.clone(), book.status_key());
+        let preferred_edition = self.state.preferred_edition_of_book(&book_id);
+        let editions: Vec<(String, String, bool)> = self
+            .state
+            .editions_for_book(&book_id)
+            .into_iter()
+            .filter_map(|edition_idx| {
+                let edition = self.state.books.get(edition_idx)?;
+                Some((
+                    edition.id.clone(),
+                    edition.format.as_str().to_uppercase(),
+                    Some(edition_idx) == preferred_edition,
+                ))
+            })
+            .collect();
+        let show_editions = editions.len() > 1;
+        let edition_h = if show_editions { m.px(88.0) } else { 0.0 };
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
         let pw = w - margin * 2.0;
         let row_h = m.px(112.0);
-        let sh = m.px(250.0) + row_h * 3.0 + m.px(32.0);
+        let sh = m.px(250.0) + row_h * 3.0 + m.px(32.0) + edition_h;
         let sy = h - sh;
 
         // Taps outside the sheet close it.
@@ -1078,6 +1087,57 @@ impl Shell {
             }
             self.register_hit(0.0, y, w, row_h, Action::SetReadingStatus(idx, key));
             y += row_h;
+        }
+
+        if show_editions {
+            draw_hline(pixmap, margin, y, margin + pw, ink::wash(), m.px(2.0));
+            let row_top = y;
+            let size = m.sp(28.0);
+            let base = row_top + edition_h / 2.0 + size * 0.32;
+            let label_w = self.caps(pixmap, "Edition", m.sp(20.0), margin, base, ink::muted());
+            let mut tx = margin + label_w + m.px(40.0);
+            let total = editions.len();
+            for (n, (edition_id, label, selected)) in editions.into_iter().enumerate() {
+                let font = if selected {
+                    self.fonts.display.clone()
+                } else {
+                    self.fonts.serif.clone()
+                };
+                let tw = measure_text(&font, &label, size);
+                draw_text(pixmap, &font, &label, size, tx, base, ink::ink());
+                if selected {
+                    draw_hline(
+                        pixmap,
+                        tx,
+                        base + m.px(10.0),
+                        tx + tw,
+                        ink::ink(),
+                        m.px(3.0),
+                    );
+                }
+                self.register_hit(
+                    tx - m.px(10.0),
+                    row_top,
+                    tw + m.px(20.0),
+                    edition_h,
+                    Action::SelectEdition(edition_id),
+                );
+                tx += tw;
+                if n + 1 < total {
+                    let sep = m.px(36.0);
+                    let dot_w = measure_text(&self.fonts.serif, "·", size);
+                    draw_text(
+                        pixmap,
+                        &self.fonts.serif,
+                        "·",
+                        size,
+                        tx + (sep - dot_w) / 2.0,
+                        base,
+                        ink::faint(),
+                    );
+                    tx += sep;
+                }
+            }
         }
     }
 

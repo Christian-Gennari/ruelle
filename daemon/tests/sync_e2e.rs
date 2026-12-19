@@ -1,7 +1,7 @@
 //! End-to-end Nostos sync test suite for `ruelled` against an in-process mock
 //! Nostos `/ruelle/v1` HTTP server.
 
-use ruelle_core::store::{NewAnnotation, RuelleStore, StoredProgress};
+use ruelle_core::store::{NewAnnotation, RuelleStore, StoredBook, StoredProgress};
 use ruelle_protocol::{
     merge_annotation_conflict, normalize_topic_name, AnnotationDto, AnnotationsSyncRequest,
     AnnotationsSyncResponse, DaemonRequest, DaemonResponse, HighlightColour, LibraryBookDto,
@@ -106,6 +106,8 @@ impl MockNostosState {
                 reading_status: "reading".into(),
                 updated_at: "2026-12-06T12:00:00Z".into(),
                 deleted: false,
+                work_id: None,
+                has_file: true,
             }],
             book_bytes,
             truncate_first_download: true,
@@ -761,6 +763,31 @@ fn make_library_book(
     shelf_tags: Vec<&str>,
     updated_at: &str,
 ) -> LibraryBookDto {
+    make_library_book_in_work(
+        id,
+        title,
+        "epub",
+        payload,
+        reading_status,
+        shelf_tags,
+        updated_at,
+        None,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_library_book_in_work(
+    id: &str,
+    title: &str,
+    format: &str,
+    payload: &[u8],
+    reading_status: &str,
+    shelf_tags: Vec<&str>,
+    updated_at: &str,
+    work_id: Option<&str>,
+    has_file: bool,
+) -> LibraryBookDto {
     let mut hasher = Sha256::new();
     hasher.update(payload);
     let sha = format!("{:x}", hasher.finalize());
@@ -768,7 +795,7 @@ fn make_library_book(
         book_id: id.into(),
         title: title.into(),
         author: "Author".into(),
-        format: "epub".into(),
+        format: format.into(),
         file_sha256: sha,
         file_size: payload.len() as u64,
         cover_sha256: None,
@@ -776,6 +803,8 @@ fn make_library_book(
         reading_status: reading_status.into(),
         updated_at: updated_at.into(),
         deleted: false,
+        work_id: work_id.map(str::to_string),
+        has_file,
     }
 }
 
@@ -1163,4 +1192,209 @@ fn reading_status_set_on_kobo_reaches_nostos_and_nostos_changes_come_back() {
         .sync_all(&mut radio, &store, SyncReason::Manual)
         .unwrap();
     assert_eq!(status(&store), "finished");
+}
+
+#[test]
+fn automatic_downloads_use_one_preferred_edition_per_work_and_keep_existing_files() {
+    let p_a_pdf = vec![b'A'; 512];
+    let p_a_epub = vec![b'B'; 512];
+    let p_b_pdf = vec![b'C'; 512];
+    let p_b_epub = vec![b'D'; 512];
+    let p_c_paper = vec![b'E'; 512];
+    let p_d_pdf = vec![b'F'; 512];
+
+    let mut state = MockNostosState::new(p_a_pdf.clone());
+    state.truncate_first_download = false;
+    state.books = vec![
+        make_library_book_in_work(
+            "w-a-pdf",
+            "Work A",
+            "pdf",
+            &p_a_pdf,
+            "unread",
+            vec![],
+            "2026-12-05T10:00:00Z",
+            Some("w-a"),
+            true,
+        ),
+        make_library_book_in_work(
+            "w-a-epub",
+            "Work A",
+            "epub",
+            &p_a_epub,
+            "unread",
+            vec![],
+            "2026-12-04T10:00:00Z",
+            Some("w-a"),
+            true,
+        ),
+        make_library_book_in_work(
+            "w-b-pdf",
+            "Work B",
+            "pdf",
+            &p_b_pdf,
+            "reading",
+            vec![],
+            "2026-12-06T10:00:00Z",
+            Some("w-b"),
+            true,
+        ),
+        make_library_book_in_work(
+            "w-b-epub",
+            "Work B",
+            "epub",
+            &p_b_epub,
+            "unread",
+            vec![],
+            "2026-12-03T10:00:00Z",
+            Some("w-b"),
+            true,
+        ),
+        make_library_book_in_work(
+            "w-c-paper",
+            "Work C",
+            "pdf",
+            &p_c_paper,
+            "unread",
+            vec![],
+            "2026-12-02T10:00:00Z",
+            Some("w-c"),
+            false,
+        ),
+        make_library_book_in_work(
+            "w-d-pdf",
+            "Work D",
+            "pdf",
+            &p_d_pdf,
+            "unread",
+            vec![],
+            "2026-12-01T10:00:00Z",
+            Some("w-d"),
+            true,
+        ),
+    ];
+    state.book_bytes.clear();
+    state.book_bytes.insert("w-a-pdf".into(), p_a_pdf);
+    state.book_bytes.insert("w-a-epub".into(), p_a_epub);
+    state.book_bytes.insert("w-b-pdf".into(), p_b_pdf);
+    state.book_bytes.insert("w-b-epub".into(), p_b_epub);
+    state.book_bytes.insert("w-c-paper".into(), p_c_paper);
+    state.book_bytes.insert("w-d-pdf".into(), p_d_pdf);
+
+    let mock_state = Arc::new(Mutex::new(state));
+    let server_url = spawn_mock_nostos(Arc::clone(&mock_state));
+
+    let dir = tempdir().unwrap();
+    let paths = DaemonPaths {
+        data_dir: dir.path().join("data"),
+        books_dir: dir.path().join("books"),
+    };
+    std::fs::create_dir_all(&paths.books_dir).unwrap();
+    let existing_file = paths.books_dir.join("w-b-pdf.pdf");
+    std::fs::write(&existing_file, b"already on kobo").unwrap();
+
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    store
+        .upsert_book(&StoredBook {
+            id: "w-b-pdf".into(),
+            title: "Work B".into(),
+            author: "Author".into(),
+            format: "pdf".into(),
+            file_path: Some(existing_file.to_string_lossy().into_owned()),
+            file_sha256: "sha-old".into(),
+            file_size: 16,
+            cover_sha256: None,
+            shelf_tags: vec![],
+            reading_status: "reading".into(),
+            updated_at: "2026-12-02T10:00:00Z".into(),
+            deleted: false,
+            work_id: Some("w-b".into()),
+            has_file: true,
+        })
+        .unwrap();
+    store
+        .save_progress(&StoredProgress {
+            book_id: "w-b-pdf".into(),
+            locator: "pdf:5".into(),
+            chapter_index: 0,
+            page_index: 4,
+            total_pages: 10,
+            percent: 50,
+            updated_at: "2026-12-02T10:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+        })
+        .unwrap();
+    store
+        .create_annotation(NewAnnotation {
+            book_id: "w-b-pdf".into(),
+            kind: NoteKind::Note,
+            selected_text: Some("kept note".into()),
+            content: "keep me".into(),
+            highlight_colour: HighlightColour::Sage,
+            cfi_range: None,
+            source_anchor_kind: SourceAnchorKind::PdfPage,
+            source_anchor_value: Some("5".into()),
+            context_before: None,
+            context_after: None,
+            passage_title: None,
+            passage_end: None,
+            topic_ids: vec![],
+        })
+        .unwrap();
+
+    let client = SyncClient::new(paths.clone());
+    let mut radio = CountingRadio::default();
+    let start = client
+        .start_pair(&mut radio, &server_url, "Kobo Clara", "ed25519:pub")
+        .unwrap();
+    client
+        .poll_pair(
+            &mut radio,
+            &store,
+            &server_url,
+            "Kobo Clara",
+            &start.pair_id,
+        )
+        .unwrap();
+
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::Manual)
+        .unwrap();
+    assert_eq!(summary.books_downloaded, 2);
+    let order = mock_state.lock().unwrap().download_order.clone();
+    assert_eq!(order.len(), 2, "{order:?}");
+    assert!(order.contains(&"w-a-epub".to_string()), "{order:?}");
+    assert!(order.contains(&"w-d-pdf".to_string()), "{order:?}");
+    assert!(!order.contains(&"w-a-pdf".to_string()), "{order:?}");
+    assert!(!order.contains(&"w-b-pdf".to_string()), "{order:?}");
+    assert!(!order.contains(&"w-b-epub".to_string()), "{order:?}");
+    assert!(!order.contains(&"w-c-paper".to_string()), "{order:?}");
+
+    assert!(paths.books_dir.join("w-a-epub.epub").exists());
+    assert!(!paths.books_dir.join("w-a-pdf.pdf").exists());
+    assert!(!paths.books_dir.join("w-b-epub.epub").exists());
+    assert!(!paths.books_dir.join("w-c-paper.pdf").exists());
+    assert!(paths.books_dir.join("w-d-pdf.pdf").exists());
+    assert_eq!(std::fs::read(&existing_file).unwrap(), b"already on kobo");
+
+    let kept_book = store.get_book("w-b-pdf").unwrap().unwrap();
+    assert_eq!(
+        kept_book.file_path.as_deref(),
+        Some(existing_file.to_string_lossy().as_ref())
+    );
+    assert_eq!(kept_book.work_id.as_deref(), Some("w-b"));
+    let kept_progress = store.get_progress("w-b-pdf").unwrap().unwrap();
+    assert_eq!(kept_progress.percent, 50);
+    assert_eq!(kept_progress.locator, "pdf:5");
+    assert_eq!(store.list_annotations_for_book("w-b-pdf").unwrap().len(), 1);
+
+    let synced_a = store.get_book("w-a-epub").unwrap().unwrap();
+    assert_eq!(synced_a.work_id.as_deref(), Some("w-a"));
+    assert!(synced_a.has_file);
+    let paper = store.get_book("w-c-paper").unwrap().unwrap();
+    assert!(!paper.has_file);
+    assert!(paper.file_path.is_none());
 }

@@ -485,6 +485,8 @@ impl SyncClient {
                 reading_status,
                 updated_at: b.updated_at.clone(),
                 deleted: b.deleted,
+                work_id: b.work_id.clone(),
+                has_file: b.has_file,
             })?;
             if forget_file {
                 store.clear_book_file(&b.book_id)?;
@@ -679,31 +681,7 @@ impl SyncClient {
                 .as_deref()
                 .map(DownloadPolicy::from_name)
                 .unwrap_or_default();
-            let mut candidates: Vec<StoredBook> = store
-                .list_books()?
-                .into_iter()
-                .filter(|book| {
-                    if book.deleted || book.file_path.is_some() {
-                        return false;
-                    }
-                    match policy {
-                        DownloadPolicy::All => true,
-                        DownloadPolicy::ReadingOnly => {
-                            book.reading_status == "reading"
-                                || book
-                                    .shelf_tags
-                                    .iter()
-                                    .any(|t| t.eq_ignore_ascii_case("kobo"))
-                        }
-                    }
-                })
-                .collect();
-            // Newest first so recent additions arrive before backlist titles.
-            candidates.sort_by(|a, b| {
-                b.updated_at
-                    .cmp(&a.updated_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
+            let candidates = download_candidates(store.list_books()?, policy);
 
             let total = candidates.len();
             if total > 0 {
@@ -745,6 +723,8 @@ impl SyncClient {
                     reading_status: book.reading_status.clone(),
                     updated_at: book.updated_at.clone(),
                     deleted: false,
+                    work_id: book.work_id.clone(),
+                    has_file: book.has_file,
                 };
                 // One bad file (404, checksum mismatch, dropped connection)
                 // must not block every other book on every later sync. A
@@ -832,6 +812,8 @@ impl SyncClient {
             reading_status: book.reading_status.clone(),
             updated_at: book.updated_at.clone(),
             deleted: book.deleted,
+            work_id: book.work_id.clone(),
+            has_file: book.has_file,
         };
         let saved = self.download_book_inner(&server_url, &auth, &dto)?;
         let mut updated = book;
@@ -930,6 +912,79 @@ fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Pick at most one automatic download per work: the preferred edition (EPUB
+/// before PDF) only when no edition of that work is already on the Kobo.
+fn download_candidates(books: Vec<StoredBook>, policy: DownloadPolicy) -> Vec<StoredBook> {
+    use std::collections::HashMap;
+    let mut groups: Vec<Vec<StoredBook>> = Vec::new();
+    let mut by_work: HashMap<String, usize> = HashMap::new();
+    for book in books {
+        if book.deleted {
+            continue;
+        }
+        let key = book
+            .work_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("w:{w}"))
+            .unwrap_or_else(|| format!("b:{}", book.id));
+        if let Some(&g) = by_work.get(&key) {
+            groups[g].push(book);
+        } else {
+            by_work.insert(key, groups.len());
+            groups.push(vec![book]);
+        }
+    }
+
+    let eligible_for_policy = |book: &StoredBook| match policy {
+        DownloadPolicy::All => true,
+        DownloadPolicy::ReadingOnly => {
+            book.reading_status == "reading"
+                || book
+                    .shelf_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("kobo"))
+        }
+    };
+
+    let mut out = Vec::new();
+    for group in groups {
+        if group.iter().any(|b| b.file_path.is_some()) {
+            continue;
+        }
+        let chosen = group
+            .into_iter()
+            .filter(|b| b.has_file && eligible_for_policy(b))
+            .min_by(|a, b| {
+                download_format_rank(a)
+                    .cmp(&download_format_rank(b))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        if let Some(book) = chosen {
+            out.push(book);
+        }
+    }
+    // Newest first so recent additions arrive before backlist titles.
+    out.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+fn download_format_rank(book: &StoredBook) -> u8 {
+    if book.format.eq_ignore_ascii_case("epub") {
+        0
+    } else if book.format.eq_ignore_ascii_case("pdf") {
+        1
+    } else {
+        2
+    }
 }
 
 /// The status pushed with a progress entry: the book's own status (set by

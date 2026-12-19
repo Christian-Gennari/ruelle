@@ -56,6 +56,8 @@ fn state_with_book(dir: &Path, name: &str, file: &Path) -> AppState {
             reading_status: "reading".into(),
             updated_at: "2026-12-09T00:00:00Z".into(),
             deleted: false,
+            work_id: None,
+            has_file: true,
         })
         .unwrap();
     state.reload_from_store().unwrap();
@@ -356,6 +358,8 @@ fn saved_reading_position_beyond_the_end_is_clamped() {
             reading_status: "reading".into(),
             updated_at: "2026-12-09T00:00:00Z".into(),
             deleted: false,
+            work_id: None,
+            has_file: true,
         })
         .unwrap();
     state

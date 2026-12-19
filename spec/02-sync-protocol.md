@@ -30,12 +30,20 @@ All subsequent requests send `Authorization: Bearer <token>`.
 - `GET /library?since=<cursor>` → list of books in the user's Nostos library:
   `book_id` (UUID), `title`, `author`, `format` (`epub` | `pdf`),
   `file_sha256`, `file_size`, `cover_sha256`, `shelf_tags`, `reading_status`,
-  `updated_at`, `deleted`.
+  `updated_at`, `deleted`, optional `work_id` (UUID) and `has_file` (bool).
+- `work_id` groups the editions of one work (for example its PDF, EPUB and
+  audiobook); the server leaves audiobooks out of `/library`. A book whose
+  `work_id` is omitted is its own work. `has_file: false` marks a book Ruelle
+  cannot open (such as a paper book) that is still listed because notes refer to
+  it. Older servers omit both fields: every book is its own work and `has_file`
+  counts as true.
 - Covers fetch as small grayscale/low-color WebP/PNG thumbnails via
   `GET /books/{book_id}/cover?w=300`.
 - Book binaries download on demand (or automatically for books marked
   `reading` / tagged for Kobo in Nostos) via `GET /books/{book_id}/file` with
-  HTTP `Range` resume support for intermittent Wi-Fi.
+  HTTP `Range` resume support for intermittent Wi-Fi. Automatic downloads pick
+  one preferred edition per work (EPUB before PDF) and skip a work when any of
+  its editions is already on the Kobo.
 
 ### B. Topics & Topic Kinds (First-Class Nostos Parity)
 
