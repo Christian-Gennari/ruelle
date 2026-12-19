@@ -67,7 +67,7 @@ case "$cmd" in
             kobo_ssh 'touch /tmp/ruelle-relaunch; killall ruelle-shell'
             echo "Relaunched Ruelle."
         else
-            kobo_ssh "echo 1 > $RUELLE/enabled; sync"
+            kobo_ssh "rm -f $RUELLE/revert; echo 1 > $RUELLE/enabled; sync"
             restart
         fi
         ;;
