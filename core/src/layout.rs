@@ -451,6 +451,9 @@ pub fn rich_pages_for(
     (*stored_key == key).then(|| (rich.clone(), pages.clone()))
 }
 
+/// Largest decoded image accepted from an EPUB entry.
+const MAX_EPUB_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Image bytes for a resource href stored inside the rich document's EPUB.
 pub fn load_image_bytes(doc: &BookDocument, href: &str) -> Option<Vec<u8>> {
     let rich = rich_document(doc)?;
@@ -459,11 +462,23 @@ pub fn load_image_bytes(doc: &BookDocument, href: &str) -> Option<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(file).ok()?;
     let name = href.trim_start_matches('/');
     let mut entry = archive.by_name(name).ok()?;
-    if entry.size() == 0 || entry.size() > 16 * 1024 * 1024 {
+    if entry.size() == 0 || entry.size() > MAX_EPUB_IMAGE_BYTES {
         return None;
     }
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut bytes).ok()?;
+    let initial = entry.size().clamp(64 * 1024, MAX_EPUB_IMAGE_BYTES) as usize;
+    let mut bytes = Vec::with_capacity(initial.min(MAX_EPUB_IMAGE_BYTES as usize));
+    let mut buf = [0u8; 64 * 1024];
+    // The declared size can lie; stop at the real cap while decompressing.
+    loop {
+        let n = entry.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() as u64 + n as u64 > MAX_EPUB_IMAGE_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
     Some(bytes)
 }
 
@@ -3210,6 +3225,11 @@ fn looks_numeric(text: &str) -> bool {
     digits
 }
 
+/// Largest table grid kept as columns; bigger tables fall back to rows.
+const MAX_TABLE_COLUMNS: usize = 256;
+/// Largest table kept as columns; longer tables flow as ordinary rows.
+const MAX_TABLE_ROWS: usize = 4096;
+
 #[allow(clippy::too_many_arguments)]
 fn build_table_models(
     paragraphs: &[String],
@@ -3240,10 +3260,14 @@ fn build_table_models(
     let mut models = HashMap::new();
     for (table_id, rows) in grouped {
         let row_count = rows.len();
+        if row_count > MAX_TABLE_ROWS {
+            continue;
+        }
         let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); row_count];
         let mut placements_map: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut ncols = 0usize;
-        for (ri, row) in rows.iter().enumerate() {
+        let mut overflow = false;
+        'rows: for (ri, row) in rows.iter().enumerate() {
             let mut col = 0usize;
             let mut row_placements = Vec::with_capacity(row.row.cells.len());
             for cell in row.row.cells.iter() {
@@ -3253,6 +3277,10 @@ fn build_table_models(
                 }
                 row_placements.push(col);
                 let end = col.saturating_add(span);
+                if end > MAX_TABLE_COLUMNS {
+                    overflow = true;
+                    break 'rows;
+                }
                 if end > ncols {
                     ncols = end;
                     for slots in occupied.iter_mut() {
@@ -3272,7 +3300,7 @@ fn build_table_models(
             }
             placements_map.insert(row.row.row_index, row_placements);
         }
-        if ncols == 0 {
+        if overflow || ncols == 0 {
             continue;
         }
         let first = &rows[0];

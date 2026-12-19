@@ -351,6 +351,15 @@ impl PdfBook {
     /// here; text extraction is never done on open.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let path_str = path.as_ref().to_string_lossy().into_owned();
+        let len = std::fs::metadata(path.as_ref())
+            .map_err(|e| format!("read pdf: {e}"))?
+            .len();
+        if len > crate::reader::MAX_PDF_FILE_BYTES {
+            return Err(format!(
+                "pdf file is {len} bytes, over the {} byte limit",
+                crate::reader::MAX_PDF_FILE_BYTES
+            ));
+        }
         let data = std::fs::read(path.as_ref()).map_err(|e| format!("read pdf: {e}"))?;
         let pdf = Pdf::new(data).map_err(|e| format!("pdf: {e}"))?;
         let actual_pages = pdf.pages().len();
