@@ -472,6 +472,7 @@ pub struct WifiNetworkDto {
 
 /// Step keys `ruelled` reports over the existing `sync_progress` IPC field
 /// while a sync runs, in the same order as the shell's fixed Sync steps.
+/// A key can be followed by a space and a count, such as `books 2 of 10`.
 pub const SYNC_STEP_WIFI: &str = "wifi";
 pub const SYNC_STEP_LIBRARY: &str = "library";
 pub const SYNC_STEP_TOPICS: &str = "topics";

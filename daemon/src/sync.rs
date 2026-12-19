@@ -714,6 +714,7 @@ impl SyncClient {
                     }
                 }
 
+                self.set_progress(Some(format!("{SYNC_STEP_BOOKS} {} of {total}", idx + 1)));
                 let dto = LibraryBookDto {
                     book_id: book.id.clone(),
                     title: book.title.clone(),

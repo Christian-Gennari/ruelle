@@ -4030,7 +4030,7 @@ mod tests {
         shell.state.nostos_connected = true;
         shell.state.nostos_server_url = "https://nostos.example".into();
         shell.state.sync_in_progress = true;
-        shell.state.sync_progress_label = Some("Downloading 2 of 10".into());
+        shell.state.sync_progress_label = Some("books 2 of 10".into());
         shell.apply_action(Action::OpenSync, &mut display);
         let (cx, cy) = shell
             .hit_center(&Action::CancelSync)
@@ -4668,6 +4668,9 @@ mod tests {
             assert_eq!(rect_of(&shell, &Action::CancelSync), idle_main);
             assert_eq!(link_rects(&shell), idle_links);
         }
+        shell.state.set_sync_progress(Some("books 2 of 10"));
+        assert_eq!(shell.state.sync_progress_step(), Some(5));
+        assert_eq!(shell.state.sync_progress_count(), Some("2 of 10"));
 
         let summary = SyncSummaryDto {
             topics_pushed: 0,

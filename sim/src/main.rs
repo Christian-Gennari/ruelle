@@ -264,7 +264,7 @@ fn extra_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
         s.render(&mut d, RefreshMode::Full);
         shot(&d, "sync-idle.png");
         s.state.begin_sync();
-        s.state.set_sync_progress(Some("notes"));
+        s.state.set_sync_progress(Some("books 2 of 10"));
         s.render(&mut d, RefreshMode::Full);
         shot(&d, "sync-running.png");
         s.state.finish_sync(&SyncSummaryDto {

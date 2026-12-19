@@ -1705,8 +1705,16 @@ impl AppState {
     }
 
     pub fn sync_progress_step(&self) -> Option<usize> {
-        let key = self.sync_progress_label.as_deref()?;
+        let key = self.sync_progress_label.as_deref()?.split(' ').next()?;
         SYNC_STEP_KEYS.iter().position(|k| *k == key)
+    }
+
+    /// Count of the running step, such as "2 of 10" books.
+    pub fn sync_progress_count(&self) -> Option<&str> {
+        self.sync_progress_label
+            .as_deref()?
+            .split_once(' ')
+            .map(|(_, count)| count)
     }
 
     pub fn finish_sync(&mut self, summary: &SyncSummaryDto) {

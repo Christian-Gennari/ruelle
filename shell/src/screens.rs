@@ -4372,8 +4372,8 @@ impl Shell {
         let res_s = m.sp(22.0);
         for (i, label) in ruelle_core::SYNC_STEP_LABELS.iter().enumerate() {
             let cy = timeline_top + i as f32 * row_h + row_h / 2.0;
-            let filled = done || active_idx.is_some_and(|a| i < a || (failed && i == a));
-            let active = running && active_idx == Some(i);
+            let filled = done || active_idx.is_some_and(|a| i < a);
+            let active = active_idx == Some(i);
             if i + 1 < step_count {
                 fill_rect(
                     pixmap,
@@ -4406,7 +4406,11 @@ impl Shell {
                     ink::muted()
                 },
             );
-            if let Some(result) = results.get(i) {
+            let count = self
+                .state
+                .sync_progress_count()
+                .filter(|_| running && active);
+            if let Some(result) = results.get(i).map(String::as_str).or(count) {
                 let lw = measure_text(&self.fonts.serif, label, name_s);
                 let res_w = (w - margin - text_x - lw - m.px(32.0)).max(m.px(120.0));
                 let fitted = truncate_to_width(&self.fonts.sans, result, res_s, res_w);
@@ -4499,7 +4503,7 @@ impl Shell {
             Head::Back("Library", Action::OpenLibrary),
             HeadRight::Battery,
         );
-        let mut y = top + m.px(4.0);
+        let mut y = top + m.px(34.0);
         let ts = m.sp(56.0);
         y += ts * 0.78;
         draw_text(
@@ -4594,8 +4598,6 @@ impl Shell {
         y += section_gap;
 
         // ii. Wi-Fi
-        self.section_label(pixmap, m, margin, y + heading_s, Some("ii."), "Wi-Fi");
-        y += heading_s + heading_gap;
         let saved = self.state.wifi_networks.iter().filter(|n| n.saved).count();
         let wifi_value = if self.state.wifi_active {
             "radio on".to_string()
@@ -4610,7 +4612,7 @@ impl Shell {
             y,
             row_h,
             0.0,
-            None,
+            Some("ii."),
             "Wi-Fi networks",
             &wifi_value,
             Some(Action::OpenWifi),

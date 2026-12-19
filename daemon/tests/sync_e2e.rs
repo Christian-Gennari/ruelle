@@ -831,7 +831,7 @@ fn sync_reports_each_fixed_step_through_progress_ipc() {
     );
     assert_eq!(
         progress_at("/ruelle/v1/books/book-meditations/file"),
-        Some("books".into())
+        Some("books 1 of 1".into())
     );
     assert_eq!(
         radio.power_progress,
