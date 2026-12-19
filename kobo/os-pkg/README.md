@@ -1,10 +1,30 @@
-# Ruelle OS — Universal Kobo Kiosk Package (`KoboRoot.tgz`)
+# Ruelle OS — Kobo Kiosk Package (`KoboRoot.tgz`)
 
-A single ARMv7 package that turns any Kobo (Mark 6–11: Glo HD, Clara HD/2E/BW/Colour,
-Libra H2O/2/Colour, Forma, Sage, Elipsa/2E, Nia) into a dedicated **Ruelle OS**
-e-reader while keeping Kobo's stock signed kernel, Secure Boot, and partitions untouched.
+A single ARMv7 package that turns a Kobo into a dedicated **Ruelle OS** e-reader. It
+does not change the bootloader, the signed stock kernel, or the partition layout. On
+the stock root filesystem it adds one udev rule (`/etc/udev/rules.d/99-ruelle-os.rules`)
+and a two-line hook in `/etc/init.d/rcS`, and it keeps a copy of the original script.
+
+## Kobo models
+
+| Status | Models |
+|---|---|
+| **Tested on hardware** | Clara BW |
+| **Expected to work, not tested** | Clara HD, Clara Colour, Libra H2O, Libra Colour, Forma, Elipsa 2E |
+| **Not supported yet, do not install** | Clara 2E, Libra 2, Sage, Elipsa, Nia, Glo HD, Aura ONE, Aura H2O Edition 2, Touch 2.0 |
+
+See [spec/04-hardware.md](../../spec/04-hardware.md) for the reasons behind each group.
 
 ## Install (3 Steps)
+
+> **Back up your books and settings first.** Copy the whole Kobo drive to your
+> computer, including the hidden `.kobo` and `.adds` folders. Earlier previews
+> led to a test Kobo formatting its storage during an update, and every book and
+> setting on it was lost ([#84](https://github.com/Christian-Gennari/ruelle/issues/84),
+> [#90](https://github.com/Christian-Gennari/ruelle/issues/90)). The exact cause
+> was not proven. Fixes shipped in 0.2.13 and 0.3.2. If you update from a version
+> before 0.3.2, copy the file from the stock Kobo software, not from Ruelle's
+> USB mode.
 
 1. Build the package:
    ```bash
@@ -21,14 +41,23 @@ e-reader while keeping Kobo's stock signed kernel, Secure Boot, and partitions u
 
 ## Safety & Reversible Revert to Stock Kobo Nickel
 
-- **One-tap revert:** Open **Settings → Return to Kobo Nickel**. Ruelle removes
-  `/mnt/onboard/.adds/ruelle/enabled` and boots cleanly back into stock Nickel.
-- **USB trigger revert:** Delete `/mnt/onboard/.adds/ruelle/enabled` (or create
+- **Revert from Settings:** Tap **Settings → Return to Kobo Nickel**, then tap again to
+  confirm. Ruelle removes `/mnt/onboard/.adds/ruelle/enabled`, closes, and stock Nickel
+  starts.
+- **USB trigger revert:** In Ruelle, open **Settings → Connect to computer**.
+  Delete `/mnt/onboard/.adds/ruelle/enabled` (or create
   an empty file `/mnt/onboard/.adds/ruelle/revert`) and reboot.
-- **Automatic crash-loop guard:** If `ruelle-shell` ever exits non-zero 3 times
-  within 30 seconds at boot, `ruelle-boot.sh` automatically removes `enabled`,
+  Nickel is not running, so this needs a Ruelle screen that works.
+- **Automatic crash-loop guard:** If `ruelle-shell` crashes, or hangs and is
+  killed by the watchdog, 3 times within 10 minutes,
+  `ruelle-boot.sh` automatically removes `enabled`,
   writes `/mnt/onboard/.adds/ruelle/crash-revert`, powers off Wi-Fi, and hands
-  off straight to stock Kobo Nickel.
-- **Full uninstall:** Run `/mnt/onboard/.adds/ruelle/scripts/uninstall.sh` over
-  SSH (or remove `.adds/ruelle`). Your `Books/` and `Ruelle-Highlights.md` are
-  never touched.
+  off straight to stock Kobo Nickel. It does not detect a Ruelle that runs but draws
+  nothing on the screen.
+- **Full uninstall:** Run `/mnt/onboard/.adds/ruelle/scripts/uninstall.sh` in a shell
+  on the Kobo (SSH). It restores the saved `rcS` and removes the udev rule. It does not
+  touch `Books/`, `Ruelle-Highlights.md`, or the files in `.adds/ruelle`. The release
+  package has no SSH server; see [the dev agent](../dev-agent/README.md).
+- **If you delete `.adds/ruelle` instead:** Nickel starts, but the hook and the udev rule
+  stay on the Kobo and do nothing. This also deletes `ruelle.db`, which holds your
+  highlights, notes, and reading places. Export or sync them first.

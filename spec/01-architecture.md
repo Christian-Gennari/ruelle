@@ -20,10 +20,10 @@ Ruelle takes the **kiosk userspace takeover** path:
   `/dev/input/event*` devices, frontlight sysfs nodes, Wi-Fi power/supplicant,
   USB gadget handoff, and suspend/wake (`mem` sleep + magnetic cover Hall
   sensor).
-- **Safe escape hatch:** Holding a hardware recovery combo (or deleting/renaming
-  `/mnt/onboard/.adds/ruelle/enabled` over USB, or picking "Return to Kobo
-  Nickel" in Settings) immediately restores stock Kobo firmware with zero data
-  loss.
+- **Escape hatch:** Picking "Return to Kobo Nickel" in Settings starts stock
+  Nickel. Deleting `/mnt/onboard/.adds/ruelle/enabled` over USB does the same at
+  the next restart. Neither deletes books or Ruelle's own data. Both need a
+  working Ruelle screen; Ruelle has no hardware button combination for this.
 
 ## 2. System Overview
 

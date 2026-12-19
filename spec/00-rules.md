@@ -28,10 +28,11 @@ does not ship.
    curated set of book typefaces (Newsreader, Literata, Hanken Grotesk, plus
    publisher default), and clean e-ink controls (size, margins, line height,
    frontlight, warmth). No plugin zoo.
-8. **Reversible and unbrickable.** Ruelle installs cleanly on top of Kobo's
-   stock Linux kernel without modifying bootloaders or stock firmware
-   partitions. A single menu action — or removing one trigger file over USB —
-   boots straight back into stock Nickel.
+8. **Reversible.** Ruelle installs on top of Kobo's stock Linux kernel and does
+   not change the bootloader, the kernel, or the partition layout. Its only
+   changes to the stock root filesystem are one udev rule and one guarded
+   start-up hook, and it keeps the original script. A single menu action — or
+   removing one trigger file over USB — boots straight back into stock Nickel.
 9. **No AI reads or writes for you.** The device never summarizes books,
    rewrites passages, or chats about the text.
 10. **Built for Nostos, complete without it.** Pairing with Nostos (Cloud or
