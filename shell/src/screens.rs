@@ -39,6 +39,39 @@ fn brand_amber() -> Color {
 type SheetChip = (String, String, Option<String>, bool);
 type SheetRows = Vec<Vec<SheetChip>>;
 
+/// Read-only display form of a margin note: `[[Topic]]` and
+/// `[[Topic|label]]` show the topic name or label without brackets. Unclosed
+/// brackets show their content; empty brackets show nothing. Stored notes,
+/// the editor, sync and export always keep the original markup.
+pub(crate) fn display_note(note: &str) -> String {
+    let mut out = String::with_capacity(note.len());
+    let mut rest = note;
+    while let Some(start) = rest.find("[[") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let (raw, consumed) = match after.find("]]") {
+            Some(end) => (&after[..end], end + 2),
+            None => (after, after.len()),
+        };
+        let raw = raw.trim();
+        let shown = match raw.split_once('|') {
+            Some((name, label)) => {
+                let label = label.trim();
+                if label.is_empty() {
+                    name.trim()
+                } else {
+                    label
+                }
+            }
+            None => raw,
+        };
+        out.push_str(shown);
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn passage_height_for(
     fonts: &FontPack,
     m: Metrics,
@@ -47,6 +80,7 @@ fn passage_height_for(
     note: &str,
     has_topics: bool,
 ) -> f32 {
+    let note = display_note(note);
     let max_w = w - m.margin(w) * 2.0;
     let qs = m.sp(34.0);
     let mut h = m.px(36.0) + m.sp(20.0) + m.px(18.0);
@@ -54,7 +88,7 @@ fn passage_height_for(
     if !note.trim().is_empty() {
         let ns = m.sp(30.0);
         h += m.px(10.0)
-            + wrap_clamped_len(&fonts.serif_italic, note, ns, max_w, 2) as f32 * ns * 1.4;
+            + wrap_clamped_len(&fonts.serif_italic, &note, ns, max_w, 2) as f32 * ns * 1.4;
     }
     if has_topics {
         h += m.px(14.0) + m.sp(22.0);
@@ -67,7 +101,8 @@ fn notes_content_hash(highlights: &[ruelle_core::Highlight], has_topics: &[bool]
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (hl, has_topics) in highlights.iter().zip(has_topics) {
-        (&hl.selected_text, &hl.note, has_topics).hash(&mut hasher);
+        let note = display_note(&hl.note);
+        (&hl.selected_text, note, has_topics).hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -1603,7 +1638,10 @@ impl Shell {
         );
         let books: std::collections::BTreeSet<&str> =
             entries.iter().map(|e| e.1.as_str()).collect();
-        let notes = entries.iter().filter(|e| !e.3.trim().is_empty()).count();
+        let notes = entries
+            .iter()
+            .filter(|e| !display_note(&e.3).trim().is_empty())
+            .count();
         let plural = |n: usize, one: &str, many: &str| {
             if n == 1 {
                 format!("1 {one}")
@@ -1763,6 +1801,7 @@ impl Shell {
         divider: bool,
         action: Action,
     ) -> f32 {
+        let note = display_note(note);
         let w = pixmap.width() as f32;
         let margin = m.margin(w);
         let max_w = w - margin * 2.0;
@@ -1809,7 +1848,7 @@ impl Shell {
         if !note.trim().is_empty() {
             let ns = m.sp(30.0);
             y += m.px(10.0);
-            for line in wrap_clamped(&self.fonts.serif_italic, note, ns, max_w, 2) {
+            for line in wrap_clamped(&self.fonts.serif_italic, &note, ns, max_w, 2) {
                 if y + ns * 1.4 > limit {
                     break;
                 }
@@ -2322,127 +2361,17 @@ impl Shell {
             }
         }
 
-        if let Some(remote_pct) = remote_banner_pct {
-            let bh = m.px(TAP_H);
-            let by = h - m.px(36.0) - bh;
-            erase_lines_overlapping(pixmap, &line_bands, by, by + bh, 0.0, w);
-            fill_rect(pixmap, margin, by, max_w, bh, ink::paper());
-            stroke_rect(pixmap, margin, by, max_w, bh, ink::ink(), m.px(2.0));
-            let ts = m.sp(30.0);
-            let base = by + bh / 2.0 + ts * 0.32;
-            let dismiss = "Dismiss";
-            let jump = "Jump there";
-            let dw = measure_text(&self.fonts.sans_bold, dismiss, m.sp(24.0));
-            let jw = measure_text(&self.fonts.sans_bold, jump, m.sp(24.0));
-            self.text_fit(
-                pixmap,
-                &self.fonts.serif_italic.clone(),
-                &format!("Nostos has you at {remote_pct}%."),
-                ts,
-                margin + m.px(24.0),
-                base,
-                max_w - dw - jw - m.px(112.0),
-                ink::ink(),
-            );
-            let right_edge = w - margin - m.px(24.0);
-            let dx = right_edge - dw;
-            let jx = dx - m.px(36.0) - jw;
-            self.text_link(pixmap, m, jump, jx, base);
-            draw_text(
-                pixmap,
-                &self.fonts.sans_bold,
-                dismiss,
-                m.sp(24.0),
-                dx,
-                base,
-                ink::muted(),
-            );
-            let dismiss_hit_x = (w - margin - (dw + m.px(48.0)).max(m.px(TAP_H))).max(margin);
-            self.register_hit(
-                margin,
-                by,
-                (dismiss_hit_x - margin - m.px(8.0)).max(m.px(TAP_H)),
-                bh,
-                Action::JumpToRemoteProgress,
-            );
-            self.register_hit(
-                dismiss_hit_x,
-                by,
-                w - margin - dismiss_hit_x,
-                bh,
-                Action::DismissRemoteProgress,
-            );
-        }
-
-        // Jump-back chip (#74): shown after a jump of >= 3 pages until next jump or dismissed.
-        if !self.state.annotation_sheet_open && !self.state.reader_overlay_open {
+        // Reader strips live in the bottom strip that is always reserved by
+        // `reader_page_frame`. The newest action (jump-back) has priority;
+        // the remote notice returns when that strip clears.
+        let strips_visible = !self.state.annotation_sheet_open
+            && !self.state.reader_overlay_open
+            && !self.word_select_mode;
+        if strips_visible {
             if let Some(back_page) = book.jump_back_page {
-                let chip_h = m.px(88.0);
-                let chip_y = if remote_banner_pct.is_some() {
-                    h - m.px(36.0) - m.px(TAP_H) - chip_h - m.px(16.0)
-                } else {
-                    h - m.px(36.0) - chip_h
-                };
-                let label = format!("Back to p. {}", back_page + 1);
-                let ls = m.sp(24.0);
-                let lw = measure_text(&self.fonts.sans_bold, &label, ls);
-                let pad_x = m.px(24.0);
-                let chev_w = m.px(24.0);
-                let close_w = m.px(TAP_H);
-                let chip_w = (pad_x + chev_w + lw + pad_x + close_w).min(max_w);
-                let chip_x = (w - chip_w) / 2.0;
-                erase_lines_overlapping(pixmap, &line_bands, chip_y, chip_y + chip_h, 0.0, w);
-                fill_rect(pixmap, chip_x, chip_y, chip_w, chip_h, ink::paper());
-                stroke_rect(
-                    pixmap,
-                    chip_x,
-                    chip_y,
-                    chip_w,
-                    chip_h,
-                    ink::ink(),
-                    m.px(3.0),
-                );
-                let mid = chip_y + chip_h / 2.0;
-                draw_chevron(
-                    pixmap,
-                    chip_x + pad_x + m.px(4.0),
-                    mid,
-                    m.px(18.0),
-                    true,
-                    ink::ink(),
-                    m.px(3.0),
-                );
-                draw_text(
-                    pixmap,
-                    &self.fonts.sans_bold,
-                    &label,
-                    ls,
-                    chip_x + pad_x + chev_w,
-                    mid + ls * 0.34,
-                    ink::ink(),
-                );
-                let sep_x = chip_x + chip_w - close_w;
-                fill_rect(
-                    pixmap,
-                    sep_x,
-                    chip_y + m.px(14.0),
-                    m.px(2.0),
-                    chip_h - m.px(28.0),
-                    ink::wash(),
-                );
-                draw_text_centered(
-                    pixmap,
-                    &self.fonts.sans_bold,
-                    "×",
-                    m.sp(30.0),
-                    sep_x + close_w / 2.0,
-                    mid + m.sp(30.0) * 0.30,
-                    ink::muted(),
-                );
-                let hit_h = m.px(TAP_H);
-                let hit_y = chip_y + (chip_h - hit_h) / 2.0;
-                self.register_hit(chip_x, hit_y, chip_w - close_w, hit_h, Action::JumpBack);
-                self.register_hit(sep_x, hit_y, close_w, hit_h, Action::DismissJumpBack);
+                self.draw_jump_back_strip(pixmap, m, w, margin, back_page);
+            } else if let Some(remote_pct) = remote_banner_pct {
+                self.draw_remote_progress_strip(pixmap, m, w, margin, remote_pct);
             }
         }
 
@@ -2457,6 +2386,155 @@ impl Shell {
                 self.draw_annotation_sheet(pixmap, m, &book.id, &hl, sheet_h, is_color);
             }
         }
+    }
+
+    /// Nostos remote-progress row in the reserved bottom strip: message left,
+    /// `Jump there` and `Dismiss` right, each touch area `TAP_H` high.
+    fn draw_remote_progress_strip(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        w: f32,
+        margin: f32,
+        remote_pct: u8,
+    ) {
+        let h = pixmap.height() as f32;
+        let (strip_top, strip_h) = reader_banner_strip(m, h);
+        draw_hline(
+            pixmap,
+            margin,
+            strip_top,
+            w - margin,
+            ink::wash(),
+            m.px(2.0),
+        );
+        let mid = strip_top + strip_h / 2.0;
+        let ts = m.sp(30.0);
+        let base = mid + ts * 0.32;
+        let ls = m.sp(24.0);
+        let dismiss = "Dismiss";
+        let jump = "Jump there";
+        let dw = measure_text(&self.fonts.sans_bold, dismiss, ls);
+        let jw = measure_text(&self.fonts.sans_bold, jump, ls);
+        let dismiss_hit_w = (dw + m.px(40.0)).max(m.px(TAP_H));
+        let dismiss_x = w - margin - dismiss_hit_w;
+        let left_x = margin;
+        let left_w = (dismiss_x - m.px(8.0) - left_x).max(m.px(TAP_H));
+        let left_end = left_x + left_w;
+        let jump_text_x = (left_end - m.px(16.0) - jw).max(left_x + m.px(12.0));
+        let msg_x = left_x + m.px(12.0);
+        let msg_w = (jump_text_x - m.px(24.0) - msg_x).max(m.px(40.0));
+        self.text_fit(
+            pixmap,
+            &self.fonts.serif_italic.clone(),
+            &format!("Nostos has you at {remote_pct}%."),
+            ts,
+            msg_x,
+            base,
+            msg_w,
+            ink::ink(),
+        );
+        self.text_link(pixmap, m, jump, jump_text_x, base);
+        draw_text_centered(
+            pixmap,
+            &self.fonts.sans_bold,
+            dismiss,
+            ls,
+            dismiss_x + dismiss_hit_w / 2.0,
+            base,
+            ink::muted(),
+        );
+        self.register_hit(
+            left_x,
+            strip_top,
+            left_w,
+            strip_h,
+            Action::JumpToRemoteProgress,
+        );
+        self.register_hit(
+            dismiss_x,
+            strip_top,
+            dismiss_hit_w,
+            strip_h,
+            Action::DismissRemoteProgress,
+        );
+    }
+
+    /// Jump-back row (#74) in the same reserved strip.
+    fn draw_jump_back_strip(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        w: f32,
+        margin: f32,
+        back_page: usize,
+    ) {
+        let h = pixmap.height() as f32;
+        let (strip_top, strip_h) = reader_banner_strip(m, h);
+        draw_hline(
+            pixmap,
+            margin,
+            strip_top,
+            w - margin,
+            ink::wash(),
+            m.px(2.0),
+        );
+        let ls = m.sp(24.0);
+        let mid = strip_top + strip_h / 2.0;
+        let base = mid + ls * 0.34;
+        let close_w = m.px(TAP_H);
+        let close_x = w - margin - close_w;
+        draw_chevron(
+            pixmap,
+            margin + m.px(28.0),
+            mid,
+            m.px(18.0),
+            true,
+            ink::ink(),
+            m.px(3.0),
+        );
+        let label = format!("Back to p. {}", back_page + 1);
+        self.text_fit(
+            pixmap,
+            &self.fonts.sans_bold,
+            &label,
+            ls,
+            margin + m.px(48.0),
+            base,
+            (close_x - m.px(16.0) - (margin + m.px(48.0))).max(m.px(40.0)),
+            ink::ink(),
+        );
+        fill_rect(
+            pixmap,
+            close_x,
+            strip_top + m.px(18.0),
+            m.px(2.0),
+            strip_h - m.px(36.0),
+            ink::wash(),
+        );
+        draw_text_centered(
+            pixmap,
+            &self.fonts.sans_bold,
+            "×",
+            m.sp(30.0),
+            close_x + close_w / 2.0,
+            mid + m.sp(30.0) * 0.30,
+            ink::muted(),
+        );
+        self.register_hit(
+            margin,
+            strip_top,
+            (close_x - margin).max(m.px(TAP_H)),
+            strip_h,
+            Action::JumpBack,
+        );
+        self.register_hit(
+            close_x,
+            strip_top,
+            close_w,
+            strip_h,
+            Action::DismissJumpBack,
+        );
     }
 
     #[allow(
@@ -3160,7 +3238,7 @@ impl Shell {
                     let qw = measure_text(&self.fonts.serif, &q, qs);
                     draw_pen_mark(pixmap, inner, qb, qw, qs, pen, is_color, m.px(2.0));
                     draw_text(pixmap, &self.fonts.serif, &q, qs, inner, qb, ink::ink());
-                    let meta = note;
+                    let meta = display_note(&note);
                     self.text_fit(
                         pixmap,
                         &self.fonts.serif_italic.clone(),
@@ -4581,7 +4659,8 @@ impl Shell {
             ink::muted(),
         );
         let ns = m.sp(30.0);
-        if hl.note.trim().is_empty() {
+        let note = display_note(&hl.note);
+        if note.trim().is_empty() {
             draw_text(
                 pixmap,
                 &self.fonts.serif_italic,
@@ -4592,15 +4671,10 @@ impl Shell {
                 ink::faint(),
             );
         } else {
-            for (i, line) in wrap_clamped(
-                &self.fonts.serif_italic,
-                &hl.note,
-                ns,
-                max_w - m.px(56.0),
-                3,
-            )
-            .iter()
-            .enumerate()
+            for (i, line) in
+                wrap_clamped(&self.fonts.serif_italic, &note, ns, max_w - m.px(56.0), 3)
+                    .iter()
+                    .enumerate()
             {
                 draw_text(
                     pixmap,
@@ -7731,17 +7805,28 @@ fn draw_page_swatch(pixmap: &mut Pixmap, m: Metrics, x: f32, y: f32, size: f32, 
     }
 }
 
+/// The reserved one-line reader strip at the bottom of every page (remote
+/// progress notice or jump-back chip). Reserving it in the page frame keeps
+/// pagination, positions and page numbers identical whether a strip is shown
+/// or not, and no text line is ever covered or cut.
+pub(crate) fn reader_banner_strip(m: Metrics, screen_h: f32) -> (f32, f32) {
+    let height = m.px(TAP_H);
+    (screen_h - height, height)
+}
+
 /// Body text frame of the reader page; shared with the paginator so a page
 /// never holds more lines than the reader draws. Reading is full-screen, with
-/// only narrow paper margins above and below the text.
+/// only narrow paper margins above the text and the reserved strip below it.
 pub(crate) fn reader_page_frame(
     m: Metrics,
     screen_h: f32,
     font_px: f32,
 ) -> ruelle_core::reader::PageFrame {
+    let (strip_top, _) = reader_banner_strip(m, screen_h);
     ruelle_core::reader::PageFrame {
         first_baseline: m.px(36.0) + font_px,
-        last_baseline: screen_h - m.px(36.0),
+        // Line boxes reach 0.32 em below the baseline (see line bands).
+        last_baseline: strip_top - font_px * 0.32 - m.px(6.0),
         paragraph_gap: font_px * 0.52,
     }
 }
@@ -7773,13 +7858,54 @@ fn erase_lines_overlapping(
 
 #[cfg(test)]
 mod tests {
-    use super::roman;
+    use super::{display_note, notes_content_hash, passage_height_for, roman};
+    use crate::{FontPack, Metrics};
+    use ruelle_core::AppState;
 
     #[test]
     fn roman_numerals_for_contents() {
         assert_eq!(roman(1), "i.");
         assert_eq!(roman(4), "iv.");
         assert_eq!(roman(14), "xiv.");
+    }
+
+    #[test]
+    fn wiki_links_display_as_plain_names_without_brackets() {
+        assert_eq!(
+            display_note("Compare with [[Solitude]] and [[Stoicism]]."),
+            "Compare with Solitude and Stoicism."
+        );
+        assert_eq!(display_note("[[Name|label]]"), "label");
+        assert_eq!(display_note("[[ Name | label ]]"), "label");
+        assert_eq!(display_note("[[Name|]]"), "Name");
+        assert_eq!(display_note("unclosed [[Stoic"), "unclosed Stoic");
+        assert_eq!(display_note("empty [[]] brackets"), "empty  brackets");
+        assert_eq!(display_note("[[]]"), "");
+        assert_eq!(display_note("plain note"), "plain note");
+    }
+
+    #[test]
+    fn notes_heights_and_cache_hash_use_the_displayed_note() {
+        let fonts = FontPack::load_default().expect("fonts");
+        let m = Metrics::for_dpi(300);
+        let raw = "one [[Stoicism]] and [[Inner Citadel|the Citadel]]";
+        let plain = "one Stoicism and the Citadel";
+        assert_eq!(
+            passage_height_for(&fonts, m, 1072.0, "quote", raw, false),
+            passage_height_for(&fonts, m, 1072.0, "quote", plain, false)
+        );
+
+        let mut hl = AppState::sample().highlights[0].clone();
+        hl.note = raw.into();
+        let raw_hash = notes_content_hash(std::slice::from_ref(&hl), &[false]);
+        hl.note = plain.into();
+        let plain_hash = notes_content_hash(std::slice::from_ref(&hl), &[false]);
+        assert_eq!(raw_hash, plain_hash);
+        hl.note = "a much longer displayed note that needs more height".into();
+        assert_ne!(
+            raw_hash,
+            notes_content_hash(std::slice::from_ref(&hl), &[false])
+        );
     }
 }
 

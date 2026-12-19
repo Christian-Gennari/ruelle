@@ -1224,7 +1224,17 @@ pub struct AppState {
     pub wifi_editing: WifiEditField,
     pub wifi_status: Option<String>,
     pub remote_progress_dismissed_books: Vec<String>,
+    /// Page turns since the last non-adjacent jump, for auto-hiding the
+    /// "Back to p. N" strip after the reader has moved on.
+    jump_back_turns: u8,
+    /// Page turns while the Nostos remote-progress notice is shown.
+    remote_progress_turns: u8,
 }
+
+/// The "Back to p. N" strip goes away on its own after a few page turns.
+pub const JUMP_BACK_AUTO_HIDE_TURNS: u8 = 3;
+/// The Nostos remote-progress notice goes away after a few page turns too.
+pub const REMOTE_PROGRESS_AUTO_HIDE_TURNS: u8 = 5;
 
 impl AppState {
     /// Open a persistent Ruelle SQLite store on disk and hydrate `AppState`.
@@ -1476,6 +1486,8 @@ impl AppState {
             wifi_editing: WifiEditField::None,
             wifi_status: None,
             remote_progress_dismissed_books: Vec::new(),
+            jump_back_turns: 0,
+            remote_progress_turns: 0,
         })
     }
 
@@ -1885,6 +1897,8 @@ impl AppState {
             wifi_editing: WifiEditField::None,
             wifi_status: None,
             remote_progress_dismissed_books: Vec::new(),
+            jump_back_turns: 0,
+            remote_progress_turns: 0,
         }
     }
 
@@ -2353,6 +2367,7 @@ impl AppState {
             if let Some(page_idx) = page {
                 if same_book && page_idx.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
                     book.jump_back_page = Some(from);
+                    self.jump_back_turns = 0;
                 }
                 book.current_page = page_idx;
                 book.chapter_title = book.pages[page_idx].chapter_title.clone();
@@ -2378,6 +2393,7 @@ impl AppState {
                 self.remote_progress_dismissed_books.push(book.id.clone());
             }
         }
+        self.remote_progress_turns = 0;
     }
 
     pub fn should_show_remote_progress_banner(&self) -> Option<u8> {
@@ -2563,16 +2579,17 @@ impl AppState {
                         }
                         let denom = book.total_pages.saturating_sub(1).max(1);
                         book.percent = ((page_idx * 100) / denom).min(100) as u8;
-                        // Page 0 that already lands on the same page needs no
-                        // synchronous database write during open; other old
-                        // positions are rewritten once in the new format.
-                        if saved.page_index != 0 || page_idx != saved.page_index {
+                        // Rewrite legacy paragraph-only locators once in the
+                        // new format even when they still land on page 0: the
+                        // page count or locator can change under a new page
+                        // frame, and saved progress must match the live page.
+                        let page_locator = page.as_ref().map(|p| p.locator.clone());
+                        let layout_changed = saved.total_pages != self.books[idx].total_pages
+                            || page_locator.as_deref() != Some(saved.locator.as_str());
+                        if saved.page_index != 0 || page_idx != saved.page_index || layout_changed {
                             let _ = self.store.save_progress(&StoredProgress {
                                 book_id: self.books[idx].id.clone(),
-                                locator: page
-                                    .as_ref()
-                                    .map(|p| p.locator.clone())
-                                    .unwrap_or_else(|| saved.locator.clone()),
+                                locator: page_locator.unwrap_or_else(|| saved.locator.clone()),
                                 chapter_index: page
                                     .as_ref()
                                     .map(|p| p.chapter_index)
@@ -2707,6 +2724,8 @@ impl AppState {
                 .unwrap_or_else(|_| Utc::now().to_rfc3339());
             self.books[idx].last_opened_at = now;
             self.screen = Screen::Reader;
+            self.jump_back_turns = 0;
+            self.remote_progress_turns = 0;
             self.reader_overlay_open = false;
             self.toc_open = false;
             self.typography_sheet_open = false;
@@ -3103,6 +3122,37 @@ impl AppState {
         true
     }
 
+    /// A page turn ages the transient reader strips: the jump-back chip
+    /// clears after a few pages, and the remote-progress notice after a few
+    /// more. The strips never cover text, so this only keeps the footer quiet.
+    fn note_reader_page_turn(&mut self) {
+        if let Some(book) = self.books.get_mut(self.active_book_index) {
+            if let Some(back) = book.jump_back_page {
+                if book.current_page == back {
+                    book.jump_back_page = None;
+                    self.jump_back_turns = 0;
+                } else {
+                    self.jump_back_turns = self.jump_back_turns.saturating_add(1);
+                    if self.jump_back_turns >= JUMP_BACK_AUTO_HIDE_TURNS {
+                        book.jump_back_page = None;
+                        self.jump_back_turns = 0;
+                    }
+                }
+            } else {
+                self.jump_back_turns = 0;
+            }
+        }
+        if self.should_show_remote_progress_banner().is_some() {
+            self.remote_progress_turns = self.remote_progress_turns.saturating_add(1);
+            if self.remote_progress_turns >= REMOTE_PROGRESS_AUTO_HIDE_TURNS {
+                self.dismiss_remote_progress_for_active_book();
+                self.remote_progress_turns = 0;
+            }
+        } else {
+            self.remote_progress_turns = 0;
+        }
+    }
+
     pub fn next_page(&mut self) -> bool {
         let (vw, vh) = (self.viewport_w, self.viewport_h);
         let Some(book) = self.books.get_mut(self.active_book_index) else {
@@ -3114,6 +3164,7 @@ impl AppState {
                 if book.pdf_part + 1 < parts {
                     book.pdf_part += 1;
                     self.request_active_pdf_page();
+                    self.note_reader_page_turn();
                     return true;
                 }
             }
@@ -3127,6 +3178,7 @@ impl AppState {
         }
         self.persist_active_progress();
         self.request_active_pdf_page();
+        self.note_reader_page_turn();
         true
     }
 
@@ -3138,6 +3190,7 @@ impl AppState {
         if book.is_pdf_page_view() && book.pdf_part > 0 {
             book.pdf_part -= 1;
             self.request_active_pdf_page();
+            self.note_reader_page_turn();
             return true;
         }
         if book.current_page == 0 {
@@ -3154,6 +3207,7 @@ impl AppState {
         }
         self.persist_active_progress();
         self.request_active_pdf_page();
+        self.note_reader_page_turn();
         true
     }
 
@@ -3173,6 +3227,7 @@ impl AppState {
         }
         if target.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
             book.jump_back_page = Some(from);
+            self.jump_back_turns = 0;
         }
         book.current_page = target;
         if book.is_pdf_page_view() {
@@ -3200,6 +3255,7 @@ impl AppState {
         };
         book.current_page = target.min(book.total_pages.saturating_sub(1));
         book.pdf_part = 0;
+        self.jump_back_turns = 0;
         self.persist_active_progress();
         self.request_active_pdf_page();
         true
@@ -3209,6 +3265,7 @@ impl AppState {
         if let Some(book) = self.books.get_mut(self.active_book_index) {
             book.jump_back_page = None;
         }
+        self.jump_back_turns = 0;
     }
 
     pub fn jump_to_chapter(&mut self, chapter_index: usize) {
@@ -3264,9 +3321,11 @@ impl AppState {
             .min(book.total_pages.saturating_sub(1));
         if target_page.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
             book.jump_back_page = Some(from);
+            self.jump_back_turns = 0;
         }
         book.current_page = target_page;
         book.percent = remote_pct;
+        self.remote_progress_turns = 0;
         if let Some(page) = book.pages.get(book.current_page) {
             book.chapter_title = page.chapter_title.clone();
         }
@@ -4296,6 +4355,7 @@ impl AppState {
             book.remote_locator = None;
             book.reflow_anchor = None;
             book.jump_back_page = None;
+            self.jump_back_turns = 0;
             if let Some(p) = book.pages.first() {
                 book.chapter_title = p.chapter_title.clone();
             }
@@ -4657,6 +4717,11 @@ fn normalize_for_match(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
     for c in s.chars() {
+        if let Some(expanded) = crate::layout::ligature_expansion(c) {
+            out.push_str(expanded);
+            space = false;
+            continue;
+        }
         let c = match c {
             '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{2032}' => '\'',
             '\u{201C}' | '\u{201D}' | '\u{201F}' | '\u{2033}' => '"',
@@ -4814,6 +4879,52 @@ fn find_flexible_span(para: &str, selected: &str) -> Option<(usize, usize)> {
                 } else {
                     break;
                 }
+            }
+            i += 1;
+        }
+    }
+    // Old PDF highlights may quote a presentation ligature (`ﬁ`) while the
+    // extraction now stores its ASCII expansion (`fi`). Match the expanded
+    // letters too, keeping the original paragraph character offsets.
+    let expanded_pattern: Vec<char> = selected
+        .chars()
+        .flat_map(|ch| match crate::layout::ligature_expansion(ch) {
+            Some(exp) => exp.chars().collect::<Vec<_>>(),
+            None => vec![ch],
+        })
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if expanded_pattern.is_empty() || expanded_pattern == pattern {
+        return None;
+    }
+    let mut expanded: Vec<(char, usize)> = Vec::with_capacity(chars.len());
+    for (idx, ch) in chars.iter().enumerate() {
+        match crate::layout::ligature_expansion(*ch) {
+            Some(exp) => {
+                for letter in exp.chars() {
+                    if !letter.is_whitespace() {
+                        expanded.push((letter, idx));
+                    }
+                }
+            }
+            None if !ch.is_whitespace() => expanded.push((*ch, idx)),
+            None => {}
+        }
+    }
+    for start in 0..expanded.len() {
+        if expanded[start].0 != expanded_pattern[0] {
+            continue;
+        }
+        let mut j = 0usize;
+        let mut i = start;
+        while i < expanded.len() {
+            if expanded[i].0 == expanded_pattern[j] {
+                j += 1;
+                if j == expanded_pattern.len() {
+                    return Some((expanded[start].1, expanded[i].1 + 1));
+                }
+            } else {
+                break;
             }
             i += 1;
         }
@@ -5291,6 +5402,22 @@ mod tests {
             resolve_highlight_position(&books, &id, Some("epubcfi(/6/6!/4/4,/1:0,/1:5)"), "zzz"),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn old_pdf_ligature_highlights_resolve_to_expanded_text() {
+        let mut book = two_chapter_book_with_skipped_cover();
+        let mut doc = (*book.document).clone();
+        doc.chapters[1].paragraphs = vec!["the first line of the page".into()];
+        book.document = Arc::new(doc);
+        let books = vec![book];
+        let id = books[0].id.clone();
+        assert_eq!(
+            resolve_highlight_position(&books, &id, None, "\u{fb01}rst line"),
+            (1, 0)
+        );
+        let span = resolve_highlight_span(&books, &id, 1, 0, None, "\u{fb01}rst line");
+        assert_eq!(span, (Some(4), Some(14)));
     }
 
     #[test]
