@@ -544,6 +544,587 @@ fn extra_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
     }
 }
 
+/// Hard-case screenshots: long titles, Swedish/German/Greek text, 0/1/500
+/// items, long Wi-Fi names, long notes, long errors, and states that the main
+/// tour does not visit (pair URL, Wi-Fi password, Go to page, updates).
+fn hard_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
+    use ruelle_core::reader::{Chapter, TocEntry};
+    use ruelle_core::{
+        LibraryFilter, NotesFilter, SettingsTab, SleepScreenMode, Topic, UpdateState, WifiEditField,
+    };
+    use ruelle_protocol::WifiNetworkDto;
+
+    let mut d = SimDisplay::new(profile);
+    let shot = |d: &SimDisplay, name: &str| {
+        d.save_png(&out_dir.join(name)).expect("save screenshot");
+    };
+    let fresh = |dark: bool| -> Shell {
+        let mut state = library_fixture_state();
+        if dark {
+            state.typography.night_mode = true;
+        }
+        Shell::new(state, FontPack::load_default().expect("fonts"))
+    };
+    let long_title = "Η Νέμεση της Ιστορίας και το Τέλος της Ουτοπίας: Το Μεγάλο Ταξίδι";
+    let long_author = "Friedrich Wilhelm Christian Karl Ferdinand Freiherr von Humboldt";
+
+    // Library: long titles and authors in Swedish, German and Greek.
+    {
+        let mut state = library_fixture_state();
+        let edits = [
+            (long_title, long_author),
+            (
+                "Ångström och Ökologie: Größe, Länge, Gemäß",
+                "Søren Aabye Kierkegaard",
+            ),
+            (
+                "The Uncontrollability of the World and the Quiet Practice of Attention",
+                "Hannah Arendt",
+            ),
+            (
+                "Η αρχαία βιβλιοθήκη και η τέχνη της ανάγνωσης",
+                "Ελευθέριος Βενιζέλος",
+            ),
+            (
+                "The Elements of Typographic Style: Version 4.0 with a Long Subtitle",
+                "Robert Bringhurst",
+            ),
+        ];
+        for (i, (title, author)) in edits.into_iter().enumerate() {
+            if let Some(b) = state.books.get_mut(i) {
+                b.title = title.into();
+                b.author = author.into();
+            }
+        }
+        state.books[0].chapter_title = "Book IV — The Inner Citadel and the Long Road Home".into();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenLibrary, &mut d);
+        shot(&d, "hard-library-long.png");
+    }
+    // Library: 0 and 1 book, filters, sorting and a search without matches.
+    {
+        let mut state = library_fixture_state();
+        state.books.truncate(1);
+        state.highlights.retain(|h| h.book_id == state.books[0].id);
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenLibrary, &mut d);
+        shot(&d, "hard-library-one.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        state.books.clear();
+        state.highlights.clear();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenLibrary, &mut d);
+        shot(&d, "hard-library-zero.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        let template = state.books[1].clone();
+        state.books = (0..500)
+            .map(|i| {
+                let mut b = template.clone();
+                b.id = format!("bulk-{i}");
+                b.work_id = None;
+                b.title = match i % 3 {
+                    0 => format!("Βιβλίο {i}: Η αρχαία βιβλιοθήκη"),
+                    1 => format!("Bok {i}: Ångström och Östergötland"),
+                    _ => format!("Band {i}: Größe und Stille"),
+                };
+                b.author = match i % 3 {
+                    0 => "Ελευθέριος Βενιζέλος".into(),
+                    1 => "Søren Aabye Kierkegaard".into(),
+                    _ => "Friedrich Hölderlin".into(),
+                };
+                b.percent = (i % 101) as u8;
+                b.reading_status = if b.percent >= 100 {
+                    "finished".into()
+                } else if b.percent > 0 {
+                    "reading".into()
+                } else {
+                    "unread".into()
+                };
+                b.needs_download = false;
+                b.loaded = false;
+                b.file_path = None;
+                b
+            })
+            .collect();
+        state.highlights.clear();
+        state.active_book_index = 0;
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenLibrary, &mut d);
+        shot(&d, "hard-library-500.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        s.apply_action(Action::SetLibraryFilter(LibraryFilter::Unread), &mut d);
+        shot(&d, "hard-library-unread.png");
+        s.apply_action(Action::SetLibraryFilter(LibraryFilter::Highlights), &mut d);
+        shot(&d, "hard-library-highlights.png");
+        s.apply_action(Action::SetLibraryFilter(LibraryFilter::All), &mut d);
+        s.apply_action(Action::CycleLibrarySort, &mut d);
+        shot(&d, "hard-library-sort-title.png");
+        s.apply_action(Action::CycleLibrarySort, &mut d);
+        shot(&d, "hard-library-sort-author.png");
+        s.apply_action(Action::ToggleLibrarySearch, &mut d);
+        for ch in "zzzz".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "hard-library-search-none.png");
+    }
+
+    // Pairing: start, URL editing with keyboard, long error status.
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenPair, &mut d);
+        shot(&d, "hard-pair-start.png");
+        s.state.pair_editing_url = true;
+        s.state.nostos_server_url = "https://nostos.example.org/very/long/base/path".into();
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-pair-url.png");
+        s.state.pair_editing_url = false;
+        s.state.pair_code = Some("K7M-4QP".into());
+        s.state.pair_status = Some(
+            "Nostos answered with error 503 while waiting for approval. Check the server address and try again."
+                .into(),
+        );
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-pair-error.png");
+    }
+
+    // Wi-Fi: long names, Greek/Swedish/German, password entry with keyboard.
+    {
+        let mut state = library_fixture_state();
+        state.wifi_networks = vec![
+            WifiNetworkDto {
+                ssid: "Bibliothek der Freien Universität zu Berlin – Gastnetzwerk 5 GHz Extended"
+                    .into(),
+                signal: -48,
+                secured: true,
+                saved: true,
+            },
+            WifiNetworkDto {
+                ssid: "Δίκτυο Σπιτιού".into(),
+                signal: -60,
+                secured: true,
+                saved: false,
+            },
+            WifiNetworkDto {
+                ssid: "Ångström Lab".into(),
+                signal: -66,
+                secured: true,
+                saved: false,
+            },
+            WifiNetworkDto {
+                ssid: "Café Größe".into(),
+                signal: -72,
+                secured: false,
+                saved: false,
+            },
+            WifiNetworkDto {
+                ssid: "kobo".into(),
+                signal: 0,
+                secured: true,
+                saved: true,
+            },
+        ];
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenWifi, &mut d);
+        s.state.wifi_status = None;
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-wifi-list.png");
+        s.apply_action(Action::SelectWifiNetwork(1), &mut d);
+        s.state.wifi_ssid_draft =
+            "Bibliothek der Freien Universität zu Berlin – Gastnetzwerk 5 GHz Extended".into();
+        s.state.wifi_editing = WifiEditField::Password;
+        s.state.wifi_status = Some(format!("Password required for {}", s.state.wifi_ssid_draft));
+        for ch in "correct-horse-battery-staple-12345".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "hard-wifi-password.png");
+        s.apply_action(Action::KeyChar('!'), &mut d);
+        shot(&d, "hard-wifi-password-typing.png");
+        s.apply_action(Action::EditWifiField(WifiEditField::Ssid), &mut d);
+        s.state.wifi_status = None;
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-wifi-ssid.png");
+    }
+
+    // Storage: one book and 500 books.
+    {
+        let mut state = library_fixture_state();
+        state.books.truncate(1);
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenStorage, &mut d);
+        shot(&d, "hard-storage-one.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        let template = state.books[0].clone();
+        state.books = (0..500)
+            .map(|i| {
+                let mut b = template.clone();
+                b.id = format!("bulk-{i}");
+                b.work_id = None;
+                b.title = match i % 3 {
+                    0 => format!("Βιβλίο {i}: Η αρχαία βιβλιοθήκη"),
+                    1 => format!("Bok {i}: Ångström och Östergötland"),
+                    _ => format!("Band {i}: Größe und Stille"),
+                };
+                b.author = match i % 3 {
+                    0 => "Ελευθέριος Βενιζέλος".into(),
+                    1 => "Søren Aabye Kierkegaard".into(),
+                    _ => "Friedrich Hölderlin".into(),
+                };
+                b.file_size = 102_400 + (i as u64) * 8192;
+                b.needs_download = false;
+                b.loaded = false;
+                b.file_path = Some(format!("/mnt/onboard/books/bulk-{i}.epub"));
+                b.reading_status = if i % 7 == 0 {
+                    "finished".into()
+                } else if i % 2 == 0 {
+                    "reading".into()
+                } else {
+                    "unread".into()
+                };
+                b.percent = if i % 7 == 0 { 100 } else { 0 };
+                b
+            })
+            .collect();
+        state.highlights.clear();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenStorage, &mut d);
+        shot(&d, "hard-storage-500.png");
+    }
+
+    // Sync: unpaired, a long failure, and large counts.
+    {
+        let mut state = library_fixture_state();
+        state.nostos_connected = false;
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenSync, &mut d);
+        shot(&d, "hard-sync-unpaired.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenSync, &mut d);
+        s.state.begin_sync();
+        s.state.fail_sync(
+            "Nostos answered with error 503 while fetching topics and notes from https://app.nostos.page/sync",
+        );
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-sync-long-error.png");
+    }
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenSync, &mut d);
+        s.state.begin_sync();
+        s.state.finish_sync(&SyncSummaryDto {
+            topics_pushed: 500,
+            topics_pulled: 500,
+            topics_remapped: 0,
+            annotations_pushed: 500,
+            annotations_pulled: 500,
+            progress_pushed: 500,
+            progress_pulled: 500,
+            books_updated: 1,
+            books_downloaded: 42,
+            books_skipped_space: 0,
+            books_failed: 0,
+            cancelled: false,
+            low_space_notice: None,
+            steps: Vec::new(),
+        });
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-sync-done-large.png");
+    }
+
+    // Update flow and a long Wi-Fi name on the Settings Sync tab.
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenSettings, &mut d);
+        s.apply_action(Action::SetSettingsTab(SettingsTab::Device), &mut d);
+        for (state, name) in [
+            (UpdateState::Checking, "hard-update-checking.png"),
+            (UpdateState::UpToDate, "hard-update-uptodate.png"),
+            (
+                UpdateState::Available {
+                    version: "0.3.3".into(),
+                    size_bytes: 9_400_000,
+                },
+                "hard-update-available.png",
+            ),
+            (
+                UpdateState::Installing {
+                    version: "0.3.3".into(),
+                },
+                "hard-update-installing.png",
+            ),
+            (UpdateState::Failed, "hard-update-failed.png"),
+        ] {
+            s.state.update_state = state;
+            s.render(&mut d, RefreshMode::Full);
+            shot(&d, name);
+        }
+        s.state.update_state = UpdateState::Idle;
+        s.state.wifi_active = true;
+        s.state.wifi_ssid_draft =
+            "Bibliothek der Freien Universität zu Berlin – Gastnetzwerk 5 GHz Extended".into();
+        s.apply_action(Action::SetSettingsTab(SettingsTab::Sync), &mut d);
+        shot(&d, "hard-settings-long-wifi.png");
+    }
+
+    // Book menu: long title and author.
+    {
+        let mut state = library_fixture_state();
+        state.books[0].title = long_title.into();
+        state.books[0].author = long_author.into();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenLibrary, &mut d);
+        s.apply_action(Action::OpenStatusMenu(0), &mut d);
+        shot(&d, "hard-book-menu-long.png");
+    }
+
+    // Reader: long title/chapter, many TOC entries, Go to page valid/invalid.
+    {
+        let mut state = library_fixture_state();
+        state.books[0].title = long_title.into();
+        state.books[0].author = long_author.into();
+        {
+            let doc = std::sync::Arc::make_mut(&mut state.books[0].document);
+            doc.title = long_title.into();
+            doc.author = long_author.into();
+            doc.chapters[0].title = "Book IV — The Inner Citadel and the Long Road Home".into();
+            doc.toc[0].title = doc.chapters[0].title.clone();
+            for i in 0..40 {
+                doc.chapters[0].paragraphs.push(format!(
+                    "Ångström {i}: quiet reading in the Größe der Stille — Η Νέμεση της Ιστορίας — quiet retired thought."
+                ));
+            }
+            for c in 1..15 {
+                let title = match c % 3 {
+                    0 => format!("Κεφάλαιο {c} — Η αρχαία βιβλιοθήκη"),
+                    1 => format!("Kapitel {c} — Größe und Stille"),
+                    _ => format!("Kapitel {c} — Ångström och Östergötland"),
+                };
+                doc.chapters.push(Chapter {
+                    index: c,
+                    spine_index: c,
+                    title: title.clone(),
+                    href: format!("chapter{}.xhtml", c + 1),
+                    paragraphs: vec![format!(
+                        "Passage {c}: quiet words for book search — Η Νέμεση — Größe — Ångström."
+                    )],
+                });
+                doc.toc.push(TocEntry {
+                    title,
+                    chapter_index: c,
+                });
+            }
+        }
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.state.repaginate_all();
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-reader-clean.png");
+        s.apply_action(Action::ToggleReaderOverlay, &mut d);
+        shot(&d, "hard-reader-footer.png");
+        s.apply_action(Action::ToggleToc, &mut d);
+        shot(&d, "hard-contents-many.png");
+        s.apply_action(Action::ToggleToc, &mut d);
+        s.apply_action(Action::OpenGoToPage, &mut d);
+        for ch in "8".chars() {
+            s.apply_action(Action::GoToPageDigit(ch), &mut d);
+        }
+        shot(&d, "hard-goto-page-valid.png");
+        for ch in "999".chars() {
+            s.apply_action(Action::GoToPageDigit(ch), &mut d);
+        }
+        shot(&d, "hard-goto-page-invalid.png");
+        s.apply_action(Action::CloseGoToPage, &mut d);
+        s.apply_action(Action::CloseReaderOverlay, &mut d);
+        s.apply_action(Action::OpenBookSearch, &mut d);
+        for ch in "quiet".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "hard-book-search-many.png");
+        s.apply_action(Action::ClearBookSearch, &mut d);
+        for ch in "Νεμεση".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "hard-book-search-greek.png");
+        s.apply_action(Action::ClearBookSearch, &mut d);
+        for ch in "zzzz".chars() {
+            s.apply_action(Action::KeyChar(ch), &mut d);
+        }
+        shot(&d, "hard-book-search-none.png");
+    }
+
+    // Highlights: empty, many (pager), and a long sheet with many topics.
+    {
+        let mut state = library_fixture_state();
+        state.highlights.retain(|h| h.book_id != "b-meditations");
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::ToggleReaderOverlay, &mut d);
+        s.apply_action(Action::ToggleHighlightsPanel, &mut d);
+        shot(&d, "hard-highlights-empty.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        let base = state.highlights[0].clone();
+        for i in 1..9 {
+            let mut h = base.clone();
+            h.id = format!("h-extra-{i}");
+            h.paragraph_index = i % 4;
+            h.start_char = None;
+            h.end_char = None;
+            h.selected_text = format!(
+                "Highlight {i}: quiet words in a very long passage about Ångström, Größe and Η Νέμεση."
+            );
+            h.note = if i % 2 == 0 {
+                format!(
+                    "Note {i} with [[Solitude]] and a longer line of reflection about attention."
+                )
+            } else {
+                String::new()
+            };
+            h.synced = i % 2 == 0;
+            state.highlights.push(h);
+        }
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::ToggleReaderOverlay, &mut d);
+        s.apply_action(Action::ToggleHighlightsPanel, &mut d);
+        shot(&d, "hard-highlights-many.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        let topic_ids: Vec<String> = state.topics.iter().map(|t| t.id.clone()).collect();
+        let h = &mut state.highlights[0];
+        h.selected_text = "nowhere either with more quiet or more freedom from trouble does a man retire than into his own soul, particularly when he has within him such thoughts that by looking into them he is immediately in perfect tranquillity".into();
+        h.note = "A long margin note that keeps going: compare this passage with Montaigne's back shop, with the Greek idea of eudaimonia and with the quiet practice of attention across the whole book. It also mentions [[Solitude]] and [[Stoicism]].".into();
+        h.topic_ids = topic_ids;
+        h.synced = false;
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::OpenHighlight(0), &mut d);
+        shot(&d, "hard-highlight-sheet-long.png");
+    }
+
+    // Note composer: a long multi-line note with autocomplete.
+    {
+        let state = library_fixture_state();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::HighlightParagraph(0), &mut d);
+        s.apply_action(Action::OpenNoteComposer, &mut d);
+        s.state.note_draft = "This is a long margin note about attention, Größe, Ångström and Η Νέμεση. It goes on for several lines so the composer must keep the caret visible while the keyboard is open. It keeps going and going, mentioning quiet reading, the back shop of the mind, and a final link to [[So".into();
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-note-long.png");
+        s.state.note_draft.push_str("litude]] ");
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-note-long-committed-link.png");
+    }
+
+    // Topics: empty, long topic detail, and a topic with no passages.
+    {
+        let mut state = library_fixture_state();
+        state.topics.clear();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenTopics, &mut d);
+        shot(&d, "hard-topics-empty.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        let kind_id = state.topic_kinds.get(1).map(|k| k.kind_id.clone());
+        state.topics.push(Topic {
+            id: "t-long".into(),
+            name: "The Uncontrollability of the World and the Quiet Practice of Attention".into(),
+            normalized_name: "the uncontrollability of the world and the quiet practice of attention".into(),
+            kind_id,
+            description: Some("A long description about attention, silence and the quiet practice of reading across Swedish, German and Greek editions of the same work.".into()),
+        });
+        state.topics.push(Topic {
+            id: "t-empty".into(),
+            name: "Η αρχαία βιβλιοθήκη".into(),
+            normalized_name: "η αρχαια βιβλιοθηκη".into(),
+            kind_id: None,
+            description: None,
+        });
+        let mut h = state.highlights[0].clone();
+        h.id = "h-long-topic".into();
+        h.topic_ids = vec!["t-long".into()];
+        h.note = "A very long note attached to the topic detail passage, with enough words to wrap over two lines and show the layout clearly on the page.".into();
+        state.highlights.push(h);
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenTopicDetail("t-long".into()), &mut d);
+        shot(&d, "hard-topic-detail-long.png");
+        s.apply_action(Action::OpenTopicDetail("t-empty".into()), &mut d);
+        shot(&d, "hard-topic-detail-empty.png");
+    }
+
+    // Notes: empty, one, and a long note.
+    {
+        let mut state = library_fixture_state();
+        state.highlights.clear();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenNotes, &mut d);
+        shot(&d, "hard-notes-empty.png");
+        s.apply_action(Action::SetNotesFilter(NotesFilter::Unsynced), &mut d);
+        shot(&d, "hard-notes-all-synced.png");
+    }
+    {
+        let mut state = library_fixture_state();
+        state.highlights.truncate(1);
+        state.highlights[0].note = "A long note that wraps onto two lines and ends with a clear statement about attention, quiet reading, Größe and Ångström in the margin.".into();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.apply_action(Action::OpenNotes, &mut d);
+        shot(&d, "hard-notes-one-long.png");
+    }
+
+    // Message bar: a long status over the shelf.
+    {
+        let mut s = fresh(false);
+        s.apply_action(Action::OpenLibrary, &mut d);
+        s.state.set_status(
+            "Opening Η Νέμεση της Ιστορίας και το Τέλος της Ουτοπίας: Το Μεγάλο Ταξίδι…",
+        );
+        s.render(&mut d, RefreshMode::Full);
+        shot(&d, "hard-message-long.png");
+        s.state.clear_status();
+    }
+
+    // Sleep screens: long title and the Ruelle design.
+    {
+        let mut state = library_fixture_state();
+        state.books[0].title = long_title.into();
+        state.books[0].author = long_author.into();
+        let mut s = Shell::new(state, FontPack::load_default().expect("fonts"));
+        s.render_sleep_screen(&mut d);
+        shot(&d, "hard-sleep-long.png");
+        s.state.sleep_screen_mode = SleepScreenMode::RuelleDesign;
+        s.render_sleep_screen(&mut d);
+        shot(&d, "hard-sleep-ruelle.png");
+    }
+
+    // Dark hard cases: long library and long highlight sheet.
+    {
+        let mut s = fresh(true);
+        s.state.books[0].title = long_title.into();
+        s.state.books[0].author = long_author.into();
+        s.state.books[1].title = "Ångström och Ökologie: Größe, Länge, Gemäß".into();
+        s.state.books[1].author = "Søren Aabye Kierkegaard".into();
+        s.apply_action(Action::OpenLibrary, &mut d);
+        shot(&d, "hard-dark-library-long.png");
+        s.apply_action(Action::OpenBook(0), &mut d);
+        s.apply_action(Action::OpenHighlight(0), &mut d);
+        shot(&d, "hard-dark-highlight-sheet.png");
+    }
+}
+
 fn write_pdf_fixture(path: &std::path::Path) -> Result<(), String> {
     use lopdf::content::{Content, Operation};
     use lopdf::{dictionary, Document, Object, Stream};
@@ -1039,6 +1620,7 @@ fn run() -> Result<(), String> {
     pdf_tour(&out_dir, profile)?;
 
     extra_tour(&out_dir, profile);
+    hard_tour(&out_dir, profile);
 
     let screens = std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
     println!(

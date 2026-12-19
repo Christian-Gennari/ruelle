@@ -1708,6 +1708,9 @@ mod tests {
             let listener = UnixListener::bind(&sock).unwrap();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
+                // Closing with an unread request would reset the connection.
+                let mut line = String::new();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
                 let _ = writeln!(stream, "not json at all");
             });
             let err = send_daemon_ipc_with_timeout(

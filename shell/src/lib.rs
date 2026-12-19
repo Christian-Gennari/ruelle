@@ -308,10 +308,10 @@ impl Metrics {
         (width * 0.052).round().max(self.px(44.0))
     }
 
-    /// Standard e-ink QWERTY keyboard height.
+    /// Standard e-ink QWERTY keyboard height (four 108 px key rows).
     #[inline]
     pub(crate) fn keyboard_h(self) -> f32 {
-        self.px(424.0)
+        self.px(480.0)
     }
 }
 

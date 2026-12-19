@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 thread_local! {
@@ -64,6 +65,43 @@ const NEWSREADER_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-DisplayMed
 const HANKEN_REGULAR: &[u8] = include_bytes!("../fonts/HankenGrotesk-Regular.ttf");
 const HANKEN_SEMIBOLD: &[u8] = include_bytes!("../fonts/HankenGrotesk-SemiBold.ttf");
 
+/// Greek-capable fallbacks used only for glyphs the bundled Latin subsets do
+/// not cover. EB Garamond (OFL) matches the serif book faces; DejaVu Sans
+/// (Bitstream Vera licence) covers the sans labels. The primary typefaces are
+/// unchanged for every glyph they contain.
+const GREEK_SERIF: &[u8] = include_bytes!("../fonts/GreekFallback-Serif.otf");
+const GREEK_SERIF_ITALIC: &[u8] = include_bytes!("../fonts/GreekFallback-SerifItalic.otf");
+const GREEK_SANS: &[u8] = include_bytes!("../fonts/GreekFallback-Sans.otf");
+
+static GREEK_SERIF_FONT: OnceLock<FontArc> = OnceLock::new();
+static GREEK_SERIF_ITALIC_FONT: OnceLock<FontArc> = OnceLock::new();
+static GREEK_SANS_FONT: OnceLock<FontArc> = OnceLock::new();
+static FALLBACKS: OnceLock<Mutex<HashMap<usize, &'static FontArc>>> = OnceLock::new();
+
+fn static_font(
+    slot: &'static OnceLock<FontArc>,
+    bytes: &'static [u8],
+    name: &str,
+) -> &'static FontArc {
+    slot.get_or_init(|| embedded(bytes, name).expect("bundled fallback font is valid"))
+}
+
+fn fallback_for(font: &FontArc) -> Option<&'static FontArc> {
+    let key = font.font_data().as_ptr() as usize;
+    let guard = FALLBACKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?;
+    guard.get(&key).copied()
+}
+
+fn register_fallback(primary: &FontArc, fallback: &'static FontArc) {
+    let key = primary.font_data().as_ptr() as usize;
+    if let Ok(mut guard) = FALLBACKS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        guard.insert(key, fallback);
+    }
+}
+
 impl FontPack {
     /// Load the bundled Ruelle typefaces. `RUELLE_SERIF_FONT` and
     /// `RUELLE_SANS_FONT` may point at other font files to override the book
@@ -77,13 +115,27 @@ impl FontPack {
             Ok(path) if !path.is_empty() => load_font_file(&path, "sans")?,
             _ => embedded(HANKEN_REGULAR, "Hanken Grotesk Regular")?,
         };
-        Ok(Self {
+        let pack = Self {
             serif,
             serif_italic: embedded(NEWSREADER_ITALIC, "Newsreader Italic")?,
             display: embedded(NEWSREADER_DISPLAY, "Newsreader Display Medium")?,
             sans,
             sans_bold: embedded(HANKEN_SEMIBOLD, "Hanken Grotesk SemiBold")?,
-        })
+        };
+        let greek_serif = static_font(&GREEK_SERIF_FONT, GREEK_SERIF, "Greek serif fallback");
+        let greek_italic = static_font(
+            &GREEK_SERIF_ITALIC_FONT,
+            GREEK_SERIF_ITALIC,
+            "Greek italic fallback",
+        );
+        let greek_sans = static_font(&GREEK_SANS_FONT, GREEK_SANS, "Greek sans fallback");
+        register_fallback(&pack.serif, greek_serif);
+        register_fallback(&pack.serif_italic, greek_italic);
+        register_fallback(&pack.display, greek_serif);
+        register_fallback(&pack.sans, greek_sans);
+        // DejaVu Sans Regular is already as dark as Hanken Grotesk SemiBold.
+        register_fallback(&pack.sans_bold, greek_sans);
+        Ok(pack)
     }
 }
 
@@ -495,6 +547,8 @@ pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Co
 
 const MAX_METRIC_ENTRIES: usize = 16;
 const KERN_SLOTS: usize = 2048;
+/// Marks a glyph id that came from the fallback face rather than the primary.
+const FALLBACK_GLYPH_BIT: u16 = 0x8000;
 
 struct SizeMetrics {
     advances: Vec<f32>,
@@ -557,10 +611,12 @@ fn with_measurer<R>(
     FONT_METRICS.with(|cell| {
         let mut cache = cell.borrow_mut();
         let metrics = cache.get(font, size);
+        let fallback = fallback_for(font).map(|f| (f, f.as_scaled(PxScale::from(size))));
         let mut measurer = TextMeasurer {
             font,
             scaled: font.as_scaled(PxScale::from(size)),
             metrics,
+            fallback,
         };
         f(&mut measurer)
     })
@@ -575,6 +631,7 @@ struct TextMeasurer<'a, 'b> {
     font: &'a FontArc,
     scaled: ab_glyph::PxScaleFont<&'a FontArc>,
     metrics: &'b mut SizeMetrics,
+    fallback: Option<(&'static FontArc, ab_glyph::PxScaleFont<&'static FontArc>)>,
 }
 
 impl<'a, 'b> TextMeasurer<'a, 'b> {
@@ -615,7 +672,17 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
         if let Some(&id) = self.metrics.other_glyphs.get(&ch) {
             return id;
         }
-        let id = self.font.glyph_id(ch);
+        let primary = self.font.glyph_id(ch);
+        let id = if primary.0 == 0 && ch != '\0' {
+            self.fallback
+                .as_ref()
+                .map(|(font, _)| font.glyph_id(ch))
+                .filter(|id| id.0 != 0)
+                .map(|id| GlyphId(id.0 | FALLBACK_GLYPH_BIT))
+                .unwrap_or(primary)
+        } else {
+            primary
+        };
         if self.metrics.other_glyphs.len() < 512 {
             self.metrics.other_glyphs.insert(ch, id);
         }
@@ -623,6 +690,13 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
     }
 
     fn h_advance(&mut self, id: GlyphId) -> f32 {
+        if id.0 & FALLBACK_GLYPH_BIT != 0 {
+            let raw = GlyphId(id.0 & !FALLBACK_GLYPH_BIT);
+            return self
+                .fallback
+                .as_ref()
+                .map_or(0.0, |(_, scaled)| scaled.h_advance(raw));
+        }
         if let Some(slot) = self.metrics.advances.get_mut(id.0 as usize) {
             if !slot.is_nan() {
                 return *slot;
@@ -636,6 +710,19 @@ impl<'a, 'b> TextMeasurer<'a, 'b> {
     }
 
     fn kern(&mut self, first: GlyphId, second: GlyphId) -> f32 {
+        let first_fb = first.0 & FALLBACK_GLYPH_BIT != 0;
+        let second_fb = second.0 & FALLBACK_GLYPH_BIT != 0;
+        if first_fb || second_fb {
+            if first_fb && second_fb {
+                if let Some((_, scaled)) = &self.fallback {
+                    return scaled.kern(
+                        GlyphId(first.0 & !FALLBACK_GLYPH_BIT),
+                        GlyphId(second.0 & !FALLBACK_GLYPH_BIT),
+                    );
+                }
+            }
+            return 0.0;
+        }
         let key = ((first.0 as u32) << 16) | second.0 as u32;
         if key == u32::MAX {
             return self.scaled.kern(first, second);
@@ -828,6 +915,57 @@ pub fn truncate_to_width(font: &FontArc, text: &str, size: f32, max_width: f32) 
             let (next, id) = measurer.extend(width, prev, ch);
             out.push(ch);
             if next > budget {
+                out.pop();
+                break;
+            }
+            width = next;
+            prev = Some(id);
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+        out
+    })
+}
+
+/// Truncate letter-spaced uppercase text with a trailing ellipsis so its
+/// tracked drawn width stays inside `max_width`.
+pub fn truncate_tracked_to_width(
+    font: &FontArc,
+    text: &str,
+    size: f32,
+    max_width: f32,
+    tracking_em: f32,
+) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    let tracking = size * tracking_em;
+    with_measurer(font, size, |measurer| {
+        let tracked = |measurer: &mut TextMeasurer<'_, '_>, s: &str| -> f32 {
+            let mut width = 0.0f32;
+            let mut prev = None;
+            let count = s.chars().count();
+            for ch in s.chars() {
+                let (next, id) = measurer.extend(width, prev, ch);
+                width = next;
+                prev = Some(id);
+            }
+            width + tracking * count.saturating_sub(1) as f32
+        };
+        if tracked(measurer, text) <= max_width {
+            return text.to_string();
+        }
+        let ellipsis_w = tracked(measurer, "…");
+        let budget = (max_width - ellipsis_w).max(0.0);
+        let mut out = String::new();
+        let mut width = 0.0f32;
+        let mut prev = None;
+        for (count, ch) in text.chars().enumerate() {
+            let (next, id) = measurer.extend(width, prev, ch);
+            out.push(ch);
+            if next + tracking * count as f32 > budget {
                 out.pop();
                 break;
             }
@@ -1203,6 +1341,7 @@ pub fn draw_tracked(
     let data = pixmap.data_mut();
 
     with_measurer(font, size, |measurer| {
+        let fallback_font = measurer.fallback.as_ref().map(|(f, _)| *f);
         let mut cursor_x = start_x;
         let mut prev = None;
         for ch in text.chars() {
@@ -1210,8 +1349,16 @@ pub fn draw_tracked(
             if let Some(p) = prev {
                 cursor_x += measurer.kern(p, gid) + tracking;
             }
-            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
-            if let Some(outlined) = font.outline_glyph(glyph) {
+            let from_fallback = gid.0 & FALLBACK_GLYPH_BIT != 0;
+            let raw_gid = GlyphId(gid.0 & !FALLBACK_GLYPH_BIT);
+            let glyph =
+                raw_gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+            let face = if from_fallback {
+                fallback_font
+            } else {
+                Some(font)
+            };
+            if let Some(outlined) = face.and_then(|f| f.outline_glyph(glyph)) {
                 let bounds = outlined.px_bounds();
                 let min_x = bounds.min.x as i32;
                 let min_y = bounds.min.y as i32;
@@ -1469,5 +1616,44 @@ mod tests {
                 assert_ne!(tints[i], tints[j], "pens {i} and {j} share a tint");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn greek_text_uses_the_fallback_and_draws_ink() {
+        let fonts = FontPack::load_default().expect("fonts");
+        for font in [
+            &fonts.serif,
+            &fonts.serif_italic,
+            &fonts.display,
+            &fonts.sans,
+            &fonts.sans_bold,
+        ] {
+            assert!(fallback_for(font).is_some(), "missing fallback face");
+        }
+        let mut pixmap = Pixmap::new(400, 100).expect("pixmap");
+        pixmap.fill(Color::WHITE);
+        draw_text(
+            &mut pixmap,
+            &fonts.serif,
+            "Η Νέμεση — Ångström — Größe",
+            36.0,
+            12.0,
+            64.0,
+            Color::BLACK,
+        );
+        let ink_pixels = pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 160)
+            .count();
+        assert!(ink_pixels > 500, "greek text drew {ink_pixels} ink pixels");
+        assert!(measure_text(&fonts.serif, "Ελληνικά", 36.0) > 120.0);
     }
 }
