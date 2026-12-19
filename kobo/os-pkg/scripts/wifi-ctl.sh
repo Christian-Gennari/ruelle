@@ -1,6 +1,6 @@
 #!/bin/sh
 # Universal Kobo Mark 6–11 Wi-Fi radio gating & network setup script:
-#   wifi-ctl.sh {on|off|status|scan|saved|connect <ssid> [password]}
+#   wifi-ctl.sh {on|off|force-off|status|scan|saved|connect <ssid> [password]}
 #
 # Supports NXP i.MX6 (sdio_wifi_pwr + dhd/8189fs/8189es),
 # Allwinner B300 (8821cs/8723ds), and MediaTek MT8113T (wlan_drv_gen4m).
@@ -16,6 +16,13 @@ IFACE="${INTERFACE:-wlan0}"
 RUELLE_WPA_CONF="${RUELLE_WPA_CONF:-/mnt/onboard/.adds/ruelle/wpa_supplicant.conf}"
 STOCK_WPA_CONF="/etc/wpa_supplicant/wpa_supplicant.conf"
 MERGED_WPA_CONF="/tmp/ruelle-wpa.conf"
+WMT_DBG=/proc/driver/wmt_dbg
+WMT_WIFI=/dev/wmtWifi
+# The on/scan/connect that runs now, so force-off can stop it.
+BUSY_PID_FILE=/tmp/ruelle-wifi.pid
+# Present while the MediaTek driver is stuck and needs a reload.
+STUCK_FILE=/tmp/ruelle-wifi-stuck
+FAULT_LOG="${0%/*}/../logs/wifi-fault.log"
 
 detect_module_dir() {
   for d in \
@@ -38,6 +45,73 @@ detect_module_dir() {
 
 is_mtk_wmt() {
   [ -d /drivers/mt8113t-ntx/mt66xx ] || [ -e /dev/wmtWifi ] || grep -q "^wlan_drv_gen4m " /proc/modules 2>/dev/null
+}
+
+# WMT function 9 is the power of the whole MediaTek chip. The first write
+# unlocks the debug file. Each write returns when the chip has finished.
+wmt_chip_power() {
+  [ -e "$WMT_DBG" ] || return 0
+  echo "0xDB9DB9" > "$WMT_DBG" 2>/dev/null || true
+  echo "7 9 $1" > "$WMT_DBG" 2>/dev/null || true
+}
+
+wlan_appears() {
+  i=0
+  while [ "$i" -lt "$1" ]; do
+    [ -d "/sys/class/net/$IFACE" ] && return 0
+    usleep 500000 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  [ -d "/sys/class/net/$IFACE" ]
+}
+
+wmt_wifi_start() {
+  wmt_chip_power 1
+  echo 1 > "$WMT_WIFI" 2>/dev/null || true
+  wlan_appears 6
+}
+
+# True while a crashed chip dumps its memory (about 30s) and resets.
+wmt_chip_dumping() {
+  dmesg 2>/dev/null | awk '
+    /do trigger assert|trigger stp assert succeed|set coredump state\(2\)/ { busy = 1 }
+    /whole chip reset end/ { busy = 0 }
+    END { exit !busy }'
+}
+
+# When the chip firmware crashes, the driver removes $IFACE but still answers
+# "WIFI is already power on!" to every start. Power cycles do not help (tested
+# on a Clara BW); only a reload of the driver does. Never reload during the
+# memory dump: that can hang the whole Kobo.
+wmt_recover() {
+  waited=0
+  while wmt_chip_dumping; do
+    if [ "$waited" -ge 45 ]; then
+      touch "$STUCK_FILE"
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  echo "Wi-Fi chip is stuck: reloading wlan_drv_gen4m" >&2
+  { date; dmesg | tail -n 400; } > "$FAULT_LOG" 2>/dev/null || true
+  wmt_stop
+  rmmod wlan_drv_gen4m 2>/dev/null || true
+  sleep 1
+  insmod_if_missing "$1" wlan_drv_gen4m
+  rm -f "$STUCK_FILE"
+  wmt_wifi_start
+}
+
+# Like Nickel: Wi-Fi off first, then the chip itself.
+wmt_stop() {
+  [ -e "$WMT_DBG" ] || return 0
+  echo 0 > "$WMT_WIFI" 2>/dev/null || true
+  wmt_chip_power 0
+  # A healthy driver removes $IFACE here. A crashed chip ignores the command.
+  if [ -d "/sys/class/net/$IFACE" ]; then
+    touch "$STUCK_FILE"
+  fi
 }
 
 read_country_code() {
@@ -121,11 +195,8 @@ wifi_power_off() {
   fi
 
   if is_mtk_wmt; then
-    # MediaTek MT8113T never unloads wlan_drv_gen4m; power down via /dev/wmtWifi
-    # ONLY if WMT firmware is initialized (/proc/driver/wmt_dbg exists).
-    if [ -e /proc/driver/wmt_dbg ] && [ -w /dev/wmtWifi ]; then
-      echo 0 > /dev/wmtWifi 2>/dev/null || true
-    fi
+    # The modules stay loaded; only wmt_recover reloads the driver.
+    wmt_stop
   else
     # Unload Kobo Wi-Fi drivers on i.MX6 / Allwinner B300
     for mod in dhd 8189fs 8189es 8821cs 8723ds moal mlan sdio_wifi_pwr; do
@@ -155,30 +226,27 @@ wifi_bringup_radio() {
     insmod_if_missing "$MTK_DIR" wmt_cdev_bt
     insmod_if_missing "$MTK_DIR" wlan_drv_gen4m
 
-    # Ensure MediaTek WMT userspace firmware daemons are started before touching /dev/wmtWifi
-    if [ ! -e /proc/driver/wmt_dbg ]; then
-      if [ -x /usr/bin/wmt_loader ] && ! pidof wmt_loader >/dev/null 2>&1; then
-        /usr/bin/wmt_loader >/dev/null 2>&1 &
-      fi
-      if [ -x /usr/bin/wmt_launcher ] && ! pidof wmt_launcher >/dev/null 2>&1; then
-        /usr/bin/wmt_launcher -p /lib/firmware >/dev/null 2>&1 &
-      fi
+    # wmt_loader sets up the chip once per boot and creates $WMT_DBG.
+    # wmt_launcher must keep running: it gives the kernel the chip firmware.
+    if [ ! -e "$WMT_DBG" ] && [ -x /usr/bin/wmt_loader ]; then
+      /usr/bin/wmt_loader >/dev/null 2>&1 &
       w=0
-      while [ "$w" -lt 20 ] && [ ! -e /proc/driver/wmt_dbg ]; do
+      while [ "$w" -lt 20 ] && [ ! -e "$WMT_DBG" ]; do
         usleep 250000 2>/dev/null || sleep 1
         w=$((w + 1))
       done
     fi
+    if [ -x /usr/bin/wmt_launcher ] && ! pidof wmt_launcher >/dev/null 2>&1; then
+      /usr/bin/wmt_launcher -p /lib/firmware >/dev/null 2>&1 &
+      sleep 1
+    fi
 
-    # Only run WMT power-on when interface is not already up
-    if ! iface_is_up && [ -e /proc/driver/wmt_dbg ] && [ -e /dev/wmtWifi ]; then
-      echo "0xDB9DB9" > /proc/driver/wmt_dbg 2>/dev/null || true
-      echo "7 9 0" > /proc/driver/wmt_dbg 2>/dev/null || true
-      sleep 1
-      echo "0xDB9DB9" > /proc/driver/wmt_dbg 2>/dev/null || true
-      echo "7 9 1" > /proc/driver/wmt_dbg 2>/dev/null || true
-      echo 1 > /dev/wmtWifi 2>/dev/null || true
-      sleep 1
+    # No "7 9 0" here: wmt_launcher starts the chip itself, and a power-off now
+    # would cancel that. "7 9 1" waits until the chip is on.
+    if [ -e "$STUCK_FILE" ]; then
+      wmt_recover "$MTK_DIR" || true
+    elif ! iface_is_up; then
+      wmt_wifi_start || wmt_recover "$MTK_DIR" || true
     fi
   elif [ -n "$WIFI_DIR" ]; then
     insmod_if_missing "$WIFI_DIR" sdio_wifi_pwr
@@ -187,17 +255,7 @@ wifi_bringup_radio() {
     done
   fi
 
-  # Wait up to 6s for wireless interface to appear
-  i=0
-  while [ "$i" -lt 12 ]; do
-    if [ -d "/sys/class/net/$IFACE" ]; then
-      break
-    fi
-    usleep 500000 2>/dev/null || sleep 1
-    i=$((i + 1))
-  done
-
-  if [ ! -d "/sys/class/net/$IFACE" ]; then
+  if ! wlan_appears 12; then
     echo "wireless interface $IFACE not available" >&2
     return 1
   fi
@@ -308,7 +366,26 @@ dhcp_lease() {
   return 0
 }
 
+# A crashed chip sees no networks at all. Power off; if the driver is stuck,
+# the next bring-up reloads it, so one retry is worth it.
+chip_crashed() {
+  wifi_power_off
+  [ -e "$STUCK_FILE" ]
+}
+
 wifi_power_on() {
+  if wifi_try_on "$@"; then
+    return 0
+  fi
+  if [ -z "$seen" ] && chip_crashed; then
+    wifi_try_on "$@"
+    return $?
+  fi
+  return 1
+}
+
+wifi_try_on() {
+  seen=""
   target_ssid="${1:-}"
   wifi_bringup_radio || return 1
 
@@ -373,34 +450,52 @@ wifi_saved() {
   } | awk '!seen[$0]++ && length($0) > 0'
 }
 
+# Format: SSID<TAB>SIGNAL_DBM<TAB>FLAGS (deduplicated by strongest signal)
+scan_results() {
+  wpa_cli -i "$IFACE" scan >/dev/null 2>&1 || true
+  sleep 3
+  wpa_cli -i "$IFACE" scan_results 2>/dev/null | awk -F'\t' '
+    NR > 1 && length($5) > 0 {
+      ssid = $5
+      sig = $3 + 0
+      flags = $4
+      if (!(ssid in best) || sig > best[ssid]) {
+        best[ssid] = sig
+        sec[ssid] = (flags ~ /WPA|WEP|RSN/) ? "1" : "0"
+      }
+    }
+    END {
+      for (s in best) {
+        printf "%d\t%s\t%s\n", best[s], s, sec[s]
+      }
+    }
+  ' | sort -rn | awk -F'\t' '{ printf "%s\t%s\t%s\n", $2, $1, $3 }'
+}
+
 wifi_scan() {
   was_up=0
   if iface_is_up && command -v wpa_cli >/dev/null 2>&1 && wpa_cli -i "$IFACE" ping >/dev/null 2>&1; then
     was_up=1
   else
-    wifi_bringup_radio || exit 1
+    if ! wifi_bringup_radio; then
+      wifi_power_off
+      exit 1
+    fi
   fi
 
   if command -v wpa_cli >/dev/null 2>&1; then
-    wpa_cli -i "$IFACE" scan >/dev/null 2>&1 || true
-    sleep 3
-    # Format: SSID<TAB>SIGNAL_DBM<TAB>FLAGS (deduplicated by strongest signal)
-    wpa_cli -i "$IFACE" scan_results 2>/dev/null | awk -F'\t' '
-      NR > 1 && length($5) > 0 {
-        ssid = $5
-        sig = $3 + 0
-        flags = $4
-        if (!(ssid in best) || sig > best[ssid]) {
-          best[ssid] = sig
-          sec[ssid] = (flags ~ /WPA|WEP|RSN/) ? "1" : "0"
-        }
-      }
-      END {
-        for (s in best) {
-          printf "%d\t%s\t%s\n", best[s], s, sec[s]
-        }
-      }
-    ' | sort -rn | awk -F'\t' '{ printf "%s\t%s\t%s\n", $2, $1, $3 }'
+    found="$(scan_results)"
+    if [ -z "$found" ] && chip_crashed; then
+      was_up=0
+      if ! wifi_bringup_radio; then
+        wifi_power_off
+        exit 1
+      fi
+      found="$(scan_results)"
+    elif [ -z "$found" ]; then
+      exit 0
+    fi
+    printf '%s\n' "$found"
   fi
 
   if [ "$was_up" -eq 0 ]; then
@@ -486,11 +581,40 @@ wifi_connect() {
   exit 0
 }
 
+# Stop a running on/scan/connect, then power off. Used before sleep, when a
+# sync may still hold the radio.
+wifi_force_off() {
+  pid="$(cat "$BUSY_PID_FILE" 2>/dev/null || true)"
+  if [ -n "$pid" ] && grep -q wifi-ctl "/proc/$pid/cmdline" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    # A chip command in progress must finish first.
+    waited=0
+    while [ -d "/proc/$pid" ] && [ "$waited" -lt 20 ]; do
+      usleep 500000 2>/dev/null || sleep 1
+      waited=$((waited + 1))
+    done
+  fi
+  rm -f "$BUSY_PID_FILE"
+  wifi_power_off
+}
+
+case "$ACTION" in
+  on|scan|connect)
+    echo $$ > "$BUSY_PID_FILE" 2>/dev/null || true
+    trap 'rm -f "$BUSY_PID_FILE"' EXIT
+    ;;
+esac
+
 case "$ACTION" in
   on)
-    wifi_power_on || exit 1
+    # The caller treats a failure as "off", so never leave the radio on.
+    if ! wifi_power_on; then
+      wifi_power_off
+      exit 1
+    fi
     exit 0
     ;;
+  force-off) wifi_force_off ;;
   off)
     wifi_power_off
     exit 0
@@ -506,7 +630,7 @@ case "$ACTION" in
     fi
     ;;
   *)
-    echo "Usage: $0 {on|off|status|scan|saved|connect <ssid> [password]}" >&2
+    echo "Usage: $0 {on|off|force-off|status|scan|saved|connect <ssid> [password]}" >&2
     exit 2
     ;;
 esac

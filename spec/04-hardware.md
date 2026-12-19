@@ -83,6 +83,14 @@ for `mxcfb`, `sunxi`, and `mtk/hwtcon`):
   Kobo Wi-Fi module using Kobo's standard power hooks (`ntx_io` / `wifi_off`
   power rail) so idle standby battery life matches or exceeds stock firmware
   (weeks per charge).
+- **Radio off before sleep:** `ruelle-shell` asks `ruelled` for `RadioOff` before
+  every suspend, also while a sync or connect runs. The kernel refuses to
+  suspend, or wakes at once, with the MediaTek Wi-Fi on.
+- **MediaTek chip crash (`wlan_drv_gen4m`):** After a firmware crash the driver
+  removes `wlan0` but answers "WIFI is already power on!" to every start. Power
+  cycles do not help. `wifi-ctl.sh` waits for the chip's memory dump to end
+  (about 30 s; a reload during the dump can hang the Kobo), then reloads only
+  `wlan_drv_gen4m`. The kernel log goes to `logs/wifi-fault.log`.
 
 ## 5. USB Mass Storage & Safe Revert
 
@@ -90,6 +98,15 @@ for `mxcfb`, `sunxi`, and `mtk/hwtcon`):
   "Connect to computer", `ruelled` closes all handles on `/mnt/onboard`,
   unmounts `/mnt/onboard`, binds the stock USB mass storage gadget (`g_file_storage`
   / ConfigFS), and remounts + re-indexes `/mnt/onboard/Books/` on disconnect.
+- **Return to Nickel:** udev scripts block on `/tmp/nickel-hardware-status` while
+  Nickel is not running. The boot shim empties that fifo before it starts Nickel,
+  or Nickel shows "connected to computer" for a cable removed long ago.
+- **Start counter:** The stock `rcS` runs `pickel should-factory-reset`, which
+  counts starts in sector 0 of `/dev/mmcblk0` (bytes 307-311). Nickel sets the
+  count back. After 5 starts without that, the next start shows a warning
+  triangle and a button that erases the Kobo. `boot-count.sh reset` sets the
+  count back once the shell has run for 20 s. A start that fails still counts, so
+  the stock recovery keeps working.
 - **Reversible install & emergency escape:**
   - Installed via standard `/mnt/onboard/.kobo/KoboRoot.tgz`.
   - All Ruelle binaries and state live under `/mnt/onboard/.adds/ruelle/`. On the

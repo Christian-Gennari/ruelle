@@ -52,6 +52,13 @@ pub fn handle_request<R: RadioGate>(
                 update: None,
             }
         }
+        DaemonRequest::RadioOff => {
+            client.request_cancel();
+            match radio.force_off_handle()() {
+                Ok(()) => ok_response("Wi-Fi is off"),
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
         DaemonRequest::CancelSync => {
             client.request_cancel();
             ok_response("Cancelling sync…")
@@ -282,7 +289,7 @@ pub fn serve_one<R: RadioGate>(
 }
 
 /// Run the daemon IPC accept loop with a serialized worker for radio/store
-/// operations so `CancelSync` and `Status` (live download progress) answer
+/// operations so `CancelSync`, `RadioOff` and `Status` (live download progress) answer
 /// immediately while a large sync is running (#82).
 pub fn serve_loop<R: RadioGate + Send + 'static>(
     listener: UnixListener,
@@ -293,6 +300,7 @@ pub fn serve_loop<R: RadioGate + Send + 'static>(
 ) {
     let (tx, rx) = mpsc::channel::<(DaemonRequest, UnixStream)>();
     let worker_client = Arc::clone(&client);
+    let force_off = radio.force_off_handle();
     thread::spawn(move || {
         while let Ok((req, mut stream)) = rx.recv() {
             let resp = handle_request(req, &worker_client, &mut radio, &mut store, &paths);
@@ -326,6 +334,14 @@ pub fn serve_loop<R: RadioGate + Send + 'static>(
             Ok(DaemonRequest::CancelSync) => {
                 client.request_cancel();
                 let _ = write_response(&mut stream, &ok_response("Cancelling sync…"));
+            }
+            Ok(DaemonRequest::RadioOff) => {
+                client.request_cancel();
+                let resp = match force_off() {
+                    Ok(()) => ok_response("Wi-Fi is off"),
+                    Err(message) => DaemonResponse::Error { message },
+                };
+                let _ = write_response(&mut stream, &resp);
             }
             Ok(DaemonRequest::Status) => {
                 let progress = client.current_progress();

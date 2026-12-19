@@ -415,6 +415,8 @@ pub enum DaemonRequest {
         reason: SyncReason,
     },
     CancelSync,
+    /// Stop all network work and power Wi-Fi off now (before sleep).
+    RadioOff,
     DownloadBook {
         book_id: String,
     },

@@ -2,6 +2,8 @@
 //! real Kobo devices — captures `/dev/fb0` straight to PNG and injects touch,
 //! swipe, long-press, and hardware key events via `/dev/uinput`.
 
+mod dhcp;
+
 use ruelle_platform::kobo::detect::detect;
 use ruelle_platform::kobo::epdc::{FbFixScreeninfo, FbVarScreeninfo, PixelFormat};
 use ruelle_platform::kobo::input::{
@@ -458,8 +460,15 @@ fn main() -> Result<(), String> {
             ];
             emit_uinput_events(&evs, 40)
         }
+        "dhcp-serve" => {
+            let usage = "usage: dhcp-serve <interface> <own-ip> <client-ip>";
+            let iface = args.get(2).ok_or(usage)?;
+            let server = args.get(3).and_then(|s| s.parse().ok()).ok_or(usage)?;
+            let client = args.get(4).and_then(|s| s.parse().ok()).ok_or(usage)?;
+            dhcp::serve(iface, server, client)
+        }
         _ => {
-            println!("ruelle-hil-tool — subcommands: info | screenshot <out.png> | tap <x> <y> | long-press <x> <y> [ms] | swipe <x1> <y1> <x2> <y2> | key <name>");
+            println!("ruelle-hil-tool — subcommands: info | screenshot <out.png> | tap <x> <y> | long-press <x> <y> [ms] | swipe <x1> <y1> <x2> <y2> | key <name> | dhcp-serve <interface> <own-ip> <client-ip>");
             Ok(())
         }
     }

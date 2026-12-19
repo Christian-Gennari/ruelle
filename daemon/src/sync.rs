@@ -99,11 +99,19 @@ impl DiskSpace for StatvfsDiskSpace {
     }
 }
 
+pub type ForceOff = Box<dyn Fn() -> std::result::Result<(), String> + Send>;
+
 /// Abstracts Kobo Wi-Fi power-on / power-off so every sync window is strictly
 /// bounded and testable.
 pub trait RadioGate {
     fn power_on(&mut self) -> std::result::Result<(), String>;
     fn power_off(&mut self) -> std::result::Result<(), String>;
+
+    /// A handle that stops the radio at once, also while another thread uses
+    /// this gate. Needed before sleep.
+    fn force_off_handle(&self) -> ForceOff {
+        Box::new(|| Ok(()))
+    }
 
     fn saved_networks(&self) -> std::result::Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
         Ok(Vec::new())

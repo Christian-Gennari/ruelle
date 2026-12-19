@@ -78,9 +78,8 @@ to the stock software except the crash guard needs a working Ruelle screen. See
    `Christian-Gennari/Nostos#1865`).
 
 See [kobo/os-pkg/README.md](kobo/os-pkg/README.md) for revert & uninstall details
-and [kobo/dev-agent/README.md](kobo/dev-agent/README.md) for live SSH / screenshot
-hardware-in-the-loop (HIL) development (`make dev-agent-pkg`, `make kobo-deploy`,
-`make kobo-shot`).
+and [scripts/kobo/README.md](scripts/kobo/README.md) for development on a real
+Kobo over SSH (`make kobo-deploy`, `make kobo-logs`, `make kobo-shot`).
 
 ## Development & verification gate
 

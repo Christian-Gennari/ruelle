@@ -1,7 +1,7 @@
 //! Kobo Wi-Fi radio gating: guarantees the wireless chipset is powered down
 //! at boot and torn down immediately after every sync/pairing session.
 
-use crate::sync::RadioGate;
+use crate::sync::{ForceOff, RadioGate};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -109,6 +109,11 @@ impl RadioGate for KoboWifiGate {
         self.active = false;
         self.power_off_count += 1;
         res
+    }
+
+    fn force_off_handle(&self) -> ForceOff {
+        let gate = Self::new(&self.script_path);
+        Box::new(move || gate.invoke("force-off"))
     }
 
     fn saved_networks(&self) -> Result<Vec<ruelle_protocol::WifiNetworkDto>, String> {
@@ -240,5 +245,30 @@ mod tests {
         let err = gate.power_on().unwrap_err();
         assert!(err.contains("no dhcp lease"));
         assert!(!gate.is_active());
+    }
+
+    #[test]
+    fn force_off_works_while_the_gate_is_in_use() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("wifi.log");
+        let script = dir.path().join("wifi-ctl.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = on ] && sleep 2\necho \"$1\" >> \"{}\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut gate = KoboWifiGate::new(&script);
+        let force_off = gate.force_off_handle();
+        let worker = std::thread::spawn(move || {
+            gate.power_on().unwrap();
+            gate
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        force_off().unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "force-off\n");
+        drop(worker.join().unwrap());
     }
 }

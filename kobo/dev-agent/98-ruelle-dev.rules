@@ -1,2 +1,5 @@
-# Non-destructive Ruelle Dev Agent trigger. Safe to delete at any time.
-KERNEL=="mmcblk0p3|mmcblk0p12", ACTION=="add", RUN+="/bin/sh /mnt/onboard/.ruelle-dev/start-dev-agent.sh"
+# Ruelle dev agent trigger. Safe to delete at any time.
+# loop0 appears after /mnt/onboard is mounted; the partition rule covers
+# firmware that does not create loop0. boot.sh returns at once and ignores a
+# second trigger.
+KERNEL=="loop0|mmcblk0p3|mmcblk0p12", ACTION=="add", RUN+="/bin/sh /usr/local/ruelle-dev/boot.sh"
