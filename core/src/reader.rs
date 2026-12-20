@@ -975,7 +975,13 @@ impl BookDocument {
         let chars: Vec<char> = text.chars().collect();
         let start = start_char.min(chars.len());
         let end = end_char.clamp(start, chars.len());
-        let selected: String = chars[start..end].iter().collect();
+        // Soft hyphens and zero-width spaces are invisible break hints, not
+        // part of the stored words the reader selected.
+        let selected: String = chars[start..end]
+            .iter()
+            .copied()
+            .filter(|&c| c != '\u{00ad}' && c != '\u{200b}')
+            .collect();
         let before_start = start.saturating_sub(64);
         let after_end = (end + 64).min(chars.len());
         let context_before: String = chars[before_start..start].iter().collect();
