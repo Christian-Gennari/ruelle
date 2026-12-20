@@ -2189,8 +2189,17 @@ impl Shell {
                 let chapter_idx = book.active_page().map(|p| p.chapter_index).unwrap_or(0);
                 if let Some(existing_idx) = self.state.highlights.iter().position(|h| {
                     h.book_id == book.id
-                        && h.chapter_index == chapter_idx
-                        && h.paragraph_index == para_idx
+                        && matches!(
+                            h.place,
+                            ruelle_core::HighlightPlace::Text {
+                                chapter_index,
+                                start_paragraph,
+                                end_paragraph,
+                                ..
+                            } if chapter_index == chapter_idx
+                                && start_paragraph == para_idx
+                                && end_paragraph == para_idx
+                        )
                         && h.start_char.is_none()
                         && h.end_char.is_none()
                 }) {
@@ -2732,11 +2741,15 @@ impl Shell {
             Action::SelectWholeParagraph => {
                 if self.word_select_editing_active {
                     if let Some(idx) = self.state.active_highlight_index {
-                        if let Some((ch, para)) = self
-                            .state
-                            .highlights
-                            .get(idx)
-                            .map(|h| (h.chapter_index, h.paragraph_index))
+                        if let Some((ch, para)) =
+                            self.state.highlights.get(idx).map(|h| match h.place {
+                                ruelle_core::HighlightPlace::Text {
+                                    chapter_index,
+                                    start_paragraph,
+                                    ..
+                                } => (chapter_index, start_paragraph),
+                                _ => (h.chapter_index, h.paragraph_index),
+                            })
                         {
                             self.state.update_active_highlight_span((ch, para), None);
                         }
@@ -3001,6 +3014,15 @@ mod tests {
         let idx = shell.state.active_highlight_index.expect("highlighted");
         shell.state.highlights[idx].start_char = Some(0);
         shell.state.highlights[idx].end_char = Some(12);
+        let hl_ch = shell.state.highlights[idx].chapter_index;
+        let hl_p = shell.state.highlights[idx].paragraph_index;
+        shell.state.highlights[idx].place = ruelle_core::HighlightPlace::Text {
+            chapter_index: hl_ch,
+            start_paragraph: hl_p,
+            start_char: 0,
+            end_paragraph: hl_p,
+            end_char: 12,
+        };
         shell.apply_action(Action::CloseAnnotationSheet, &mut display);
         let own = shell
             .paragraph_zones

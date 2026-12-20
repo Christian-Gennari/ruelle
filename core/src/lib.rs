@@ -26,7 +26,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use store::{
-    NewAnnotation, RuelleStore, StoredAnnotation, StoredBook, StoredProgress, StoredTopic,
+    NewAnnotation, RuelleStore, StoredAnnotation, StoredBook, StoredHighlightRow, StoredProgress,
+    StoredTopic,
 };
 use uuid::Uuid;
 
@@ -1097,6 +1098,49 @@ fn sync_reading_status_from_progress(book: &mut Book) {
     }
 }
 
+/// Where a highlight resolved inside its loaded book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightPlace {
+    /// A text range in one chapter. Character offsets are [start, end) in
+    /// `Chapter::paragraphs[paragraph]`.
+    Text {
+        chapter_index: usize,
+        start_paragraph: usize,
+        start_char: usize,
+        end_paragraph: usize,
+        end_char: usize,
+    },
+    /// A PDF page anchor with no text mark (page note, bookmark, or unmatched
+    /// quote). Opening it goes to this 1-based source page.
+    PdfPage { page: usize },
+    /// Unmatched text whose CFI names a chapter. Opening it goes to the
+    /// chapter start and no mark is drawn.
+    Chapter {
+        chapter_index: usize,
+        paragraph: Option<usize>,
+    },
+    /// No usable place in this book: never draw a mark or move the reader.
+    NotFound,
+}
+
+impl HighlightPlace {
+    /// Legacy single-paragraph span when this is a one-paragraph text range.
+    pub fn single_paragraph_span(self) -> Option<Option<(usize, usize)>> {
+        match self {
+            Self::Text {
+                start_paragraph,
+                start_char,
+                end_paragraph,
+                end_char,
+                ..
+            } if start_paragraph == end_paragraph => {
+                Some((start_char < end_char).then_some((start_char, end_char)))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Highlight {
     pub id: String,
@@ -1105,10 +1149,17 @@ pub struct Highlight {
     /// paragraph numbers repeat in every chapter.
     pub chapter_index: usize,
     pub paragraph_index: usize,
+    /// Last paragraph in the same chapter covered by a multi-paragraph range.
+    pub end_paragraph_index: usize,
     /// Optional sub-paragraph character span `[start_char..end_char)` inside
     /// `chapter.paragraphs[paragraph_index]`. `None` highlights the whole paragraph.
+    /// For multi-paragraph highlights this holds the char offsets in the first
+    /// and last paragraph; `place` is the source of truth.
     pub start_char: Option<usize>,
     pub end_char: Option<usize>,
+    /// Resolved place (single or multi paragraph text, PDF page, chapter hint,
+    /// or not found). Set only when the book loads; never persisted.
+    pub place: HighlightPlace,
     pub selected_text: String,
     pub note: String,
     pub colour: HighlightColour,
@@ -1119,6 +1170,108 @@ pub struct Highlight {
     pub context_after: Option<String>,
     pub topic_ids: Vec<String>,
     pub synced: bool,
+}
+
+impl Highlight {
+    /// Span to draw in one paragraph of `chapter`: `None` outside the covered
+    /// range, `Some(None)` for a whole paragraph, `Some(Some((start, end)))`
+    /// for a partial paragraph. Unresolved and PDF-page marks draw nothing.
+    pub fn mark_span_in(&self, chapter: usize, paragraph: usize) -> Option<Option<(usize, usize)>> {
+        let HighlightPlace::Text {
+            chapter_index,
+            start_paragraph,
+            start_char,
+            end_paragraph,
+            end_char,
+        } = self.place
+        else {
+            return None;
+        };
+        if chapter_index != chapter || paragraph < start_paragraph || paragraph > end_paragraph {
+            return None;
+        }
+        if start_paragraph == end_paragraph {
+            if start_char >= end_char {
+                return None;
+            }
+            if self.start_char.is_none() && self.end_char.is_none() {
+                return Some(None);
+            }
+            return Some(Some((start_char, end_char)));
+        }
+        if paragraph == start_paragraph {
+            if start_char == 0 {
+                Some(None)
+            } else {
+                Some(Some((start_char, usize::MAX)))
+            }
+        } else if paragraph == end_paragraph {
+            Some((end_char > 0).then_some((0, end_char)))
+        } else {
+            Some(None)
+        }
+    }
+
+    fn set_place(&mut self, place: HighlightPlace, doc: Option<&BookDocument>) {
+        self.place = place;
+        match place {
+            HighlightPlace::Text {
+                chapter_index,
+                start_paragraph,
+                start_char,
+                end_paragraph,
+                end_char,
+            } => {
+                self.chapter_index = chapter_index;
+                self.paragraph_index = start_paragraph;
+                self.end_paragraph_index = end_paragraph;
+                if start_paragraph == end_paragraph {
+                    let len = doc
+                        .and_then(|d| d.chapters.get(chapter_index))
+                        .and_then(|c| c.paragraphs.get(start_paragraph))
+                        .map(|p| p.chars().count())
+                        .unwrap_or(end_char);
+                    if start_char == 0 && end_char >= len {
+                        self.start_char = None;
+                        self.end_char = None;
+                    } else {
+                        self.start_char = Some(start_char);
+                        self.end_char = Some(end_char);
+                    }
+                } else {
+                    self.start_char = Some(start_char);
+                    self.end_char = Some(end_char);
+                }
+            }
+            HighlightPlace::PdfPage { page } => {
+                let (chapter, paragraphs) = doc
+                    .map(|d| pdf_page_hint(d, page))
+                    .unwrap_or((None, Vec::new()));
+                self.chapter_index = chapter.unwrap_or(0);
+                self.paragraph_index = paragraphs.first().copied().unwrap_or(0);
+                self.end_paragraph_index = self.paragraph_index;
+                self.start_char = None;
+                self.end_char = None;
+            }
+            HighlightPlace::Chapter {
+                chapter_index,
+                paragraph,
+            } => {
+                self.chapter_index = chapter_index;
+                self.paragraph_index = paragraph.unwrap_or(0);
+                self.end_paragraph_index = self.paragraph_index;
+                self.start_char = None;
+                self.end_char = None;
+            }
+            HighlightPlace::NotFound => {
+                self.chapter_index = 0;
+                self.paragraph_index = 0;
+                self.end_paragraph_index = 0;
+                self.start_char = None;
+                self.end_char = None;
+            }
+        }
+    }
 }
 
 /// `sync_kv` key holding the remembered edition choice per work (JSON map).
@@ -1319,44 +1472,8 @@ impl AppState {
         let highlights: Vec<Highlight> = stored_anns
             .into_iter()
             .map(|a| {
-                let selected = a.selected_text.unwrap_or_default();
                 let book = book_index.get(a.book_id.as_str()).copied();
-                let (chapter_idx, para_idx) = resolve_highlight_position_full(
-                    book,
-                    a.cfi_range.as_deref(),
-                    a.source_anchor_kind,
-                    a.source_anchor_value.as_deref(),
-                    &selected,
-                    a.context_before.as_deref(),
-                    a.context_after.as_deref(),
-                );
-                let (start_char, end_char) = resolve_highlight_span_full(
-                    book,
-                    chapter_idx,
-                    para_idx,
-                    a.cfi_range.as_deref(),
-                    &selected,
-                    a.context_before.as_deref(),
-                    a.context_after.as_deref(),
-                );
-                Highlight {
-                    id: a.note_id,
-                    book_id: a.book_id,
-                    chapter_index: chapter_idx,
-                    paragraph_index: para_idx,
-                    start_char,
-                    end_char,
-                    selected_text: selected,
-                    note: a.content,
-                    colour: a.highlight_colour,
-                    cfi_range: a.cfi_range,
-                    source_anchor_kind: a.source_anchor_kind,
-                    source_anchor_value: a.source_anchor_value,
-                    context_before: a.context_before,
-                    context_after: a.context_after,
-                    topic_ids: a.topic_ids,
-                    synced: !a.dirty,
-                }
+                highlight_from_stored(a, book)
             })
             .collect();
         let (book_highlight_counts, topic_highlight_counts) = count_highlights(&highlights);
@@ -1819,13 +1936,23 @@ impl AppState {
                     dirty,
                 })
                 .expect("seed annotation");
+            let place_start = start_char.unwrap_or(0);
+            let place_end = end_char.unwrap_or_else(|| quote.chars().count());
             highlights.push(Highlight {
                 id: id.into(),
                 book_id: book_id.into(),
                 chapter_index: 0,
                 paragraph_index: para,
+                end_paragraph_index: para,
                 start_char,
                 end_char,
+                place: HighlightPlace::Text {
+                    chapter_index: 0,
+                    start_paragraph: para,
+                    start_char: place_start,
+                    end_paragraph: para,
+                    end_char: place_end,
+                },
                 selected_text: quote.into(),
                 note: note.into(),
                 colour,
@@ -2239,44 +2366,8 @@ impl AppState {
         self.highlights = stored_anns
             .into_iter()
             .map(|a| {
-                let selected = a.selected_text.unwrap_or_default();
                 let book = book_index.get(a.book_id.as_str()).copied();
-                let (chapter_idx, para_idx) = resolve_highlight_position_full(
-                    book,
-                    a.cfi_range.as_deref(),
-                    a.source_anchor_kind,
-                    a.source_anchor_value.as_deref(),
-                    &selected,
-                    a.context_before.as_deref(),
-                    a.context_after.as_deref(),
-                );
-                let (start_char, end_char) = resolve_highlight_span_full(
-                    book,
-                    chapter_idx,
-                    para_idx,
-                    a.cfi_range.as_deref(),
-                    &selected,
-                    a.context_before.as_deref(),
-                    a.context_after.as_deref(),
-                );
-                Highlight {
-                    id: a.note_id,
-                    book_id: a.book_id,
-                    chapter_index: chapter_idx,
-                    paragraph_index: para_idx,
-                    start_char,
-                    end_char,
-                    selected_text: selected,
-                    note: a.content,
-                    colour: a.highlight_colour,
-                    cfi_range: a.cfi_range,
-                    source_anchor_kind: a.source_anchor_kind,
-                    source_anchor_value: a.source_anchor_value,
-                    context_before: a.context_before,
-                    context_after: a.context_after,
-                    topic_ids: a.topic_ids,
-                    synced: !a.dirty,
-                }
+                highlight_from_stored(a, book)
             })
             .collect();
 
@@ -2362,7 +2453,12 @@ impl AppState {
             return false;
         };
         self.ensure_book_loaded(book_idx);
-        if self.books[book_idx].is_pdf() && self.books[book_idx].pdf.is_some() {
+        let page_only = hl.selected_text.trim().is_empty()
+            && matches!(
+                hl.place,
+                HighlightPlace::PdfPage { .. } | HighlightPlace::NotFound
+            );
+        if self.books[book_idx].is_pdf() && self.books[book_idx].pdf.is_some() && !page_only {
             if !self.books[book_idx].pdf_has_text() {
                 return false;
             }
@@ -2373,8 +2469,8 @@ impl AppState {
             self.active_book_index = book_idx;
             {
                 let book = &mut self.books[book_idx];
-                // Opening a highlight shows Text for this visit only; the kept
-                // Page/Text choice in `pdf_view_modes` stays untouched.
+                // Opening a text highlight shows Text for this visit only; the
+                // kept Page/Text choice in `pdf_view_modes` stays untouched.
                 book.pdf_view_mode = PdfViewMode::Text;
                 book.pdf_part = 0;
                 book.total_pages = book.pages.len().max(1);
@@ -2397,47 +2493,110 @@ impl AppState {
     }
 
     fn jump_to_highlight_now(&mut self, highlight_idx: usize) -> bool {
-        let Some(hl) = self.highlights.get(highlight_idx).cloned() else {
+        let Some(book_id) = self
+            .highlights
+            .get(highlight_idx)
+            .map(|h| h.book_id.clone())
+        else {
             return false;
         };
-        let Some(book_idx) = self.books.iter().position(|b| b.id == hl.book_id) else {
+        let Some(book_idx) = self.books.iter().position(|b| b.id == book_id) else {
             return false;
         };
         let same_book = self.screen == Screen::Reader && self.active_book_index == book_idx;
         self.ensure_book_loaded(book_idx);
         self.active_book_index = book_idx;
+        let Some(hl) = self.highlights.get(highlight_idx).cloned() else {
+            return false;
+        };
+        let place = hl.place;
         if let Some(book) = self.books.get_mut(book_idx) {
-            if book.is_pdf() && book.pdf.is_some() {
-                book.pdf_view_mode = PdfViewMode::Text;
-                book.pdf_part = 0;
-                book.total_pages = book.pages.len().max(1);
-            }
-            let (start, end) = (
-                hl.start_char.unwrap_or(0),
-                hl.end_char.unwrap_or(usize::MAX),
-            );
-            // A long paragraph covers several pages; only some show the words.
-            let shows_words = |p: &RenderedPage| {
-                p.chapter_index == hl.chapter_index
-                    && p.paragraphs.iter().any(|pp| {
-                        pp.paragraph_index == hl.paragraph_index
-                            && pp.start_char < end
-                            && pp.start_char + pp.text.chars().count() > start
-                    })
-            };
-            let from = book.current_page;
-            let page = if same_book && book.pages.get(from).is_some_and(shows_words) {
-                Some(from)
-            } else {
-                book.pages.iter().position(shows_words)
-            };
-            if let Some(page_idx) = page {
-                if same_book && page_idx.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
-                    book.jump_back_page = Some(from);
-                    self.jump_back_turns = 0;
+            match place {
+                HighlightPlace::Text {
+                    chapter_index,
+                    start_paragraph,
+                    start_char,
+                    end_paragraph,
+                    end_char,
+                } => {
+                    if book.is_pdf() && book.pdf.is_some() {
+                        book.pdf_view_mode = PdfViewMode::Text;
+                        book.pdf_part = 0;
+                        book.total_pages = book.pages.len().max(1);
+                    }
+                    // A long passage covers several pages; only some show its words.
+                    let shows_words = |p: &RenderedPage| {
+                        p.chapter_index == chapter_index
+                            && p.paragraphs.iter().any(|pp| {
+                                let para = pp.paragraph_index;
+                                if para < start_paragraph || para > end_paragraph {
+                                    return false;
+                                }
+                                let start = if para == start_paragraph {
+                                    start_char
+                                } else {
+                                    0
+                                };
+                                let end = if para == end_paragraph {
+                                    end_char
+                                } else {
+                                    usize::MAX
+                                };
+                                pp.start_char < end
+                                    && pp.start_char + pp.text.chars().count() > start
+                            })
+                    };
+                    let from = book.current_page;
+                    let page = if same_book && book.pages.get(from).is_some_and(shows_words) {
+                        Some(from)
+                    } else {
+                        book.pages.iter().position(shows_words)
+                    };
+                    if let Some(page_idx) = page {
+                        if same_book && page_idx.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
+                            book.jump_back_page = Some(from);
+                            self.jump_back_turns = 0;
+                        }
+                        book.current_page = page_idx;
+                        book.chapter_title = book.pages[page_idx].chapter_title.clone();
+                    }
                 }
-                book.current_page = page_idx;
-                book.chapter_title = book.pages[page_idx].chapter_title.clone();
+                HighlightPlace::PdfPage { page } => {
+                    if book.is_pdf() && book.pdf.is_some() {
+                        let page_idx = page
+                            .saturating_sub(1)
+                            .min(book.pdf_page_count().saturating_sub(1));
+                        if book.pdf_view_mode == PdfViewMode::Page || !book.pdf_text_loaded {
+                            book.pdf_view_mode = PdfViewMode::Page;
+                            book.pdf_part = 0;
+                            book.total_pages = book.pdf_page_count();
+                            book.current_page = page_idx;
+                            book.chapter_title = format!("Page {}", page_idx + 1);
+                        } else {
+                            book.current_page = book.text_page_for_pdf_page(page_idx);
+                            book.total_pages = book.pages.len().max(1);
+                            if let Some(p) = book.pages.get(book.current_page) {
+                                book.chapter_title = p.chapter_title.clone();
+                            }
+                        }
+                    }
+                }
+                HighlightPlace::Chapter { chapter_index, .. } => {
+                    if let Some(page_idx) = book
+                        .pages
+                        .iter()
+                        .position(|p| p.chapter_index == chapter_index)
+                    {
+                        let from = book.current_page;
+                        if same_book && page_idx.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
+                            book.jump_back_page = Some(from);
+                            self.jump_back_turns = 0;
+                        }
+                        book.current_page = page_idx;
+                        book.chapter_title = book.pages[page_idx].chapter_title.clone();
+                    }
+                }
+                HighlightPlace::NotFound => {}
             }
         }
         self.active_highlight_index = Some(highlight_idx);
@@ -2450,7 +2609,9 @@ impl AppState {
         self.goto_page_open = false;
         self.goto_page_draft.clear();
         self.annotation_sheet_open = true;
-        self.persist_active_progress();
+        if !matches!(place, HighlightPlace::NotFound) {
+            self.persist_active_progress();
+        }
         true
     }
 
@@ -2675,29 +2836,34 @@ impl AppState {
                 }
             }
         }
-        let book = &mut self.books[idx];
+        // Highlights could only be placed once the text exists.
+        self.resolve_book_highlights(idx);
+    }
+
+    fn resolve_book_highlights(&mut self, idx: usize) {
+        let Some(book) = self.books.get(idx) else {
+            return;
+        };
         let book_id = book.id.clone();
-        let loaded_book = self.books.get(idx);
-        // Highlights could only be placed on paragraphs once the text exists.
+        let doc = book.document.clone();
+        let format = book.format;
+        let loaded = (book.loaded || book.file_path.is_none()) && !book.open_failed;
+        let mut resolver = HighlightResolver::new(&doc, format, loaded);
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
-            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_full(
-                loaded_book,
+            let hint = locator_hint(
+                Some(&doc),
+                format == BookFormat::Pdf,
                 hl.cfi_range.as_deref(),
                 hl.source_anchor_kind,
                 hl.source_anchor_value.as_deref(),
+            );
+            let place = resolver.resolve_with_hint(
+                hint,
                 &hl.selected_text,
                 hl.context_before.as_deref(),
                 hl.context_after.as_deref(),
             );
-            (hl.start_char, hl.end_char) = resolve_highlight_span_full(
-                loaded_book,
-                hl.chapter_index,
-                hl.paragraph_index,
-                hl.cfi_range.as_deref(),
-                &hl.selected_text,
-                hl.context_before.as_deref(),
-                hl.context_after.as_deref(),
-            );
+            hl.set_place(place, Some(&doc));
         }
     }
 
@@ -3065,27 +3231,7 @@ impl AppState {
         if idx == self.active_book_index {
             self.persist_open_book();
         }
-        let loaded_book = self.books.get(idx);
-        for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
-            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_full(
-                loaded_book,
-                hl.cfi_range.as_deref(),
-                hl.source_anchor_kind,
-                hl.source_anchor_value.as_deref(),
-                &hl.selected_text,
-                hl.context_before.as_deref(),
-                hl.context_after.as_deref(),
-            );
-            (hl.start_char, hl.end_char) = resolve_highlight_span_full(
-                loaded_book,
-                hl.chapter_index,
-                hl.paragraph_index,
-                hl.cfi_range.as_deref(),
-                &hl.selected_text,
-                hl.context_before.as_deref(),
-                hl.context_after.as_deref(),
-            );
-        }
+        self.resolve_book_highlights(idx);
         if let Some(hi) = self.pending_highlight {
             if self
                 .highlights
@@ -4230,17 +4376,17 @@ impl AppState {
             }
         }
 
-        let (start_char, end_char, anchor) = match span {
+        let (start_char, end_char, anchor, place_start, place_end) = match span {
             Some((s, e)) => {
                 let (s, e) = if s <= e { (s, e) } else { (e, s) };
                 let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
                     b.document
                         .build_anchor(chapter_index, paragraph_index, s, e)
                 });
-                (Some(s), Some(e), anchor)
+                (Some(s), Some(e), anchor, s, e)
             }
             None => {
-                let selected_text = self
+                let para_text = self
                     .books
                     .iter()
                     .find(|b| b.id == book_id)
@@ -4253,15 +4399,12 @@ impl AppState {
                     .filter(|text| !text.is_empty())
                     .cloned()
                     .unwrap_or_else(|| selected_text.clone());
+                let len = para_text.chars().count();
                 let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
-                    b.document.build_anchor(
-                        chapter_index,
-                        paragraph_index,
-                        0,
-                        selected_text.chars().count(),
-                    )
+                    b.document
+                        .build_anchor(chapter_index, paragraph_index, 0, len)
                 });
-                (None, None, anchor)
+                (None, None, anchor, 0, len)
             }
         };
 
@@ -4320,8 +4463,16 @@ impl AppState {
             book_id,
             chapter_index,
             paragraph_index,
+            end_paragraph_index: paragraph_index,
             start_char,
             end_char,
+            place: HighlightPlace::Text {
+                chapter_index,
+                start_paragraph: paragraph_index,
+                start_char: place_start,
+                end_paragraph: paragraph_index,
+                end_char: place_end,
+            },
             selected_text: final_selected,
             note,
             colour,
@@ -4379,8 +4530,16 @@ impl AppState {
         if let Some(hl) = self.highlights.get_mut(idx) {
             hl.chapter_index = chapter_index;
             hl.paragraph_index = paragraph_index;
+            hl.end_paragraph_index = paragraph_index;
             hl.start_char = stored_span.map(|(x, _)| x);
             hl.end_char = stored_span.map(|(_, y)| y);
+            hl.place = HighlightPlace::Text {
+                chapter_index,
+                start_paragraph: paragraph_index,
+                start_char: s,
+                end_paragraph: paragraph_index,
+                end_char: e,
+            };
             hl.selected_text = anchor.selected_text.clone();
             hl.cfi_range = anchor.cfi_range.clone();
             hl.source_anchor_kind = anchor.source_anchor_kind;
@@ -4965,65 +5124,1111 @@ fn page_start_keys(pages: &[RenderedPage]) -> Vec<(usize, usize, usize)> {
     keys
 }
 
-/// `normalize_for_match(p).contains(key)` without allocating when `p` is
-/// plain single-spaced printable ASCII (where normalization is the identity).
-fn paragraph_contains(p: &str, key: &str) -> bool {
-    let bytes = p.as_bytes();
-    let plain = !bytes.is_empty()
-        && bytes[0] != b' '
-        && bytes[bytes.len() - 1] != b' '
-        && bytes.iter().all(|&b| b == b' ' || b.is_ascii_graphic());
-    let single_spaced = plain && !bytes.windows(2).any(|pair| pair == b"  ");
-    if single_spaced {
-        return p.contains(key);
-    }
-    normalize_for_match(p).contains(key)
+/// Minimum folded selection length for a book text search.
+const MIN_MATCH_CHARS: usize = 4;
+
+fn is_match_hyphen(ch: char) -> bool {
+    matches!(ch, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{2043}')
 }
 
-/// Fold the differences between Nostos' stored selection and the text Ruelle
-/// extracts: curly quotes, dashes, soft hyphens and runs of whitespace.
-fn normalize_for_match(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut space = false;
-    for c in s.chars() {
-        if let Some(expanded) = crate::layout::ligature_expansion(c) {
-            out.push_str(expanded);
-            space = false;
+fn is_tight_punct(ch: char) -> bool {
+    matches!(ch, ',' | ';' | ':' | '.' | '!' | '?')
+}
+
+fn fold_match_into(input: &str, out: &mut String, mut map: Option<&mut Vec<u32>>) -> usize {
+    out.clear();
+    if let Some(m) = map.as_deref_mut() {
+        m.clear();
+    }
+    let mut last_was_space = true;
+    let mut skip_space_after_hyphen = false;
+    let mut scratch = String::new();
+    let mut char_index = 0usize;
+    for ch in input.chars() {
+        let ci = char_index;
+        char_index += 1;
+        if skip_space_after_hyphen {
+            if ch.is_whitespace() {
+                continue;
+            }
+            skip_space_after_hyphen = false;
+        }
+        if ch == '\u{00AD}' || ch == '\u{200B}' {
             continue;
         }
-        let c = match c {
-            '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{2032}' => '\'',
-            '\u{201C}' | '\u{201D}' | '\u{201F}' | '\u{2033}' => '"',
-            '\u{2010}'..='\u{2015}' => '-',
-            '\u{00AD}' | '\u{200B}' => continue,
-            c if c.is_whitespace() => ' ',
-            c => c,
-        };
-        if c == ' ' {
-            if !space && !out.is_empty() {
-                out.push(' ');
+        if is_match_hyphen(ch) {
+            skip_space_after_hyphen = true;
+            continue;
+        }
+        scratch.clear();
+        let mut next_space = last_was_space;
+        reader::fold_search_char(ch, &mut scratch, &mut next_space);
+        if scratch.is_empty() {
+            last_was_space = next_space;
+            continue;
+        }
+        if is_tight_punct(ch) && out.ends_with(' ') {
+            out.pop();
+            if let Some(m) = map.as_deref_mut() {
+                m.pop();
             }
-            space = true;
-        } else {
-            out.push(c);
-            space = false;
+        }
+        out.push_str(&scratch);
+        if let Some(m) = map.as_deref_mut() {
+            for _ in 0..scratch.len() {
+                m.push(ci as u32);
+            }
+        }
+        last_was_space = scratch.ends_with(' ');
+    }
+    while out.ends_with(' ') {
+        out.pop();
+        if let Some(m) = map.as_deref_mut() {
+            m.pop();
         }
     }
-    out.trim_end().to_string()
+    char_index
 }
 
-/// The part of a selection used to find it: its first line, without the
-/// quote marks Nostos sometimes wraps around it, cut to a length that still
-/// identifies the passage but stays inside one paragraph.
-fn selection_key(selected_text: &str) -> String {
-    let first = selected_text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let norm = normalize_for_match(first);
-    let norm = norm.trim_matches(|c: char| c == '"' || c == '\'' || c == ' ');
-    norm.chars().take(48).collect()
+fn fold_match_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    fold_match_into(input, &mut out, None);
+    out
+}
+
+fn plain_ascii_plain(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !input.is_ascii() {
+        return false;
+    }
+    if bytes[0] == b' ' || bytes[bytes.len() - 1] == b' ' {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'-' {
+            return false;
+        }
+        if b == b' ' {
+            if i == 0 || bytes[i - 1] == b' ' {
+                return false;
+            }
+            if bytes
+                .get(i + 1)
+                .is_some_and(|&n| matches!(n, b',' | b';' | b':' | b'.' | b'!' | b'?'))
+            {
+                return false;
+            }
+        } else if !(0x21..=0x7e).contains(&b) {
+            return false;
+        }
+    }
+    true
+}
+
+struct FoldedPara {
+    text: String,
+    /// Per folded byte: source char offset. `None` for plain ASCII (folded
+    /// byte offset equals source char offset).
+    map: Option<Vec<u32>>,
+    source_chars: usize,
+}
+
+impl FoldedPara {
+    fn new(src: &str) -> Self {
+        if plain_ascii_plain(src) {
+            return Self {
+                text: src.to_ascii_lowercase(),
+                map: None,
+                source_chars: src.len(),
+            };
+        }
+        let mut text = String::with_capacity(src.len());
+        let mut map = Vec::with_capacity(src.len());
+        let source_chars = fold_match_into(src, &mut text, Some(&mut map));
+        Self {
+            text,
+            map: Some(map),
+            source_chars,
+        }
+    }
+
+    fn source_start(&self, folded_byte: usize) -> Option<usize> {
+        match &self.map {
+            Some(map) => map.get(folded_byte).map(|&v| v as usize),
+            None => (folded_byte < self.source_chars).then_some(folded_byte),
+        }
+    }
+
+    fn source_end(&self, folded_end: usize) -> Option<usize> {
+        let last = folded_end.checked_sub(1)?;
+        match &self.map {
+            Some(map) => map.get(last).map(|&v| v as usize + 1),
+            None => (last < self.source_chars).then_some(last + 1),
+        }
+    }
+}
+
+fn is_wrapper_quote(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\''
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201C}'
+            | '\u{201D}'
+            | '\u{201E}'
+            | '\u{201F}'
+            | '\u{00AB}'
+            | '\u{00BB}'
+            | '\u{2039}'
+            | '\u{203A}'
+    )
+}
+
+fn strip_loose_wrappers(mut s: &str) -> &str {
+    s = s.trim();
+    // One pair of quotes wrapped around the whole selection is a web-reader
+    // artifact; quotes inside it (dialogue) belong to the book text.
+    if let (Some(first), Some(last)) = (s.chars().next(), s.chars().next_back()) {
+        if is_wrapper_quote(first)
+            && is_wrapper_quote(last)
+            && s.len() >= first.len_utf8() + last.len_utf8()
+        {
+            s = s[first.len_utf8()..s.len() - last.len_utf8()].trim();
+        }
+    }
+    loop {
+        let mut changed = false;
+        if let Some(rest) = s.strip_prefix("...") {
+            s = rest.trim_start();
+            changed = true;
+        } else if let Some(rest) = s.strip_prefix('\u{2026}') {
+            s = rest.trim_start();
+            changed = true;
+        }
+        if let Some(rest) = s.strip_suffix("...") {
+            s = rest.trim_end();
+            changed = true;
+        } else if let Some(rest) = s.strip_suffix('\u{2026}') {
+            s = rest.trim_end();
+            changed = true;
+        }
+        if !changed {
+            return s;
+        }
+    }
+}
+
+struct SelectionNeedles {
+    primary: String,
+    alt: Option<String>,
+}
+
+impl SelectionNeedles {
+    fn new(selected: &str) -> Self {
+        let trimmed = selected.trim();
+        let loose_raw = strip_loose_wrappers(selected);
+        let mut primary = fold_match_string(trimmed);
+        let alt = if loose_raw != trimmed {
+            let loose = fold_match_string(loose_raw);
+            if primary.is_empty() {
+                primary = loose;
+                None
+            } else {
+                (!loose.is_empty() && loose != primary).then_some(loose)
+            }
+        } else {
+            None
+        };
+        Self { primary, alt }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.primary.as_str()).chain(self.alt.as_deref())
+    }
+
+    fn max_len(&self) -> usize {
+        self.iter().map(str::len).max().unwrap_or(0)
+    }
+
+    fn any_long_enough(&self, context_active: bool) -> bool {
+        context_active || self.iter().any(|n| n.chars().count() >= MIN_MATCH_CHARS)
+    }
+}
+
+struct ContextNeedle {
+    before: String,
+    after: String,
+}
+
+impl ContextNeedle {
+    fn new(before: Option<&str>, after: Option<&str>) -> Self {
+        Self {
+            before: fold_match_string(before.unwrap_or("").trim()),
+            after: fold_match_string(after.unwrap_or("").trim()),
+        }
+    }
+
+    fn active(&self) -> bool {
+        !self.before.is_empty() || !self.after.is_empty()
+    }
+}
+
+fn context_matches(text: &str, start: usize, end: usize, ctx: &ContextNeedle) -> bool {
+    if !ctx.before.is_empty() && !text[..start].trim_end().ends_with(&ctx.before) {
+        return false;
+    }
+    if !ctx.after.is_empty() && !text[end..].trim_start().starts_with(&ctx.after) {
+        return false;
+    }
+    true
+}
+
+#[derive(Default)]
+struct LocatorHint {
+    chapter: Option<usize>,
+    /// Candidate paragraph indices, most specific last.
+    paragraphs: Vec<usize>,
+    pdf_page: Option<usize>,
+    exact_span: Option<(usize, usize)>,
+}
+
+fn push_cfi_step_hint(token: &str, out: &mut Vec<usize>) {
+    let digits: String = token.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if let Ok(step) = digits.parse::<usize>() {
+        if step >= 2 && step.is_multiple_of(2) {
+            let para = step / 2 - 1;
+            if !out.contains(&para) {
+                out.push(para);
+            }
+        }
+    }
+}
+
+fn cfi_paragraph_hints(cfi: &str) -> Vec<usize> {
+    let Some(after) = cfi.split('!').nth(1) else {
+        return Vec::new();
+    };
+    let mut hints = Vec::new();
+    let first = after.split(',').next().unwrap_or("");
+    let mut base_seen = false;
+    for tok in first.split('/') {
+        if tok.is_empty() {
+            continue;
+        }
+        if !base_seen {
+            let digits: String = tok.chars().take_while(|c| c.is_ascii_digit()).collect();
+            base_seen = true;
+            if digits == "4" {
+                continue;
+            }
+        }
+        if tok.contains(':') {
+            continue;
+        }
+        push_cfi_step_hint(tok, &mut hints);
+    }
+    if hints.is_empty() {
+        for seg in after.split(',').skip(1) {
+            let mut any = false;
+            for tok in seg.split('/') {
+                if tok.is_empty() {
+                    continue;
+                }
+                if tok.contains(':') {
+                    break;
+                }
+                push_cfi_step_hint(tok, &mut hints);
+                any = true;
+            }
+            if any && !hints.is_empty() {
+                break;
+            }
+        }
+    }
+    hints
+}
+
+fn koreader_doc_fragment(loc: &str) -> Option<usize> {
+    let start = loc.find("DocFragment[")? + "DocFragment[".len();
+    let digits: String = loc[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<usize>().ok()?.checked_sub(1)
+}
+
+fn xpointer_paragraph_hints(loc: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in loc.split('|') {
+        let Some(pos) = part.find("p[") else {
+            continue;
+        };
+        let digits: String = part[pos + 2..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<usize>() {
+            if n > 0 && !out.contains(&(n - 1)) {
+                out.push(n - 1);
+            }
+        }
+    }
+    out
+}
+
+fn pdf_page_hint(doc: &BookDocument, page: usize) -> (Option<usize>, Vec<usize>) {
+    let mut fallback_chapter = None;
+    for (ci, chapter) in doc.chapters.iter().enumerate() {
+        let mut paras = Vec::new();
+        if let Some(chapter_spans) = doc.pdf_page_map.get(ci) {
+            for (pi, spans) in chapter_spans.iter().enumerate() {
+                if spans.iter().any(|s| s.page == page) {
+                    paras.push(pi);
+                }
+            }
+        }
+        if !paras.is_empty() {
+            return (Some(ci), paras);
+        }
+        let next_start = doc
+            .chapters
+            .get(ci + 1)
+            .map(|c| c.spine_index)
+            .unwrap_or(usize::MAX);
+        if chapter.spine_index < page && page - 1 < next_start {
+            fallback_chapter = Some(ci);
+        }
+    }
+    if let Some(ci) = fallback_chapter {
+        return (Some(ci), Vec::new());
+    }
+    if let Some(ci) = doc.chapters.iter().position(|c| c.spine_index + 1 == page) {
+        return (Some(ci), Vec::new());
+    }
+    (None, Vec::new())
+}
+
+fn locator_hint(
+    doc: Option<&BookDocument>,
+    is_pdf_book: bool,
+    cfi_range: Option<&str>,
+    anchor_kind: SourceAnchorKind,
+    anchor_value: Option<&str>,
+) -> LocatorHint {
+    let Some(loc) = highlight_locator(cfi_range, anchor_kind, anchor_value) else {
+        return LocatorHint::default();
+    };
+    let mut hint = LocatorHint::default();
+    let is_pdf_doc = is_pdf_book || doc.is_some_and(|d| d.format == BookFormat::Pdf);
+    if is_pdf_doc {
+        if let Some(page) = pdf_locator_page(&loc) {
+            hint.pdf_page = Some(page);
+            if let Some(doc) = doc {
+                let (chapter, paragraphs) = pdf_page_hint(doc, page);
+                hint.chapter = chapter;
+                hint.paragraphs = paragraphs;
+            }
+            return hint;
+        }
+    }
+    if let Some(spine) = koreader_doc_fragment(&loc) {
+        if let Some(doc) = doc {
+            if let Some(ch) = doc.chapters.iter().find(|c| c.spine_index == spine) {
+                hint.chapter = Some(ch.index);
+            }
+        }
+        hint.paragraphs = xpointer_paragraph_hints(&loc);
+        return hint;
+    }
+    hint.exact_span = parse_cfi_char_span(&loc);
+    if let Some(spine) = reader::cfi_spine_index(&loc) {
+        if let Some(doc) = doc {
+            if let Some(ch) = doc.chapters.iter().find(|c| c.spine_index == spine) {
+                hint.chapter = Some(ch.index);
+            }
+        }
+    }
+    hint.paragraphs = cfi_paragraph_hints(&loc);
+    hint
+}
+
+fn fallback_place(hint: &LocatorHint) -> HighlightPlace {
+    if let Some(page) = hint.pdf_page {
+        HighlightPlace::PdfPage { page }
+    } else if let Some(chapter_index) = hint.chapter {
+        HighlightPlace::Chapter {
+            chapter_index,
+            paragraph: hint.paragraphs.last().copied(),
+        }
+    } else {
+        HighlightPlace::NotFound
+    }
+}
+
+#[derive(Clone)]
+struct FlowPara {
+    index: usize,
+    start: usize,
+    end: usize,
+    folded: Arc<FoldedPara>,
+}
+
+struct ChapterFlow {
+    text: String,
+    paras: Vec<FlowPara>,
+}
+
+fn flow_source_start(flow: &ChapterFlow, byte: usize) -> Option<(usize, usize)> {
+    let idx = flow.paras.partition_point(|p| p.start <= byte);
+    let p = flow.paras.get(idx.checked_sub(1)?)?;
+    if byte >= p.end {
+        return None;
+    }
+    let local = byte - p.start;
+    Some((p.index, p.folded.source_start(local)?))
+}
+
+fn flow_source_end(flow: &ChapterFlow, end: usize) -> Option<(usize, usize)> {
+    let last = end.checked_sub(1)?;
+    let idx = flow.paras.partition_point(|p| p.start <= last);
+    let p = flow.paras.get(idx.checked_sub(1)?)?;
+    if last >= p.end {
+        return None;
+    }
+    let local_end = last - p.start + 1;
+    Some((p.index, p.folded.source_end(local_end)?))
+}
+
+type MatchScore = (u8, u8, usize, usize);
+
+#[derive(Clone, Copy)]
+struct TextMatch {
+    chapter_index: usize,
+    start_paragraph: usize,
+    start_char: usize,
+    end_paragraph: usize,
+    end_char: usize,
+}
+
+impl TextMatch {
+    fn place(self) -> HighlightPlace {
+        HighlightPlace::Text {
+            chapter_index: self.chapter_index,
+            start_paragraph: self.start_paragraph,
+            start_char: self.start_char,
+            end_paragraph: self.end_paragraph,
+            end_char: self.end_char,
+        }
+    }
+}
+
+fn near_paragraphs(hints: &[usize], para_count: usize) -> Vec<usize> {
+    if hints.is_empty() || para_count == 0 {
+        return Vec::new();
+    }
+    let mut ranked = Vec::new();
+    for (hi, &hp) in hints.iter().enumerate().rev() {
+        if hp >= para_count {
+            continue;
+        }
+        let priority = hints.len() - 1 - hi;
+        let lo = hp.saturating_sub(2);
+        let hi_p = (hp + 2).min(para_count - 1);
+        for p in lo..=hi_p {
+            ranked.push((p.abs_diff(hp), priority, p));
+        }
+    }
+    ranked.sort_unstable();
+    let mut out = Vec::new();
+    for (_, _, p) in ranked {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Shortest passage the letters-only search accepts.
+const MIN_COMPACT_CHARS: usize = 12;
+
+/// Finds a long passage by its first and last letters when a few characters
+/// between them differ. The length may differ by about a tenth.
+fn find_by_ends(text: &str, needle: &str) -> Option<(usize, usize)> {
+    const END: usize = 24;
+    if needle.chars().count() < END * 3 {
+        return None;
+    }
+    let head = &needle[..needle.char_indices().nth(END)?.0];
+    let tail = &needle[needle.char_indices().rev().nth(END - 1)?.0..];
+    let slack = needle.len() / 10 + 8;
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(head) {
+        let start = from + rel;
+        from = start + head.len();
+        let want = start + needle.len();
+        let end = text[from..]
+            .match_indices(tail)
+            .map(|(at, _)| from + at + tail.len())
+            .take_while(|&end| end <= want + slack)
+            .min_by_key(|&end| end.abs_diff(want));
+        if let Some(end) = end.filter(|&end| end + slack >= want) {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// Maps bytes `from..to` of a chapter's letters back to its paragraphs.
+fn match_of_letters(
+    chapter_index: usize,
+    flow: &ChapterFlow,
+    letters: &str,
+    from: usize,
+    to: usize,
+) -> Option<TextMatch> {
+    let before = letters[..from].chars().count();
+    let count = letters[from..to].chars().count();
+    let mut kept = flow
+        .text
+        .char_indices()
+        .filter(|(_, c)| c.is_alphanumeric())
+        .skip(before)
+        .take(count);
+    let (first, _) = kept.next()?;
+    let (last, last_char) = kept.last()?;
+    let (start_paragraph, start_char) = flow_source_start(flow, first)?;
+    let (end_paragraph, end_char) = flow_source_end(flow, last + last_char.len_utf8())?;
+    Some(TextMatch {
+        chapter_index,
+        start_paragraph,
+        start_char,
+        end_paragraph,
+        end_char,
+    })
+}
+
+struct HighlightResolver<'a> {
+    doc: &'a BookDocument,
+    format: BookFormat,
+    loaded: bool,
+    para_cache: Vec<Vec<Option<Arc<FoldedPara>>>>,
+    flow_cache: Vec<Option<Arc<ChapterFlow>>>,
+    /// Letters and digits of each chapter, made when the last search step runs.
+    compact_cache: Vec<Option<Arc<String>>>,
+}
+
+impl<'a> HighlightResolver<'a> {
+    fn new(doc: &'a BookDocument, format: BookFormat, loaded: bool) -> Self {
+        Self {
+            doc,
+            format,
+            loaded,
+            para_cache: doc
+                .chapters
+                .iter()
+                .map(|c| vec![None; c.paragraphs.len()])
+                .collect(),
+            flow_cache: vec![None; doc.chapters.len()],
+            compact_cache: vec![None; doc.chapters.len()],
+        }
+    }
+
+    fn fold_para(&mut self, chapter: usize, paragraph: usize) -> Option<Arc<FoldedPara>> {
+        if let Some(folded) = self
+            .para_cache
+            .get(chapter)
+            .and_then(|v| v.get(paragraph))
+            .and_then(|o| o.as_ref())
+        {
+            return Some(folded.clone());
+        }
+        let src = self.doc.chapters.get(chapter)?.paragraphs.get(paragraph)?;
+        let folded = Arc::new(FoldedPara::new(src));
+        if let Some(slot) = self
+            .para_cache
+            .get_mut(chapter)
+            .and_then(|v| v.get_mut(paragraph))
+        {
+            *slot = Some(folded.clone());
+        }
+        Some(folded)
+    }
+
+    fn ensure_flow(&mut self, chapter: usize) -> Option<Arc<ChapterFlow>> {
+        if let Some(Some(flow)) = self.flow_cache.get(chapter) {
+            return Some(flow.clone());
+        }
+        let para_count = self.doc.chapters.get(chapter)?.paragraphs.len();
+        let mut text = String::new();
+        let mut paras = Vec::new();
+        for p in 0..para_count {
+            let folded = self.fold_para(chapter, p)?;
+            if folded.text.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            let start = text.len();
+            text.push_str(&folded.text);
+            let end = text.len();
+            paras.push(FlowPara {
+                index: p,
+                start,
+                end,
+                folded,
+            });
+        }
+        let flow = Arc::new(ChapterFlow { text, paras });
+        if let Some(slot) = self.flow_cache.get_mut(chapter) {
+            *slot = Some(flow.clone());
+        }
+        Some(flow)
+    }
+
+    fn match_covers_pdf_page(&self, m: &TextMatch, page: usize) -> bool {
+        if self.doc.pdf_page_map.is_empty() {
+            return self
+                .doc
+                .chapters
+                .get(m.chapter_index)
+                .is_some_and(|c| c.spine_index + 1 == page);
+        }
+        let Some(chapter_spans) = self.doc.pdf_page_map.get(m.chapter_index) else {
+            return false;
+        };
+        for p in m.start_paragraph..=m.end_paragraph {
+            let Some(spans) = chapter_spans.get(p) else {
+                continue;
+            };
+            let start = if p == m.start_paragraph {
+                m.start_char
+            } else {
+                0
+            };
+            let end = if p == m.end_paragraph {
+                m.end_char
+            } else {
+                usize::MAX
+            };
+            if spans
+                .iter()
+                .any(|s| s.page == page && s.end_char > start && s.start_char < end.max(start + 1))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn score_match(
+        &self,
+        m: &TextMatch,
+        hint: &LocatorHint,
+        ctx: &ContextNeedle,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> (u8, u8, usize, usize) {
+        let page_miss = match hint.pdf_page {
+            Some(page)
+                if self.format == BookFormat::Pdf && !self.match_covers_pdf_page(m, page) =>
+            {
+                1
+            }
+            _ => 0,
+        };
+        let context_miss = if ctx.active() && !context_matches(text, start, end, ctx) {
+            1
+        } else {
+            0
+        };
+        let chapter_dist = hint.chapter.map_or(0, |hc| hc.abs_diff(m.chapter_index));
+        let para_dist = if hint.chapter.is_none_or(|hc| hc == m.chapter_index) {
+            hint.paragraphs
+                .iter()
+                .map(|&p| p.abs_diff(m.start_paragraph))
+                .min()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        (page_miss, context_miss, chapter_dist, para_dist)
+    }
+
+    fn search_flow_best(
+        &self,
+        chapter: usize,
+        flow: &ChapterFlow,
+        needles: &SelectionNeedles,
+        hint: &LocatorHint,
+        ctx: &ContextNeedle,
+        start_limit: Option<(usize, usize)>,
+    ) -> Option<(TextMatch, MatchScore)> {
+        for needle in needles.iter() {
+            if needle.is_empty() {
+                continue;
+            }
+            let mut best: Option<(MatchScore, TextMatch)> = None;
+            let mut from = 0usize;
+            while from <= flow.text.len() {
+                let Some(rel) = flow.text[from..].find(needle) else {
+                    break;
+                };
+                let start = from + rel;
+                let end = start + needle.len();
+                from = end.max(start + 1);
+                if let Some((_, limit)) = start_limit {
+                    if start >= limit {
+                        break;
+                    }
+                }
+                let Some((sp, sc)) = flow_source_start(flow, start) else {
+                    continue;
+                };
+                let Some((ep, ec)) = flow_source_end(flow, end) else {
+                    continue;
+                };
+                if let Some((want_para, _)) = start_limit {
+                    if sp != want_para {
+                        continue;
+                    }
+                }
+                if sp == ep && ec <= sc {
+                    continue;
+                }
+                let m = TextMatch {
+                    chapter_index: chapter,
+                    start_paragraph: sp,
+                    start_char: sc,
+                    end_paragraph: ep,
+                    end_char: ec,
+                };
+                let score = self.score_match(&m, hint, ctx, &flow.text, start, end);
+                if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+                    best = Some((score, m));
+                }
+            }
+            if let Some((score, m)) = best {
+                return Some((m, score));
+            }
+        }
+        None
+    }
+
+    fn search_flow(
+        &self,
+        chapter: usize,
+        flow: &ChapterFlow,
+        needles: &SelectionNeedles,
+        hint: &LocatorHint,
+        ctx: &ContextNeedle,
+        start_limit: Option<(usize, usize)>,
+    ) -> Option<TextMatch> {
+        self.search_flow_best(chapter, flow, needles, hint, ctx, start_limit)
+            .map(|(m, _)| m)
+    }
+
+    fn match_starting_at(
+        &mut self,
+        chapter: usize,
+        paragraph: usize,
+        needles: &SelectionNeedles,
+        hint: &LocatorHint,
+        ctx: &ContextNeedle,
+    ) -> Option<(TextMatch, MatchScore)> {
+        let first = self.fold_para(chapter, paragraph)?;
+        if first.text.is_empty() {
+            return None;
+        }
+        let first_len = first.text.len();
+        let need = first_len
+            .saturating_add(needles.max_len())
+            .saturating_add(1);
+        let para_count = self.doc.chapters.get(chapter)?.paragraphs.len();
+        let mut text = String::with_capacity(need);
+        let mut paras = Vec::new();
+        let mut pi = paragraph;
+        loop {
+            let folded = if pi == paragraph {
+                first.clone()
+            } else {
+                self.fold_para(chapter, pi)?
+            };
+            if !folded.text.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                let start = text.len();
+                text.push_str(&folded.text);
+                let end = text.len();
+                paras.push(FlowPara {
+                    index: pi,
+                    start,
+                    end,
+                    folded,
+                });
+            }
+            if text.len() >= need || pi + 1 >= para_count {
+                break;
+            }
+            pi += 1;
+        }
+        let flow = ChapterFlow { text, paras };
+        self.search_flow_best(
+            chapter,
+            &flow,
+            needles,
+            hint,
+            ctx,
+            Some((paragraph, first_len)),
+        )
+    }
+
+    fn resolve_with_hint(
+        &mut self,
+        hint: LocatorHint,
+        selected_text: &str,
+        context_before: Option<&str>,
+        context_after: Option<&str>,
+    ) -> HighlightPlace {
+        let fallback = fallback_place(&hint);
+        if !self.loaded || self.doc.chapters.is_empty() {
+            return fallback;
+        }
+        let needles = SelectionNeedles::new(selected_text);
+        let ctx = ContextNeedle::new(context_before, context_after);
+        if needles.primary.is_empty() && needles.alt.is_none() {
+            return fallback;
+        }
+        // Exact Ruelle CFI spans resolve without scanning if they still match
+        // the selected words; this keeps one-paragraph highlights exact.
+        if let (Some(ch), Some((start, end))) = (hint.chapter, hint.exact_span) {
+            if let Some(chapter) = self.doc.chapters.get(ch) {
+                let tries: Vec<usize> = if hint.paragraphs.is_empty() {
+                    vec![0]
+                } else {
+                    hint.paragraphs.clone()
+                };
+                for p in tries {
+                    let Some(para) = chapter.paragraphs.get(p) else {
+                        continue;
+                    };
+                    let len = para.chars().count();
+                    if start < end && end <= len {
+                        let slice: String = para.chars().skip(start).take(end - start).collect();
+                        let folded = fold_match_string(&slice);
+                        if needles.iter().any(|n| !n.is_empty() && n == folded) {
+                            return HighlightPlace::Text {
+                                chapter_index: ch,
+                                start_paragraph: p,
+                                start_char: start,
+                                end_paragraph: p,
+                                end_char: end,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if !needles.any_long_enough(ctx.active()) {
+            return fallback;
+        }
+        if let Some(ch) = hint.chapter.filter(|&ch| ch < self.doc.chapters.len()) {
+            let para_count = self.doc.chapters[ch].paragraphs.len();
+            let mut near_best: Option<(MatchScore, TextMatch)> = None;
+            for p in near_paragraphs(&hint.paragraphs, para_count) {
+                if let Some((m, score)) = self.match_starting_at(ch, p, &needles, &hint, &ctx) {
+                    if !ctx.active() && hint.pdf_page.is_none() {
+                        return m.place();
+                    }
+                    if near_best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+                        near_best = Some((score, m));
+                    }
+                    if score.0 == 0 && score.1 == 0 && score.3 == 0 {
+                        return m.place();
+                    }
+                }
+            }
+            if let Some((score, m)) = &near_best {
+                if !ctx.active() || score.1 == 0 || (hint.pdf_page.is_some() && score.0 == 0) {
+                    return m.place();
+                }
+            }
+            if let Some(flow) = self.ensure_flow(ch) {
+                if let Some(m) = self.search_flow(ch, &flow, &needles, &hint, &ctx, None) {
+                    return m.place();
+                }
+            }
+            if let Some((_, m)) = near_best {
+                return m.place();
+            }
+        }
+        let mut order: Vec<usize> = (0..self.doc.chapters.len()).collect();
+        if let Some(hc) = hint.chapter.filter(|&hc| hc < self.doc.chapters.len()) {
+            order.sort_by_key(|&ch| (ch.abs_diff(hc), ch));
+        }
+        let hint_chapter_searched = hint.chapter.is_some_and(|hc| hc < self.doc.chapters.len());
+        let has_text_hint = hint.chapter.is_some() || !hint.paragraphs.is_empty();
+        let mut best: Option<(MatchScore, TextMatch)> = None;
+        for ch in order {
+            if hint_chapter_searched && Some(ch) == hint.chapter {
+                continue;
+            }
+            if let Some(flow) = self.ensure_flow(ch) {
+                if let Some((m, score)) =
+                    self.search_flow_best(ch, &flow, &needles, &hint, &ctx, None)
+                {
+                    if !ctx.active() && hint.pdf_page.is_none() && !has_text_hint {
+                        return m.place();
+                    }
+                    if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+                        best = Some((score, m));
+                    }
+                }
+            }
+        }
+        if let Some((_, m)) = best {
+            return m.place();
+        }
+        // Last: letters and digits only, for other quote marks, spaces around
+        // inline tags and footnote numbers inside the passage.
+        let compact: Vec<String> = needles
+            .iter()
+            .map(|n| {
+                n.chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+            })
+            .filter(|n| n.chars().count() >= MIN_COMPACT_CHARS)
+            .collect();
+        let mut order: Vec<usize> = (0..self.doc.chapters.len()).collect();
+        if let Some(hc) = hint.chapter {
+            order.sort_by_key(|&ch| ch.abs_diff(hc));
+        }
+        for exact in [true, false] {
+            for &ch in &order {
+                let Some(flow) = self.ensure_flow(ch) else {
+                    continue;
+                };
+                let letters = self.compact_cache[ch]
+                    .get_or_insert_with(|| {
+                        Arc::new(flow.text.chars().filter(|c| c.is_alphanumeric()).collect())
+                    })
+                    .clone();
+                for needle in &compact {
+                    let found = if exact {
+                        letters
+                            .find(needle.as_str())
+                            .map(|at| (at, at + needle.len()))
+                    } else {
+                        find_by_ends(&letters, needle)
+                    };
+                    if let Some(m) =
+                        found.and_then(|(from, to)| match_of_letters(ch, &flow, &letters, from, to))
+                    {
+                        return m.place();
+                    }
+                }
+            }
+        }
+        fallback
+    }
+}
+
+fn resolve_highlight_place_for_book(
+    book: Option<&Book>,
+    cfi_range: Option<&str>,
+    anchor_kind: SourceAnchorKind,
+    anchor_value: Option<&str>,
+    selected_text: &str,
+    context_before: Option<&str>,
+    context_after: Option<&str>,
+) -> HighlightPlace {
+    let hint = locator_hint(
+        book.map(|b| b.document.as_ref()),
+        book.is_some_and(|b| b.is_pdf()),
+        cfi_range,
+        anchor_kind,
+        anchor_value,
+    );
+    let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
+        return fallback_place(&hint);
+    };
+    if book.open_failed {
+        return fallback_place(&hint);
+    }
+    let mut resolver = HighlightResolver::new(&book.document, book.format, true);
+    resolver.resolve_with_hint(hint, selected_text, context_before, context_after)
+}
+
+fn highlight_from_stored(a: StoredHighlightRow, book: Option<&Book>) -> Highlight {
+    let selected = a.selected_text.unwrap_or_default();
+    let place = resolve_highlight_place_for_book(
+        book,
+        a.cfi_range.as_deref(),
+        a.source_anchor_kind,
+        a.source_anchor_value.as_deref(),
+        &selected,
+        a.context_before.as_deref(),
+        a.context_after.as_deref(),
+    );
+    let mut hl = Highlight {
+        id: a.note_id,
+        book_id: a.book_id,
+        chapter_index: 0,
+        paragraph_index: 0,
+        end_paragraph_index: 0,
+        start_char: None,
+        end_char: None,
+        place: HighlightPlace::NotFound,
+        selected_text: selected,
+        note: a.content,
+        colour: a.highlight_colour,
+        cfi_range: a.cfi_range,
+        source_anchor_kind: a.source_anchor_kind,
+        source_anchor_value: a.source_anchor_value,
+        context_before: a.context_before,
+        context_after: a.context_after,
+        topic_ids: a.topic_ids,
+        synced: !a.dirty,
+    };
+    hl.set_place(place, book.map(|b| b.document.as_ref()));
+    hl
+}
+
+fn legacy_highlight_fields(
+    place: HighlightPlace,
+    book: Option<&Book>,
+) -> (usize, usize, Option<usize>, Option<usize>) {
+    let mut hl = Highlight {
+        id: String::new(),
+        book_id: String::new(),
+        chapter_index: 0,
+        paragraph_index: 0,
+        end_paragraph_index: 0,
+        start_char: None,
+        end_char: None,
+        place: HighlightPlace::NotFound,
+        selected_text: String::new(),
+        note: String::new(),
+        colour: HighlightColour::default(),
+        cfi_range: None,
+        source_anchor_kind: SourceAnchorKind::Unknown,
+        source_anchor_value: None,
+        context_before: None,
+        context_after: None,
+        topic_ids: Vec::new(),
+        synced: true,
+    };
+    hl.set_place(place, book.map(|b| b.document.as_ref()));
+    (
+        hl.chapter_index,
+        hl.paragraph_index,
+        hl.start_char,
+        hl.end_char,
+    )
 }
 
 #[cfg(test)]
@@ -5031,19 +6236,32 @@ fn resolve_highlight_position(
     books: &[Book],
     book_id: &str,
     cfi_range: Option<&str>,
-    selected_text: &str,
+    selected: &str,
 ) -> (usize, usize) {
     let book = books.iter().find(|b| b.id == book_id);
-    resolve_highlight_position_for(book, cfi_range, selected_text)
+    let place = resolve_highlight_place_for_book(
+        book,
+        cfi_range,
+        SourceAnchorKind::Unknown,
+        None,
+        selected,
+        None,
+        None,
+    );
+    let (chapter, para, _, _) = legacy_highlight_fields(place, book);
+    (chapter, para)
 }
 
-#[cfg(test)]
-fn resolve_highlight_position_for(
-    book: Option<&Book>,
+fn resolve_highlight_span(
+    books: &[Book],
+    book_id: &str,
+    _chapter_idx: usize,
+    _para_idx: usize,
     cfi_range: Option<&str>,
     selected_text: &str,
-) -> (usize, usize) {
-    resolve_highlight_position_full(
+) -> (Option<usize>, Option<usize>) {
+    let book = books.iter().find(|b| b.id == book_id);
+    let place = resolve_highlight_place_for_book(
         book,
         cfi_range,
         SourceAnchorKind::Unknown,
@@ -5051,7 +6269,9 @@ fn resolve_highlight_position_for(
         selected_text,
         None,
         None,
-    )
+    );
+    let (_, _, start, end) = legacy_highlight_fields(place, book);
+    (start, end)
 }
 
 fn highlight_locator(
@@ -5074,426 +6294,49 @@ fn highlight_locator(
     }
 }
 
-fn highlight_context_key(
-    selected_text: &str,
-    context_before: Option<&str>,
-    context_after: Option<&str>,
-) -> Option<String> {
-    let before = context_before.unwrap_or("");
-    let after = context_after.unwrap_or("");
-    if before.trim().is_empty() && after.trim().is_empty() {
-        return None;
-    }
-    if selected_text.trim().is_empty() {
-        return None;
-    }
-    Some(normalize_for_match(&format!(
-        "{before}{selected_text}{after}"
-    )))
-}
-
-fn paragraph_matches_highlight(paragraph: &str, context_key: Option<&str>, key: &str) -> bool {
-    if let Some(context_key) = context_key {
-        if normalize_for_match(paragraph).contains(context_key) {
-            return true;
-        }
-    }
-    if key.chars().count() < 4 {
-        return false;
-    }
-    paragraph_contains(paragraph, key)
-}
-
-fn resolve_highlight_position_full(
-    book: Option<&Book>,
-    cfi_range: Option<&str>,
-    anchor_kind: SourceAnchorKind,
-    anchor_value: Option<&str>,
-    selected_text: &str,
-    context_before: Option<&str>,
-    context_after: Option<&str>,
-) -> (usize, usize) {
-    let locator = highlight_locator(cfi_range, anchor_kind, anchor_value);
-    let fallback = locator_position(book, locator.as_deref());
-    let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
-        return fallback;
-    };
-    let key = selection_key(selected_text);
-    let context_key = highlight_context_key(selected_text, context_before, context_after);
-    if key.chars().count() < 4 && context_key.is_none() {
-        return fallback;
-    }
-    // The locator already names a chapter and paragraph. Any match in that
-    // chapter beats one in another chapter, so look outward from the locator
-    // paragraph (nearer first, then lower index for ties) and stop at the
-    // first match. Most CFIs are exact or off by one paragraph, avoiding a
-    // full-book scan per highlight.
-    if let Some(ch) = book
-        .document
-        .chapters
-        .iter()
-        .find(|c| c.index == fallback.0)
-    {
-        if ch.paragraphs.len() < 100_000 && fallback.1 < ch.paragraphs.len() {
-            let max_delta = fallback.1.max(ch.paragraphs.len() - 1 - fallback.1);
-            for delta in 0..=max_delta {
-                if let Some(idx) = fallback.1.checked_sub(delta) {
-                    if paragraph_matches_highlight(
-                        &ch.paragraphs[idx],
-                        context_key.as_deref(),
-                        &key,
-                    ) {
-                        return (fallback.0, idx);
-                    }
-                }
-                if delta > 0 {
-                    let idx = fallback.1 + delta;
-                    if idx < ch.paragraphs.len()
-                        && paragraph_matches_highlight(
-                            &ch.paragraphs[idx],
-                            context_key.as_deref(),
-                            &key,
-                        )
-                    {
-                        return (fallback.0, idx);
-                    }
-                }
-            }
-        }
-    }
-    // Several matches (a repeated phrase): prefer the one nearest the locator.
-    let mut best: Option<(usize, usize)> = None;
-    for ch in book.document.chapters.iter() {
-        for (pi, p) in ch.paragraphs.iter().enumerate() {
-            if paragraph_matches_highlight(p, context_key.as_deref(), &key) {
-                let cand = (ch.index, pi);
-                let dist = |c: (usize, usize)| {
-                    c.0.abs_diff(fallback.0) * 100_000 + c.1.abs_diff(fallback.1)
-                };
-                if best.is_none_or(|b| dist(cand) < dist(b)) {
-                    best = Some(cand);
-                }
-            }
-        }
-    }
-    if let Some(best) = best {
-        return best;
-    }
-    // Old extraction inserted spaces around inline tags; match the same
-    // words ignoring whitespace before giving up.
-    let flex_key = selection_key(selected_text);
-    if nonspace_chars(&flex_key).len() >= 4 {
-        let mut flex_best: Option<(usize, usize)> = None;
-        for ch in book.document.chapters.iter() {
-            for (pi, p) in ch.paragraphs.iter().enumerate() {
-                if find_flexible_span(p, &flex_key).is_some() {
-                    let cand = (ch.index, pi);
-                    let dist = |c: (usize, usize)| {
-                        c.0.abs_diff(fallback.0) * 100_000 + c.1.abs_diff(fallback.1)
-                    };
-                    if flex_best.is_none_or(|b| dist(cand) < dist(b)) {
-                        flex_best = Some(cand);
-                    }
-                }
-            }
-        }
-        if let Some(found) = flex_best {
-            return found;
-        }
-    }
-    fallback
-}
-
-fn nonspace_chars(s: &str) -> Vec<char> {
-    s.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-fn find_flexible_span(para: &str, selected: &str) -> Option<(usize, usize)> {
-    let pattern = nonspace_chars(selected);
-    if pattern.is_empty() {
-        return None;
-    }
-    let chars: Vec<char> = para.chars().collect();
-    for start in 0..chars.len() {
-        if chars[start].is_whitespace() || chars[start] != pattern[0] {
-            continue;
-        }
-        let mut j = 0usize;
-        let mut i = start;
-        while i < chars.len() {
-            let ch = chars[i];
-            if !ch.is_whitespace() {
-                if ch == pattern[j] {
-                    j += 1;
-                    if j == pattern.len() {
-                        return Some((start, i + 1));
-                    }
-                } else {
-                    break;
-                }
-            }
-            i += 1;
-        }
-    }
-    // Old PDF highlights may quote a presentation ligature (`ﬁ`) while the
-    // extraction now stores its ASCII expansion (`fi`). Match the expanded
-    // letters too, keeping the original paragraph character offsets.
-    let expanded_pattern: Vec<char> = selected
-        .chars()
-        .flat_map(|ch| match crate::layout::ligature_expansion(ch) {
-            Some(exp) => exp.chars().collect::<Vec<_>>(),
-            None => vec![ch],
-        })
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    if expanded_pattern.is_empty() || expanded_pattern == pattern {
-        return None;
-    }
-    let mut expanded: Vec<(char, usize)> = Vec::with_capacity(chars.len());
-    for (idx, ch) in chars.iter().enumerate() {
-        match crate::layout::ligature_expansion(*ch) {
-            Some(exp) => {
-                for letter in exp.chars() {
-                    if !letter.is_whitespace() {
-                        expanded.push((letter, idx));
-                    }
-                }
-            }
-            None if !ch.is_whitespace() => expanded.push((*ch, idx)),
-            None => {}
-        }
-    }
-    for start in 0..expanded.len() {
-        if expanded[start].0 != expanded_pattern[0] {
-            continue;
-        }
-        let mut j = 0usize;
-        let mut i = start;
-        while i < expanded.len() {
-            if expanded[i].0 == expanded_pattern[j] {
-                j += 1;
-                if j == expanded_pattern.len() {
-                    return Some((expanded[start].1, expanded[i].1 + 1));
-                }
-            } else {
-                break;
-            }
-            i += 1;
-        }
-    }
-    None
-}
-
-fn span_matches_selected(para: &str, start: usize, end: usize, selected: &str) -> bool {
-    let selected_trim = selected.trim();
-    if selected_trim.is_empty() {
-        return true;
-    }
-    let slice: String = para.chars().skip(start).take(end - start).collect();
-    let comparable = |s: &str| -> Vec<char> {
-        s.chars()
-            .filter(|c| !c.is_whitespace() && *c != '\u{00ad}' && *c != '\u{200b}')
-            .collect()
-    };
-    comparable(&slice) == comparable(selected_trim)
-}
-
-/// Resolve a highlight's sub-paragraph character range `(start_char, end_char)`
-/// inside `chapter.paragraphs[para_idx]`. Returns `(None, None)` when the
-/// highlight covers the entire paragraph (or the book text is not loaded yet).
-fn resolve_highlight_span(
-    books: &[Book],
-    book_id: &str,
-    chapter_idx: usize,
-    para_idx: usize,
-    cfi_range: Option<&str>,
-    selected_text: &str,
-) -> (Option<usize>, Option<usize>) {
-    let book = books.iter().find(|b| b.id == book_id);
-    resolve_highlight_span_for(book, chapter_idx, para_idx, cfi_range, selected_text)
-}
-
-fn resolve_highlight_span_for(
-    book: Option<&Book>,
-    chapter_idx: usize,
-    para_idx: usize,
-    cfi_range: Option<&str>,
-    selected_text: &str,
-) -> (Option<usize>, Option<usize>) {
-    resolve_highlight_span_full(
-        book,
-        chapter_idx,
-        para_idx,
-        cfi_range,
-        selected_text,
-        None,
-        None,
-    )
-}
-
-fn resolve_highlight_span_full(
-    book: Option<&Book>,
-    chapter_idx: usize,
-    para_idx: usize,
-    cfi_range: Option<&str>,
-    selected_text: &str,
-    context_before: Option<&str>,
-    context_after: Option<&str>,
-) -> (Option<usize>, Option<usize>) {
-    let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
-        return (None, None);
-    };
-    let Some(para) = book
-        .document
-        .chapters
-        .get(chapter_idx)
-        .and_then(|c| c.paragraphs.get(para_idx))
-    else {
-        return (None, None);
-    };
-    let para_chars = para.chars().count();
-    if para_chars == 0 {
-        return (None, None);
-    }
-
-    if let Some((s, e)) = cfi_range.and_then(parse_cfi_char_span) {
-        if s < e && e <= para_chars {
-            if s == 0 && e == para_chars {
-                return (None, None);
-            }
-            if span_matches_selected(para, s, e, selected_text) {
-                return (Some(s), Some(e));
-            }
-        }
-    }
-
-    // The surrounding context picks the exact occurrence when the same words
-    // appear twice in one paragraph (and keeps short words anchored).
-    let raw_before = context_before.unwrap_or("");
-    let raw_after = context_after.unwrap_or("");
-    if (!raw_before.is_empty() || !raw_after.is_empty()) && !selected_text.is_empty() {
-        let needle = format!("{raw_before}{selected_text}{raw_after}");
-        if let Some(byte_start) = para.find(&needle) {
-            let start = para[..byte_start].chars().count() + raw_before.chars().count();
-            let end = start + selected_text.chars().count();
-            if start < end && end <= para_chars {
-                if start == 0 && end == para_chars {
-                    return (None, None);
-                }
-                return (Some(start), Some(end));
-            }
-        }
-    }
-
-    let trimmed = selected_text.trim();
-    if !trimmed.is_empty() && trimmed.chars().count() < para_chars {
-        if let Some(byte_start) = para.find(trimmed) {
-            let start = para[..byte_start].chars().count();
-            let end = start + trimmed.chars().count();
-            if start < end && end <= para_chars {
-                return (Some(start), Some(end));
-            }
-        }
-        let without_soft: String = trimmed
-            .chars()
-            .filter(|&c| c != '\u{00ad}' && c != '\u{200b}')
-            .collect();
-        if without_soft != trimmed {
-            if let Some(byte_start) = para.find(&without_soft) {
-                let start = para[..byte_start].chars().count();
-                let end = start + without_soft.chars().count();
-                if start < end && end <= para_chars {
-                    if start == 0 && end == para_chars {
-                        return (None, None);
-                    }
-                    return (Some(start), Some(end));
-                }
-            }
-        }
-        if let Some((start, end)) = find_flexible_span(para, trimmed) {
-            if start < end && end <= para_chars && !(start == 0 && end == para_chars) {
-                return (Some(start), Some(end));
-            }
-        }
-        if let Some((start, end)) = find_flexible_span(para, &without_soft) {
-            if start < end && end <= para_chars && !(start == 0 && end == para_chars) {
-                return (Some(start), Some(end));
-            }
-        }
-    }
-    if let Some((s, e)) = cfi_range.and_then(parse_cfi_char_span) {
-        if s < e && e <= para_chars {
-            if s == 0 && e == para_chars {
-                return (None, None);
-            }
-            return (Some(s), Some(e));
-        }
-    }
-    (None, None)
-}
-
-/// Parse `, /1:{start}, /1:{end})` character offsets from an EPUB range CFI.
+/// Parse character offsets from an EPUB range CFI (`..., /9:384, /11:401)`
+/// or the compact `/1:start,/1:end` form Ruelle writes.
 fn parse_cfi_char_span(cfi: &str) -> Option<(usize, usize)> {
-    let mut parts = cfi.split(",/1:");
-    let _prefix = parts.next()?;
-    let start_str = parts.next()?;
-    let end_str = parts.next()?;
-    let start: usize = start_str
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    let end: usize = end_str
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    Some((start, end))
+    let mut offsets = Vec::new();
+    for (i, ch) in cfi.char_indices() {
+        if ch != ':' || i == 0 {
+            continue;
+        }
+        let Some(prev) = cfi[..i].chars().next_back() else {
+            continue;
+        };
+        if !prev.is_ascii_digit() {
+            continue;
+        }
+        let rest = &cfi[i + 1..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(off) = digits.parse::<usize>() {
+            offsets.push(off);
+        }
+    }
+    (offsets.len() >= 2).then(|| (offsets[0], offsets[1]))
 }
 
 /// Best guess from a stored locator alone: an EPUB CFI names the spine item
 /// and the top-level element; a Nostos PDF locator names the page.
+#[cfg(test)]
 fn locator_position(book: Option<&Book>, locator: Option<&str>) -> (usize, usize) {
     let Some(loc) = locator else {
         return (0, 0);
     };
-    if let Some(page) = pdf_locator_page(loc) {
-        let chapter = book
-            .and_then(|b| {
-                b.document
-                    .chapters
-                    .iter()
-                    .find(|c| c.spine_index + 1 == page)
-            })
-            .map(|c| c.index)
-            .unwrap_or(0);
-        return (chapter, 0);
-    }
-    let mut chapter = 0;
-    if let (Some(spine), Some(book)) = (reader::cfi_spine_index(loc), book) {
-        if let Some(ch) = book
-            .document
-            .chapters
-            .iter()
-            .find(|c| c.spine_index == spine)
-        {
-            chapter = ch.index;
-        }
-    }
-    // "epubcfi(/6/38!/4/12/...)" or the range form "epubcfi(/6/38!/4,/300/1:0,...)".
-    let mut para = 0;
-    if let Some(after) = loc.split('!').nth(1) {
-        let rest = after.strip_prefix("/4").unwrap_or(after);
-        let rest = rest.strip_prefix(',').unwrap_or(rest);
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(step) = digits.parse::<usize>() {
-            para = (step / 2).saturating_sub(1);
-        }
-    }
-    (chapter, para)
+    let hint = locator_hint(
+        book.map(|b| b.document.as_ref()),
+        book.is_some_and(|b| b.is_pdf()),
+        Some(loc),
+        SourceAnchorKind::Unknown,
+        None,
+    );
+    let paragraph = if hint.pdf_page.is_some() {
+        hint.paragraphs.first().copied()
+    } else {
+        hint.paragraphs.last().copied()
+    };
+    (hint.chapter.unwrap_or(0), paragraph.unwrap_or(0))
 }
 
 /// PDF page number (1-based) from a Ruelle `pdf:page:N` locator or Nostos
@@ -5511,12 +6354,16 @@ fn pdf_locator_page(loc: &str) -> Option<usize> {
             }
         }
     }
+    if loc.trim().chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(n) = loc.trim().parse::<usize>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
     let after = loc.split("\"pageNumber\"").nth(1)?;
-    let digits: String = after
-        .trim_start_matches([':', ' '])
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let rest = after.trim_start_matches([':', ' ', '\t', '\n', '\r']);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok().filter(|&n| n > 0)
 }
 
@@ -5703,6 +6550,15 @@ mod tests {
         state.books[book_idx].pages = Arc::new(pages);
         state.highlights[1].start_char = Some(150);
         state.highlights[1].end_char = Some(230);
+        let hl_ch = state.highlights[1].chapter_index;
+        let hl_p = state.highlights[1].paragraph_index;
+        state.highlights[1].place = HighlightPlace::Text {
+            chapter_index: hl_ch,
+            start_paragraph: hl_p,
+            start_char: 150,
+            end_paragraph: hl_p,
+            end_char: 230,
+        };
 
         // From a list: the page where the words begin.
         state.books[book_idx].current_page = 0;
