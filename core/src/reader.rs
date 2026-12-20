@@ -359,6 +359,7 @@ impl BookDocument {
     }
 
     pub fn open_epub<P: AsRef<Path>>(path: P) -> Result<Self> {
+        check_book_file_size(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
         let (file_sha256, file_size) = hash_file(&path)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
@@ -538,6 +539,7 @@ impl BookDocument {
     /// Re-extract an EPUB with the pre-rich-layout paragraph rules. Only used
     /// once per book to recover the words an old saved page started with.
     pub fn open_epub_legacy_for_migration<P: AsRef<Path>>(path: P) -> Result<Self> {
+        check_book_file_size(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
         let (file_sha256, file_size) = hash_file(&path)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
@@ -613,6 +615,7 @@ impl BookDocument {
     }
 
     pub fn open_pdf<P: AsRef<Path>>(path: P) -> Result<Self> {
+        check_book_file_size(path.as_ref(), MAX_PDF_FILE_BYTES)?;
         let (file_sha256, file_size) = hash_file(&path)?;
         // Images are never shown (Ruelle reads a PDF's text) but would be
         // decoded into memory: a 4 MB scanned PDF needed ~180 MB, too much for
@@ -640,11 +643,17 @@ impl BookDocument {
             .collect();
         let layout = pdf_layout(&texts, &title);
         let outline = pdf_outline(&doc, &page_nums);
-        let sections = if outline.is_empty() {
+        let sections: Vec<(usize, String)> = if outline.is_empty() {
             layout.sections.clone()
         } else {
             outline
-        };
+        }
+        .into_iter()
+        .map(|(start, section)| {
+            let section = truncate_utf8(&section, MAX_METADATA_BYTES).to_string();
+            (start, section)
+        })
+        .collect();
 
         // Chapters start only at an outline entry or a detected heading.
         // Consecutive PDF pages flow inside their chapter.
@@ -1657,6 +1666,21 @@ fn estimate_wrap(text: &str, chars_per_line: usize) -> Vec<String> {
     lines
 }
 
+/// Largest EPUB file the reader will open (a Kobo has 447 MB of RAM).
+const MAX_EPUB_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest PDF file read whole for page rendering or text extraction.
+pub(crate) const MAX_PDF_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn check_book_file_size(path: &Path, max: u64) -> Result<()> {
+    let len = std::fs::metadata(path)?.len();
+    if len > max {
+        return Err(ReaderError::Limit(format!(
+            "file is {len} bytes, over the {max} byte limit"
+        )));
+    }
+    Ok(())
+}
+
 pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<(String, u64)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -1676,6 +1700,20 @@ pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<(String, u64)> {
 
 const MAX_EPUB_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ZIP_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+/// Longest book title, author or chapter label kept for the UI.
+pub(crate) const MAX_METADATA_BYTES: usize = 1024;
+
+/// Cut `s` at a UTF-8 character boundary no later than `max` bytes.
+pub(crate) fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 fn read_zip_string<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Result<String> {
     let mut budget = MAX_ZIP_TEXT_BYTES;
@@ -1696,15 +1734,67 @@ fn read_zip_string_with_budget<R: Read + Seek>(
             entry.size()
         )));
     }
-    let mut out = String::new();
-    let read = entry.by_ref().take(limit + 1).read_to_string(&mut out)?;
-    if read as u64 > limit {
-        return Err(ReaderError::Limit(format!(
-            "'{name}' exceeds the {limit} byte limit"
-        )));
+    let initial = entry.size().clamp(64 * 1024, limit.max(64 * 1024)) as usize;
+    let mut bytes = Vec::with_capacity(initial.min(limit as usize));
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = entry.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() as u64 + n as u64 > limit {
+            return Err(ReaderError::Limit(format!(
+                "'{name}' exceeds the {limit} byte limit"
+            )));
+        }
+        bytes.extend_from_slice(&buf[..n]);
     }
-    *budget = budget.saturating_sub(read as u64);
-    Ok(out)
+    let read = bytes.len() as u64;
+    *budget = budget.saturating_sub(read);
+    Ok(decode_book_text(bytes))
+}
+
+/// Text of a book file. EPUB allows UTF-8 and UTF-16; older books also use
+/// Windows-1252 or Latin-1. Bytes that fit no encoding become U+FFFD, so one
+/// bad byte does not cost the reader the chapter.
+fn decode_book_text(bytes: Vec<u8>) -> String {
+    let utf16 = |skip: usize, unit: fn([u8; 2]) -> u16| {
+        let units = bytes[skip..].as_chunks::<2>().0.iter().map(|&c| unit(c));
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, ..] => return utf16(2, u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => return utf16(2, u16::from_be_bytes),
+        [b'<', 0, ..] => return utf16(0, u16::from_le_bytes),
+        [0, b'<', ..] => return utf16(0, u16::from_be_bytes),
+        _ => {}
+    }
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return text,
+        Err(err) => err.into_bytes(),
+    };
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+    if ["windows-1252", "iso-8859-1", "latin1"]
+        .iter()
+        .any(|name| head.contains(name))
+    {
+        return bytes.iter().map(|&b| windows_1252_char(b)).collect();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn windows_1252_char(byte: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
 }
 
 fn join_zip_path(dir: &Path, href: &str) -> String {
@@ -1828,11 +1918,11 @@ fn parse_opf(xml: &str) -> Result<ParsedOpf> {
                     if let Some(txt) = text_of(&t) {
                         let s = txt.trim();
                         if field == "title" && title.is_empty() {
-                            title = s.to_string();
+                            title = truncate_utf8(s, MAX_METADATA_BYTES).to_string();
                         } else if field == "creator" && author.is_empty() {
-                            author = s.to_string();
+                            author = truncate_utf8(s, MAX_METADATA_BYTES).to_string();
                         } else if field == "language" && language.is_none() && !s.is_empty() {
-                            language = Some(s.to_string());
+                            language = Some(truncate_utf8(s, 64).to_string());
                         }
                     }
                 }
@@ -1943,17 +2033,23 @@ pub fn extract_epub_cover<P: AsRef<Path>>(path: P) -> Option<Vec<u8>> {
             if entry.size() == 0 || entry.size() > MAX_COVER_BYTES {
                 return None;
             }
-            let mut bytes = Vec::with_capacity(entry.size() as usize);
-            if entry
-                .by_ref()
-                .take(MAX_COVER_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .is_ok()
-                && bytes.len() as u64 <= MAX_COVER_BYTES
-            {
-                return Some(bytes);
+            let initial = entry
+                .size()
+                .clamp(64 * 1024, MAX_COVER_BYTES.max(64 * 1024))
+                as usize;
+            let mut bytes = Vec::with_capacity(initial.min(MAX_COVER_BYTES as usize));
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = entry.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                if bytes.len() as u64 + n as u64 > MAX_COVER_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&buf[..n]);
             }
-            return None;
+            return Some(bytes);
         }
     }
     None
@@ -2181,6 +2277,9 @@ fn parse_nav_labels(xml: &str) -> Vec<(String, String)> {
                 let name = local_name(e.name().as_ref()).to_ascii_lowercase();
                 if name == b"a" && anchor_href.is_some() {
                     let label = normalize_whitespace(&anchor_label);
+                    let label = truncate_utf8(&label, MAX_METADATA_BYTES)
+                        .trim_end()
+                        .to_string();
                     if let Some(href) = anchor_href.take() {
                         if !href.is_empty() && !label.is_empty() {
                             entries.push((href, label));
@@ -2263,7 +2362,13 @@ fn parse_ncx_nav_points(xml: &str) -> Vec<(String, String)> {
     }
     entries
         .into_iter()
-        .map(|(src, label)| (src, normalize_whitespace(&label)))
+        .map(|(src, label)| {
+            let label = normalize_whitespace(&label);
+            let label = truncate_utf8(&label, MAX_METADATA_BYTES)
+                .trim_end()
+                .to_string();
+            (src, label)
+        })
         .filter(|(src, label)| !src.is_empty() && !label.is_empty())
         .collect()
 }
@@ -2484,7 +2589,11 @@ fn extract_xhtml_paragraphs(xhtml: &str) -> (Option<String>, Vec<String>) {
                         let cleaned = normalize_whitespace(&current);
                         if !cleaned.is_empty() {
                             if heading.is_none() {
-                                heading = Some(cleaned.clone());
+                                heading = Some(
+                                    truncate_utf8(&cleaned, MAX_METADATA_BYTES)
+                                        .trim_end()
+                                        .to_string(),
+                                );
                             }
                             paragraphs.push(cleaned);
                         }
@@ -2928,11 +3037,13 @@ fn pdf_outline(doc: &lopdf::Document, page_nums: &[u32]) -> Vec<(usize, String)>
 }
 
 fn extract_pdf_metadata(doc: &lopdf::Document, path: &Path) -> (String, String) {
-    let fallback_title = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Untitled PDF")
-        .to_string();
+    let fallback_title = truncate_utf8(
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled PDF"),
+        MAX_METADATA_BYTES,
+    )
+    .to_string();
     let mut title = None;
     let mut author = None;
 
@@ -2940,7 +3051,10 @@ fn extract_pdf_metadata(doc: &lopdf::Document, path: &Path) -> (String, String) 
         if let Ok(info_dict) = doc.dereference(info_ref).and_then(|(_, obj)| obj.as_dict()) {
             if let Ok(obj) = info_dict.get(b"Title") {
                 if let Ok(bytes) = obj.as_str() {
-                    let s = String::from_utf8_lossy(bytes).trim().to_string();
+                    let raw = String::from_utf8_lossy(bytes);
+                    let s = truncate_utf8(raw.trim(), MAX_METADATA_BYTES)
+                        .trim_end()
+                        .to_string();
                     if !s.is_empty() {
                         title = Some(s);
                     }
@@ -2948,7 +3062,10 @@ fn extract_pdf_metadata(doc: &lopdf::Document, path: &Path) -> (String, String) 
             }
             if let Ok(obj) = info_dict.get(b"Author") {
                 if let Ok(bytes) = obj.as_str() {
-                    let s = String::from_utf8_lossy(bytes).trim().to_string();
+                    let raw = String::from_utf8_lossy(bytes);
+                    let s = truncate_utf8(raw.trim(), MAX_METADATA_BYTES)
+                        .trim_end()
+                        .to_string();
                     if !s.is_empty() {
                         author = Some(s);
                     }
@@ -2967,7 +3084,14 @@ pub(crate) fn local_name(full: &[u8]) -> &[u8] {
 }
 
 fn normalize_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2994,6 +3118,26 @@ mod legacy_position_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn book_text_in_old_and_wide_encodings_is_read() {
+        let xml = "<p>Malmö – “é”</p>";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(super::decode_book_text(le), xml);
+        let be: Vec<u8> = xml.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(super::decode_book_text(be), xml);
+        assert_eq!(
+            super::decode_book_text(
+                b"<?xml encoding='windows-1252'?><p>Malm\xf6 \x96 \x93\xe9\x94</p>".to_vec()
+            ),
+            "<?xml encoding='windows-1252'?><p>Malmö – “é”</p>"
+        );
+        assert_eq!(
+            super::decode_book_text(b"<p>ok \xff ok</p>".to_vec()),
+            "<p>ok \u{FFFD} ok</p>"
+        );
+    }
+
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;

@@ -9,10 +9,36 @@ use crate::sync::DaemonPaths;
 use ruelle_core::reader::BookDocument;
 use ruelle_core::store::{RuelleStore, StoredBook};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Named after the version: a new Ruelle may open what an old one could not.
+const REINDEX_FAILED_KEY: &str = concat!("reindex_failed_books_", env!("CARGO_PKG_VERSION"));
+
+/// Identity of a book file the last re-index could not open. Unchanged files
+/// are not parsed again on every start; replacing or editing the file retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+struct FailedFile {
+    size: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
+}
+
+fn file_signature(meta: &fs::Metadata) -> FailedFile {
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    FailedFile {
+        size: meta.len(),
+        modified_secs: modified.as_ref().map(|d| d.as_secs()).unwrap_or(0),
+        modified_nanos: modified.map(|d| d.subsec_nanos()).unwrap_or(0),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReindexReport {
@@ -128,26 +154,50 @@ pub fn reindex_books_dir(store: &RuelleStore, books_dir: &Path) -> Result<Reinde
         .into_iter()
         .filter_map(|b| b.file_path.clone().map(|p| (p, b)))
         .collect();
+    let failed_raw = store.get_kv(REINDEX_FAILED_KEY).ok().flatten();
+    let mut failed: BTreeMap<String, FailedFile> = failed_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let mut failed_changed = false;
+    let mut seen_paths: HashSet<String> = HashSet::new();
 
     let now = now_iso_utc();
     for path in files {
         report.scanned_files += 1;
         let path_key = path.to_string_lossy().to_string();
+        seen_paths.insert(path_key.clone());
+        let meta = fs::metadata(&path).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let signature = meta.as_ref().map(file_signature);
         if let Some(k) = known.get(&path_key) {
-            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             // A Nostos book deleted there keeps its row: never re-import its
             // file as a sideloaded book.
             if k.deleted || size == k.file_size {
+                if failed.remove(&path_key).is_some() {
+                    failed_changed = true;
+                }
                 continue;
             }
         }
-        let doc = match BookDocument::open(&path) {
-            Ok(doc) => doc,
-            Err(_) => {
+        if signature.is_some() && failed.get(&path_key) == signature.as_ref() {
+            report.skipped_files += 1;
+            continue;
+        }
+        let doc = match catch_unwind(AssertUnwindSafe(|| BookDocument::open(&path))) {
+            Ok(Ok(doc)) => doc,
+            _ => {
                 report.skipped_files += 1;
+                if let Some(signature) = signature {
+                    failed.insert(path_key, signature);
+                    failed_changed = true;
+                }
                 continue;
             }
         };
+        if failed.remove(&path_key).is_some() {
+            failed_changed = true;
+        }
 
         let path_str = path.to_string_lossy().to_string();
         if let Some(mut existing) = store
@@ -189,6 +239,16 @@ pub fn reindex_books_dir(store: &RuelleStore, books_dir: &Path) -> Result<Reinde
         store.upsert_book(&book).map_err(|e| e.to_string())?;
         report.new_books += 1;
     }
+    let failed_before_prune = failed.len();
+    failed.retain(|path, _| seen_paths.contains(path));
+    if failed.len() != failed_before_prune {
+        failed_changed = true;
+    }
+    if failed_changed {
+        if let Ok(json) = serde_json::to_string(&failed) {
+            let _ = store.set_kv(REINDEX_FAILED_KEY, &json);
+        }
+    }
 
     Ok(report)
 }
@@ -196,8 +256,12 @@ pub fn reindex_books_dir(store: &RuelleStore, books_dir: &Path) -> Result<Reinde
 fn collect_book_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
+        // Do not follow symlinks: a link loop under Books must not hang indexing.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             // Skip hidden directories like .kobo or .adds
             if path
                 .file_name()
@@ -208,7 +272,7 @@ fn collect_book_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
                 continue;
             }
             collect_book_files(&path, out)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
