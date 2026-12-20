@@ -566,6 +566,10 @@ impl GlyphMeasure for FixedGlyphMeasure {
             FontFace::Sans => 0.52,
             FontFace::SansBold => 0.56,
             FontFace::Mono => 0.60,
+            FontFace::Libron => 0.49,
+            FontFace::LibronItalic => 0.50,
+            FontFace::LibronBold => 0.53,
+            FontFace::LibronBoldItalic => 0.54,
         };
         text.chars()
             .map(|c| if c == ' ' { size * 0.30 } else { size * factor })

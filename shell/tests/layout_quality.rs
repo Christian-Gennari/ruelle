@@ -22,6 +22,7 @@ struct ShellMeasure<'a> {
 impl LineMeasure for ShellMeasure<'_> {
     fn wrap(&self, text: &str, typeface: Typeface, font_px: f32, max_w: f32) -> Vec<String> {
         let font = match typeface {
+            Typeface::Libron => &self.fonts.libron,
             Typeface::Serif => &self.fonts.serif,
             Typeface::Sans => &self.fonts.sans,
         };
@@ -39,6 +40,10 @@ impl LineMeasure for ShellMeasure<'_> {
             &self.fonts.sans,
             &self.fonts.sans_bold,
             &self.fonts.mono,
+            &self.fonts.libron,
+            &self.fonts.libron_italic,
+            &self.fonts.libron_bold,
+            &self.fonts.libron_bold_italic,
         ))
     }
     fn measure_rich(
@@ -60,6 +65,10 @@ impl LineMeasure for ShellMeasure<'_> {
             &self.fonts.sans,
             &self.fonts.sans_bold,
             &self.fonts.mono,
+            &self.fonts.libron,
+            &self.fonts.libron_italic,
+            &self.fonts.libron_bold,
+            &self.fonts.libron_bold_italic,
         )
     }
     fn measure_face(&self, text: &str, face: FontFace, size_px: f32) -> f32 {
@@ -70,6 +79,10 @@ impl LineMeasure for ShellMeasure<'_> {
             FontFace::Sans => &self.fonts.sans,
             FontFace::SansBold => &self.fonts.sans_bold,
             FontFace::Mono => &self.fonts.mono,
+            FontFace::Libron => &self.fonts.libron,
+            FontFace::LibronItalic => &self.fonts.libron_italic,
+            FontFace::LibronBold => &self.fonts.libron_bold,
+            FontFace::LibronBoldItalic => &self.fonts.libron_bold_italic,
         };
         draw::measure_text(font, text, size_px)
     }
@@ -185,7 +198,7 @@ fn code_line_with_indent_positions_and_width_consistency() {
     );
     let imgs = images_for_line(snap, line_idx);
     let metrics =
-        draw::rich_line_positions_with_images(&fonts, Typeface::Serif, para, text, line, &imgs);
+        draw::rich_line_positions_with_images(&fonts, Typeface::Libron, para, text, line, &imgs);
     let drawn_end = *metrics.char_x.last().unwrap() - line.x;
     assert!(
         (drawn_end - line.width).abs() < 0.8,
@@ -197,7 +210,7 @@ fn code_line_with_indent_positions_and_width_consistency() {
     let drawn = draw::draw_rich_line_with_images(
         &mut pixmap,
         &fonts,
-        Typeface::Serif,
+        Typeface::Libron,
         para,
         text,
         line,
@@ -245,7 +258,7 @@ fn small_icon_line_offsets_highlights_and_draw_width_match() {
     assert!(icon.x + icon.width <= line.x + line.width + 0.5);
     assert!(icon.y + icon.height <= line.baseline + 25.0);
     let metrics =
-        draw::rich_line_positions_with_images(&fonts, Typeface::Serif, para, text, line, &imgs);
+        draw::rich_line_positions_with_images(&fonts, Typeface::Libron, para, text, line, &imgs);
     let drawn_end = *metrics.char_x.last().unwrap() - line.x;
     assert!(
         (drawn_end - line.width).abs() < 1.0,
@@ -273,7 +286,7 @@ fn small_icon_line_offsets_highlights_and_draw_width_match() {
     let drawn = draw::draw_rich_line_with_images(
         &mut pixmap,
         &fonts,
-        Typeface::Serif,
+        Typeface::Libron,
         para,
         text,
         line,
@@ -310,7 +323,7 @@ fn table_cell_highlights_have_right_x_ranges_and_paragraph() {
             let imgs = images_for_line(snap, li);
             let metrics = draw::rich_line_positions_with_images(
                 &fonts,
-                Typeface::Serif,
+                Typeface::Libron,
                 para,
                 text,
                 line,
@@ -367,7 +380,7 @@ fn greek_and_mono_fallback_draw_and_measure_widths_match() {
                 let imgs = images_for_line(snap, li);
                 let metrics = draw::rich_line_positions_with_images(
                     &fonts,
-                    Typeface::Serif,
+                    Typeface::Libron,
                     para,
                     text,
                     line,
@@ -376,7 +389,7 @@ fn greek_and_mono_fallback_draw_and_measure_widths_match() {
                 let drawn = draw::draw_rich_line_with_images(
                     &mut pixmap,
                     &fonts,
-                    Typeface::Serif,
+                    Typeface::Libron,
                     para,
                     text,
                     line,

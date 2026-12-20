@@ -796,7 +796,7 @@ fn drawn_mark_covers_only_the_selected_words_next_to_a_picture() {
     assert!(max_x >= min_x, "highlight drew pixels");
     let fonts = FontPack::load_default().unwrap();
     let size = shell.state.typography.font_size_px; // 300 dpi: unchanged
-    let expected_w = ruelle_shell::draw::measure_text(&fonts.serif, "Start", size);
+    let expected_w = ruelle_shell::draw::measure_text(&fonts.libron, "Start", size);
     let expected_x0 = shell.state.typography.margin_px as f32;
     let expected_x1 = expected_x0 + expected_w;
     assert!(
@@ -1497,8 +1497,8 @@ fn mark_on_middle_word_matches_word_glyph_extent() {
     let fonts = FontPack::load_default().unwrap();
     let size = shell.state.typography.font_size_px;
     let margin = shell.state.typography.margin_px as f32;
-    let prefix = ruelle_shell::draw::measure_text(&fonts.serif, "alpha ", size);
-    let width = ruelle_shell::draw::measure_text(&fonts.serif, "beta", size);
+    let prefix = ruelle_shell::draw::measure_text(&fonts.libron, "alpha ", size);
+    let width = ruelle_shell::draw::measure_text(&fonts.libron, "beta", size);
     let exp0 = margin + prefix;
     let exp1 = exp0 + width;
     assert!(

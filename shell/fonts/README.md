@@ -5,7 +5,11 @@ needs no font files on disk.
 
 | File | Family and instance | Use |
 | --- | --- | --- |
-| `Newsreader-Regular.ttf` | Newsreader, opsz 16, wght 400 | Book text, body copy, list rows |
+| `Libron-Regular.ttf` | Libron, wght 400 | Default book text |
+| `Libron-Italic.ttf` | Libron Italic, wght 400 | Italic book text |
+| `Libron-Bold.ttf` | Libron, wght 700 | Bold book text |
+| `Libron-BoldItalic.ttf` | Libron Bold Italic, wght 700 | Bold italic book text |
+| `Newsreader-Regular.ttf` | Newsreader, opsz 16, wght 400 | Alternative book text, body copy, list rows |
 | `Newsreader-Italic.ttf` | Newsreader Italic, opsz 16, wght 400 | Authors, margin notes, numerals |
 | `Newsreader-DisplayMedium.ttf` | Newsreader, opsz 36, wght 500 | Page titles, cover titles |
 | `HankenGrotesk-Regular.ttf` | Hanken Grotesk, wght 400 | Small UI text and numbers |
@@ -18,6 +22,9 @@ needs no font files on disk.
 Source: the variable fonts in [google/fonts](https://github.com/google/fonts)
 (`ofl/newsreader`, `ofl/hankengrotesk`). Each file is a static instance made
 with `fontTools.varLib.instancer` and subset to Latin with `pyftsubset`.
+The four `Libron-*.ttf` files are the [Libron](https://github.com/nicoverbruggen/libron)
+v0.25 release faces (`Libron_Web.zip`, commit `46cf11c`), converted from the
+upstream WOFF2 files to TTF with `fontTools` (no glyph changes).
 `CodeMono-Regular.ttf` is a Latin and Greek subset of JetBrains Mono Regular
 (from `JetBrains/JetBrainsMono`) with layout features dropped, so it has no
 ligatures.
@@ -26,5 +33,6 @@ DejaVu Sans (from `fonts-dejavu-core`) and are used only for glyphs the Latin
 subsets do not cover.
 
 Licence: SIL Open Font License 1.1 and the Bitstream Vera licence. See
-`OFL-Newsreader.txt`, `OFL-HankenGrotesk.txt`, `OFL-EBGaramond.txt`,
-`OFL-JetBrainsMono.txt` and `BitstreamVera-DejaVu.txt`.
+`OFL-Libron.txt`, `OFL-Newsreader.txt`, `OFL-HankenGrotesk.txt`,
+`OFL-EBGaramond.txt`, `OFL-JetBrainsMono.txt` and
+`BitstreamVera-DejaVu.txt`.

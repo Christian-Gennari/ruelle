@@ -24,6 +24,10 @@ impl GlyphMeasure for FixedGlyphMeasure {
             FontFace::Sans => 0.52,
             FontFace::SansBold => 0.56,
             FontFace::Mono => 0.60,
+            FontFace::Libron => 0.49,
+            FontFace::LibronItalic => 0.50,
+            FontFace::LibronBold => 0.53,
+            FontFace::LibronBoldItalic => 0.54,
         };
         text.chars()
             .map(|c| if c == ' ' { size * 0.30 } else { size * factor })
@@ -214,6 +218,52 @@ fn plain_paragraph_line_breaks_are_unchanged() {
     assert_eq!(lines[0].x_offset, 0.0);
     assert!(lines.iter().all(|l| !l.hyphenated));
     assert!(lines.iter().all(|l| l.inline_images.is_empty()));
+}
+
+#[test]
+fn libron_font_files_and_licence_are_present() {
+    let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../shell/fonts");
+    for file in [
+        "Libron-Regular.ttf",
+        "Libron-Italic.ttf",
+        "Libron-Bold.ttf",
+        "Libron-BoldItalic.ttf",
+    ] {
+        let size = std::fs::metadata(fonts.join(file))
+            .unwrap_or_else(|e| panic!("missing {file}: {e}"))
+            .len();
+        assert!(
+            (100_000..=300_000).contains(&size),
+            "{file} is {size} bytes"
+        );
+    }
+    let licence = std::fs::read_to_string(fonts.join("OFL-Libron.txt")).expect("Libron licence");
+    assert!(licence.contains("Libron"));
+    assert!(licence.contains("SIL OPEN FONT LICENSE"));
+}
+
+#[test]
+fn libron_uses_real_bold_and_italic_faces() {
+    assert_eq!(
+        layout::font_face(Typeface::Libron, InlineStyle::NONE),
+        FontFace::Libron
+    );
+    assert_eq!(
+        layout::font_face(Typeface::Libron, InlineStyle::ITALIC),
+        FontFace::LibronItalic
+    );
+    assert_eq!(
+        layout::font_face(Typeface::Libron, InlineStyle::BOLD),
+        FontFace::LibronBold
+    );
+    assert_eq!(
+        layout::font_face(Typeface::Libron, InlineStyle::BOLD | InlineStyle::ITALIC),
+        FontFace::LibronBoldItalic
+    );
+    assert_eq!(
+        layout::font_face(Typeface::Libron, InlineStyle::CODE),
+        FontFace::Mono
+    );
 }
 
 #[test]

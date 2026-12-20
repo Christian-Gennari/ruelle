@@ -8,7 +8,7 @@ Each work package (WP) is one branch and one PR. A WP is done only when its
 ### WP1 · Dev container, Cargo workspace & Simulated E-Ink Backend (`sim`)
 - `dev/Dockerfile` + `dev/run.sh`: Rust stable, `arm-unknown-linux-gnueabihf`
   cross-toolchain, `qemu-arm`, MuPDF/HarfBuzz/FreeType dev libs, fonts
-  (Newsreader, Literata, Hanken Grotesk).
+  (Libron, Newsreader, Hanken Grotesk).
 - Cargo workspace (`Cargo.toml`) with `ruelle-core`, `ruelle-platform`,
   `ruelle-shell`, `ruelle-protocol`, `ruelled`, `ruelle-sim`.
 - `Platform` trait + `sim` backend with device profiles (`clara-bw`, `libra-2`,
@@ -22,7 +22,7 @@ Each work package (WP) is one branch and one PR. A WP is done only when its
 
 ### WP2 · Reader Engine & Local Durability (`core` + `shell`)
 - EPUB + PDF rendering and pagination in `ruelle-core` (clean typography,
-  adjustable size/margins/line-height, Newsreader/Literata/Hanken Grotesk).
+  adjustable size/margins/line-height, Libron/Newsreader/Hanken Grotesk).
 - Durable SQLite store (`books`, `progress`, `highlights`, `notes`) with crash
   safety tests.
 - Core e-ink UI screens: Library shelf, Reader (tap/swipe/button page turns,

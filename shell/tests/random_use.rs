@@ -1553,6 +1553,10 @@ fn run_sequence(
             sans: fonts.sans.clone(),
             sans_bold: fonts.sans_bold.clone(),
             mono: fonts.mono.clone(),
+            libron: fonts.libron.clone(),
+            libron_italic: fonts.libron_italic.clone(),
+            libron_bold: fonts.libron_bold.clone(),
+            libron_bold_italic: fonts.libron_bold_italic.clone(),
         },
     );
     let mut display = TestDisplay::new(profile);
@@ -1808,6 +1812,10 @@ fn clone_fonts(fonts: &FontPack) -> FontPack {
         sans: fonts.sans.clone(),
         sans_bold: fonts.sans_bold.clone(),
         mono: fonts.mono.clone(),
+        libron: fonts.libron.clone(),
+        libron_italic: fonts.libron_italic.clone(),
+        libron_bold: fonts.libron_bold.clone(),
+        libron_bold_italic: fonts.libron_bold_italic.clone(),
     }
 }
 
