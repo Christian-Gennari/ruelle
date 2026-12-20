@@ -827,6 +827,51 @@ impl Book {
         reader::search_book(&self.document, &self.pages, query, max_hits)
     }
 
+    /// Page holding a chapter position. Falls back to the paragraph, then to
+    /// the first page of the chapter when the exact offset is not on a page.
+    pub fn page_for_position(
+        &self,
+        chapter_index: usize,
+        paragraph_index: usize,
+        char_offset: usize,
+    ) -> Option<usize> {
+        let paragraph_count = self
+            .document
+            .chapters
+            .get(chapter_index)
+            .map_or(0, |c| c.paragraphs.len());
+        if paragraph_index >= paragraph_count {
+            return self
+                .pages
+                .iter()
+                .rposition(|page| page.chapter_index == chapter_index);
+        }
+        let mut chapter_start: Option<usize> = None;
+        let mut paragraph_start: Option<usize> = None;
+        let mut paragraph_end: Option<usize> = None;
+        for (idx, page) in self.pages.iter().enumerate() {
+            if page.chapter_index != chapter_index {
+                continue;
+            }
+            chapter_start.get_or_insert(idx);
+            for pp in &page.paragraphs {
+                if pp.paragraph_index != paragraph_index {
+                    continue;
+                }
+                let start = pp.start_char;
+                let end = start + pp.text.chars().count();
+                if char_offset >= start && char_offset < end {
+                    return Some(idx);
+                }
+                if char_offset == end {
+                    paragraph_end = Some(idx);
+                }
+                paragraph_start.get_or_insert(idx);
+            }
+        }
+        paragraph_end.or(paragraph_start).or(chapter_start)
+    }
+
     /// Open at the saved position after pagination. Progress pulled from
     /// Nostos carries a locator and a percent but no Ruelle page index (it is
     /// stored as page 0 of 1), so trusting `page_index` alone reopened such
@@ -3678,6 +3723,24 @@ impl AppState {
                 self.goto_page_draft.clear();
             }
         }
+    }
+
+    /// Follow an in-book link to a chapter position, with the same Back chip
+    /// as any other non-adjacent jump.
+    pub fn follow_link(
+        &mut self,
+        chapter_index: usize,
+        paragraph_index: usize,
+        char_offset: usize,
+    ) -> bool {
+        let Some(target) = self
+            .books
+            .get(self.active_book_index)
+            .and_then(|book| book.page_for_position(chapter_index, paragraph_index, char_offset))
+        else {
+            return false;
+        };
+        self.jump_to_page(target)
     }
 
     pub fn accept_remote_progress_for_active_book(&mut self) -> bool {

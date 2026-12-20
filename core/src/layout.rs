@@ -206,6 +206,34 @@ pub struct TableRowMeta {
     pub cells: Box<[TableCell]>,
 }
 
+/// Destination of an in-book link, resolved to a chapter, paragraph and
+/// character offset once every chapter has been parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LinkTarget {
+    pub chapter_index: usize,
+    pub paragraph_index: usize,
+    pub char_offset: usize,
+}
+
+/// A run of tappable text that links to another place in the book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineLink {
+    pub start: u32,
+    pub end: u32,
+    /// Raw href as written in the book, resolved after parsing.
+    pub href: Box<str>,
+    /// In-book destination; `None` for external links or missing chapters.
+    pub target: Option<LinkTarget>,
+}
+
+/// An `id` or `<a name>` inside a chapter, used to resolve link fragments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterAnchor {
+    pub id: Box<str>,
+    pub paragraph_index: u32,
+    pub char_offset: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParaExtra {
     pub spans: Box<[InlineSpan]>,
@@ -219,6 +247,7 @@ pub struct ParaExtra {
     pub table_row: Option<Box<TableRowMeta>>,
     /// Icon from a `<dt>` that contained only an icon.
     pub dd_icon: Option<Box<InlineImage>>,
+    pub links: Box<[InlineLink]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -267,6 +296,9 @@ impl RichParagraph {
     pub fn dd_icon(&self) -> Option<&InlineImage> {
         self.extra.as_deref().and_then(|e| e.dd_icon.as_deref())
     }
+    pub fn links(&self) -> &[InlineLink] {
+        self.extra.as_deref().map(|e| &e.links[..]).unwrap_or(&[])
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -274,6 +306,9 @@ pub struct RichChapter {
     pub paragraphs: Vec<RichParagraph>,
     pub trailing: Box<[Decoration]>,
     pub language: Option<Language>,
+    /// Archive path of this chapter's XHTML file, used to resolve links.
+    pub href: Box<str>,
+    pub anchors: Box<[ChapterAnchor]>,
 }
 
 type CachedLayout = Option<(LayoutKey, Arc<Vec<RichPageLayout>>)>;
@@ -288,13 +323,69 @@ pub struct RichDocument {
     layout: Mutex<CachedLayout>,
 }
 
+fn resolve_chapter_links(chapters: &mut [RichChapter]) {
+    let by_path: HashMap<String, usize> = chapters
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.href.is_empty())
+        .map(|(i, c)| (c.href.to_string(), i))
+        .collect();
+    let mut anchors: HashMap<usize, HashMap<String, (u32, u32)>> = HashMap::new();
+    for (ci, chapter) in chapters.iter().enumerate() {
+        for anchor in chapter.anchors.iter() {
+            anchors
+                .entry(ci)
+                .or_default()
+                .entry(anchor.id.to_string())
+                .or_insert((anchor.paragraph_index, anchor.char_offset));
+        }
+    }
+    for chapter in chapters.iter_mut() {
+        let chapter_href = chapter.href.to_string();
+        for para in &mut chapter.paragraphs {
+            let Some(extra) = para.extra.as_deref_mut() else {
+                continue;
+            };
+            if extra.links.is_empty() {
+                continue;
+            }
+            for link in &mut extra.links {
+                link.target = None;
+                let Some((path, fragment)) =
+                    parse::resolve_link_href(&chapter_href, link.href.as_ref())
+                else {
+                    continue;
+                };
+                let Some(&chapter_index) = by_path.get(&path) else {
+                    continue;
+                };
+                let (paragraph_index, char_offset) = if fragment.is_empty() {
+                    (0, 0)
+                } else {
+                    anchors
+                        .get(&chapter_index)
+                        .and_then(|m| m.get(&fragment))
+                        .map(|&(p, c)| (p as usize, c as usize))
+                        .unwrap_or((0, 0))
+                };
+                link.target = Some(LinkTarget {
+                    chapter_index,
+                    paragraph_index,
+                    char_offset,
+                });
+            }
+        }
+    }
+}
+
 impl RichDocument {
     pub fn new(
-        chapters: Vec<RichChapter>,
+        mut chapters: Vec<RichChapter>,
         images: HashMap<String, (u32, u32)>,
         source_path: Option<PathBuf>,
         language: Option<Language>,
     ) -> Self {
+        resolve_chapter_links(&mut chapters);
         Self {
             chapters,
             images,
@@ -3610,6 +3701,7 @@ fn layout_cell(
                 pre_line_indents: Box::new([]),
                 table_row: None,
                 dd_icon: None,
+                links: Box::new([]),
             })
         }),
     };
