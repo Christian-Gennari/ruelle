@@ -978,9 +978,20 @@ fn hard_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
         for i in 1..9 {
             let mut h = base.clone();
             h.id = format!("h-extra-{i}");
-            h.paragraph_index = i % 4;
+            let para = i % 4;
+            h.paragraph_index = para;
+            h.end_paragraph_index = para;
             h.start_char = None;
             h.end_char = None;
+            let ch = h.chapter_index;
+            let text = state.books[0].document.chapters[ch].paragraphs[para].clone();
+            h.place = ruelle_core::HighlightPlace::Text {
+                chapter_index: ch,
+                start_paragraph: para,
+                start_char: 0,
+                end_paragraph: para,
+                end_char: text.chars().count(),
+            };
             h.selected_text = format!(
                 "Highlight {i}: quiet words in a very long passage about Ångström, Größe and Η Νέμεση."
             );

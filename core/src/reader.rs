@@ -260,7 +260,7 @@ fn is_simple_ascii_search(input: &str) -> bool {
 
 /// Append the search-folded form of one original character. `last_was_space`
 /// starts as `true`, which drops leading and repeated whitespace.
-fn fold_search_char(ch: char, out: &mut String, last_was_space: &mut bool) {
+pub(crate) fn fold_search_char(ch: char, out: &mut String, last_was_space: &mut bool) {
     if ch == '\u{00ad}' || ch == '\u{200b}' {
         return;
     }

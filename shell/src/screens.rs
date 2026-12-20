@@ -13,8 +13,8 @@ use crate::ui::{
 use crate::{Action, FontPack, Metrics, NotesLayout, Shell, SliderKind, SliderZone};
 use ruelle_core::reader::{BookFormat, Typeface};
 use ruelle_core::{
-    DisplayTab, DownloadPolicy, LibraryFilter, NotesFilter, PdfViewMode, PdfZoom, Screen,
-    SettingsTab, SleepScreenMode, WifiEditField,
+    DisplayTab, DownloadPolicy, HighlightPlace, LibraryFilter, NotesFilter, PdfViewMode, PdfZoom,
+    Screen, SettingsTab, SleepScreenMode, WifiEditField,
 };
 use ruelle_platform::Rect;
 use ruelle_protocol::{normalize_topic_name, HighlightColour};
@@ -2143,11 +2143,28 @@ impl Shell {
             let mut para_highlights_map: ParaHighlightMarks = std::collections::HashMap::new();
             if !book.open_failed {
                 for (i, hl) in self.state.highlights.iter().enumerate() {
-                    if hl.book_id == book.id && hl.chapter_index == page_chapter {
-                        para_highlights_map
-                            .entry(hl.paragraph_index)
-                            .or_default()
-                            .push((i, hl.colour, hl.start_char.zip(hl.end_char)));
+                    if hl.book_id != book.id {
+                        continue;
+                    }
+                    let HighlightPlace::Text {
+                        chapter_index,
+                        start_paragraph,
+                        end_paragraph,
+                        ..
+                    } = hl.place
+                    else {
+                        continue;
+                    };
+                    if chapter_index != page_chapter {
+                        continue;
+                    }
+                    for p in start_paragraph..=end_paragraph {
+                        if let Some(span) = hl.mark_span_in(page_chapter, p) {
+                            para_highlights_map
+                                .entry(p)
+                                .or_default()
+                                .push((i, hl.colour, span));
+                        }
                     }
                 }
             }
@@ -2591,11 +2608,28 @@ impl Shell {
         > = std::collections::HashMap::new();
         if !book.open_failed {
             for (i, hl) in self.state.highlights.iter().enumerate() {
-                if hl.book_id == book.id && hl.chapter_index == page_chapter {
-                    para_highlights
-                        .entry(hl.paragraph_index)
-                        .or_default()
-                        .push((i, hl.colour, hl.start_char.zip(hl.end_char)));
+                if hl.book_id != book.id {
+                    continue;
+                }
+                let HighlightPlace::Text {
+                    chapter_index,
+                    start_paragraph,
+                    end_paragraph,
+                    ..
+                } = hl.place
+                else {
+                    continue;
+                };
+                if chapter_index != page_chapter {
+                    continue;
+                }
+                for p in start_paragraph..=end_paragraph {
+                    if let Some(span) = hl.mark_span_in(page_chapter, p) {
+                        para_highlights
+                            .entry(p)
+                            .or_default()
+                            .push((i, hl.colour, span));
+                    }
                 }
             }
         }
@@ -3288,7 +3322,9 @@ impl Shell {
                     let q = truncate_to_width(&self.fonts.serif, &quote, qs, iw);
                     let qb = y + m.px(58.0);
                     let qw = measure_text(&self.fonts.serif, &q, qs);
-                    draw_pen_mark(pixmap, inner, qb, qw, qs, pen, is_color, m.px(2.0));
+                    if !q.is_empty() {
+                        draw_pen_mark(pixmap, inner, qb, qw, qs, pen, is_color, m.px(2.0));
+                    }
                     draw_text(pixmap, &self.fonts.serif, &q, qs, inner, qb, ink::ink());
                     let meta = display_note(&note);
                     self.text_fit(
