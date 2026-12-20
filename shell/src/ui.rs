@@ -156,7 +156,7 @@ impl Shell {
         let w = pixmap.width() as f32;
         let margin = m.margin(w);
         let head_h = m.px(HEAD_H);
-        let mid = m.px(60.0);
+        let mid = head_h / 2.0;
         let label = m.sp(22.0);
         let base = mid + label * 0.36;
 
@@ -393,15 +393,16 @@ impl Shell {
             let ss = m.sp(32.0);
             let fitted_sub =
                 fit_wrapped_text(&self.fonts.serif_italic, sub, max_w, 2, ss, ss * 0.72, 0.0);
+            let sub_size = fitted_sub.size;
             for line in fitted_sub.lines {
-                y += ss * 1.3;
+                y += sub_size * 1.3;
                 draw_text(
                     pixmap,
                     &self.fonts.serif_italic,
                     &line,
-                    ss,
+                    sub_size,
                     margin,
-                    y - ss * 0.3,
+                    y - sub_size * 0.3,
                     ink::muted(),
                 );
             }
@@ -456,7 +457,16 @@ impl Shell {
         let ctrl_size = m.sp(22.0);
         let row_h = m.px(TAP_H);
         let first_base = top + row_h / 2.0 + size * 0.36;
-        let gap = m.px(32.0);
+        let min_slot = m.px(TAP_H);
+        // Keep one uniform gap between labels, wide enough that every tab's
+        // touch target (label + gap, half the gap on each side) is TAP_H wide.
+        let min_tw = items
+            .iter()
+            .map(|(label, _, _)| self.caps_width(label, size))
+            .fold(f32::INFINITY, f32::min);
+        let gap = m
+            .px(32.0)
+            .max(min_slot - if min_tw.is_finite() { min_tw } else { 0.0 });
         let trailing_w = trailing
             .map(|t| measure_text(&self.fonts.serif_italic, t, m.sp(26.0)))
             .unwrap_or(0.0);
@@ -600,6 +610,7 @@ impl Shell {
         label: &str,
         action: Action,
     ) {
+        let _audit = crate::draw::audit_scope(x, y, w, h);
         fill_rect(pixmap, x, y, w, h, ink::ink());
         let size = m.sp(28.0);
         let t = truncate_to_width(&self.fonts.sans_bold, label, size, w - m.px(24.0));
@@ -661,6 +672,7 @@ impl Shell {
         action: Option<Action>,
         icon: Option<ButtonIcon>,
     ) {
+        let _audit = crate::draw::audit_scope(x, y, w, h);
         let enabled = action.is_some();
         fill_rect(pixmap, x, y, w, h, ink::paper());
         stroke_rect(
@@ -797,8 +809,9 @@ impl Shell {
         let kw = kind
             .map(|k| self.caps_width(k, ks) + m.px(16.0))
             .unwrap_or(0.0);
-        let cw = pad * 2.0 + lw + kw;
+        let cw = (pad * 2.0 + lw + kw).max(m.px(TAP_H));
         let base = y + h / 2.0 + ls * 0.32;
+        let _audit = crate::draw::audit_scope(x, y, cw, h);
         if attached {
             fill_rect(pixmap, x, y, cw, h, ink::ink());
             draw_text(
@@ -843,7 +856,7 @@ impl Shell {
             }
         }
         let hit_h = m.px(TAP_H).max(h);
-        self.register_hit(x, y + (h - hit_h) / 2.0, cw.max(m.px(TAP_H)), hit_h, action);
+        self.register_hit(x, y + (h - hit_h) / 2.0, cw, hit_h, action);
         cw
     }
 
@@ -852,7 +865,7 @@ impl Shell {
         let kw = kind
             .map(|k| self.caps_width(k, m.sp(16.0)) + m.px(16.0))
             .unwrap_or(0.0);
-        m.px(48.0) + lw + kw
+        (m.px(48.0) + lw + kw).max(m.px(TAP_H))
     }
 
     /// Page indicator with chevrons for e-ink pagination.
@@ -874,7 +887,7 @@ impl Shell {
         let cx = w / 2.0;
         let size = m.sp(22.0);
         let label = format!("{} / {}", page_idx + 1, total_pages);
-        let lw = measure_tracked(&self.fonts.sans, &label, size, size * 0.12);
+        let lw = measure_tracked(&self.fonts.sans, &label, size, size * 0.16);
         let mid = y + m.px(TAP_H) / 2.0;
         draw_tracked(
             pixmap,
@@ -884,7 +897,7 @@ impl Shell {
             cx - lw / 2.0,
             mid + size * 0.36,
             ink::muted(),
-            size * 0.12,
+            size * 0.16,
         );
         let off = lw / 2.0 + m.px(56.0);
         let box_w = m.px(120.0);
@@ -1368,6 +1381,7 @@ impl Shell {
         author: &str,
         style: CoverStyle,
     ) {
+        let _audit = crate::draw::audit_scope(x, y, w, h);
         // Covers always use the light palette, never the dark page tokens.
         let _light = crate::draw::force_light_palette();
         let spine = (w * 0.05).max(m.px(6.0));

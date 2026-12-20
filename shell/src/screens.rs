@@ -76,6 +76,30 @@ pub(crate) fn display_note(note: &str) -> String {
     out
 }
 
+fn status_sheet_height(
+    fonts: &FontPack,
+    m: Metrics,
+    w: f32,
+    title: &str,
+    _author: &str,
+    needs_download: bool,
+    show_editions: bool,
+) -> f32 {
+    let margin = m.margin(w);
+    let pw = w - margin * 2.0;
+    let row_h = m.px(TAP_H);
+    let header_h = m.px(TAP_H);
+    let title_s = m.sp(38.0);
+    let title_fit = fit_wrapped_text(&fonts.serif, title, pw, 2, title_s, m.sp(26.0), 0.0);
+    let title_lines = title_fit.lines.len().max(1);
+    let title_line_h = title_fit.size * 1.12;
+    let title_block_h =
+        title_fit.size * 0.82 + (title_lines - 1) as f32 * title_line_h + m.px(36.0) + m.px(40.0);
+    let download_h = if needs_download { row_h } else { 0.0 };
+    let edition_h = if show_editions { row_h } else { 0.0 };
+    m.px(10.0) + header_h + title_block_h + row_h * 3.0 + download_h + edition_h + m.px(24.0)
+}
+
 fn passage_height_for(
     fonts: &FontPack,
     m: Metrics,
@@ -181,7 +205,7 @@ impl Shell {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
-        let side = margin * 2.0;
+        let max_w = w - margin * 2.0;
 
         let gh = m.px(140.0);
         let gy = h * 0.19;
@@ -199,13 +223,13 @@ impl Shell {
         );
 
         let bh = m.px(BUTTON_H);
-        let bw = w - side * 2.0;
+        let bw = max_w;
         let sec_y = h - m.px(120.0) - bh;
         let pri_y = sec_y - m.px(24.0) - bh;
         self.button_primary(
             pixmap,
             m,
-            side,
+            margin,
             pri_y,
             bw,
             bh,
@@ -215,7 +239,7 @@ impl Shell {
         self.button_secondary(
             pixmap,
             m,
-            side,
+            margin,
             sec_y,
             bw,
             bh,
@@ -498,6 +522,7 @@ impl Shell {
     ) -> f32 {
         let w = pixmap.width() as f32;
         let margin = m.margin(w);
+        let _audit = crate::draw::audit_scope(margin, top, w - margin * 2.0, m.px(TAP_H));
         self.input_line_at(
             pixmap,
             m,
@@ -526,6 +551,7 @@ impl Shell {
     ) -> f32 {
         let size = m.sp(38.0);
         let row_h = m.px(TAP_H);
+        let _audit = crate::draw::audit_scope(x, top, width, row_h);
         let base = top + row_h * 0.62;
         if value.is_empty() && !active {
             draw_text(
@@ -763,7 +789,7 @@ impl Shell {
             let fitted =
                 fit_wrapped_text(&self.fonts.display, &book.title, tw, 2, ts, m.sp(34.0), 0.0);
             ty += m.px(16.0);
-            let line_h = fitted.size * 1.04;
+            let line_h = fitted.size * 1.12;
             let lines = if fitted.lines.is_empty() {
                 vec![String::new()]
             } else {
@@ -1031,11 +1057,33 @@ impl Shell {
             })
             .collect();
 
+        // When the reading-status sheet is open over the grid, skip any cover
+        // or caption the sheet edge would cut through.
+        let menu_top = self.state.status_menu_book.and_then(|idx| {
+            self.state.books.get(idx).map(|book| {
+                let show_editions = self.state.editions_for_book(&book.id).len() > 1;
+                let sh = status_sheet_height(
+                    &self.fonts,
+                    m,
+                    w,
+                    &book.title,
+                    &book.author,
+                    book.needs_download,
+                    show_editions,
+                );
+                (h - sh).max(0.0)
+            })
+        });
         for (n, (idx, title, author, percent, needs_download)) in visible.iter().enumerate() {
             let col = n % cols;
             let row = n / cols;
             let x = margin + col as f32 * (cover_w + gap);
             let cy = grid_top + row as f32 * row_h;
+            if let Some(top) = menu_top {
+                if cy + cover_h > top - m.px(8.0) {
+                    continue;
+                }
+            }
             self.cover(
                 pixmap,
                 m,
@@ -1047,6 +1095,13 @@ impl Shell {
                 author,
                 CoverStyle::for_title(title),
             );
+            if let Some(top) = menu_top {
+                if cy + cell_h > top - m.px(8.0) {
+                    self.register_hit(x, cy, cover_w, cell_h, Action::OpenBook(*idx));
+                    continue;
+                }
+            }
+            let _cell_audit = crate::draw::audit_scope(x, cy + cover_h, cover_w, cell_h - cover_h);
             let tb = cy + cover_h + m.px(12.0) + ts;
             self.text_fit(
                 pixmap,
@@ -1174,18 +1229,20 @@ impl Shell {
         let title_s = m.sp(38.0);
         let title_fit =
             fit_wrapped_text(&self.fonts.serif, &title, pw, 2, title_s, m.sp(26.0), 0.0);
-        let title_lines = title_fit.lines.len().max(1);
         let title_line_h = title_fit.size * 1.12;
         let author_s = m.sp(24.0);
         let author_fit =
             fit_wrapped_text(&self.fonts.sans, &author, pw, 1, author_s, m.sp(18.0), 0.0);
-        let title_block_h = title_fit.size * 0.82
-            + (title_lines - 1) as f32 * title_line_h
-            + m.px(36.0)
-            + m.px(40.0);
-        let download_h = if needs_download { row_h } else { 0.0 };
-        let edition_h = if show_editions { row_h } else { 0.0 };
-        let sh = header_h + title_block_h + row_h * 3.0 + download_h + edition_h + m.px(24.0);
+        let top_rule = m.px(10.0);
+        let sh = status_sheet_height(
+            &self.fonts,
+            m,
+            w,
+            &title,
+            &author,
+            needs_download,
+            show_editions,
+        );
         let sy = (h - sh).max(0.0);
 
         // Taps outside the sheet close it.
@@ -1195,7 +1252,7 @@ impl Shell {
         draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
         self.register_hit(0.0, sy, w, sh, Action::Noop);
 
-        let mut y = sy;
+        let mut y = sy + top_rule;
         let header_mid = y + header_h / 2.0;
         self.caps(
             pixmap,
@@ -1211,7 +1268,7 @@ impl Shell {
         let done_hit_w = (done_w + m.px(48.0)).max(m.px(TAP_H));
         self.register_hit(
             done_x - m.px(24.0),
-            sy,
+            y,
             done_hit_w,
             header_h,
             Action::CloseStatusMenu,
@@ -1249,6 +1306,11 @@ impl Shell {
                 ink::muted(),
             );
         }
+        let title_lines = lines.len().max(1);
+        let title_block_h = title_fit.size * 0.82
+            + (title_lines - 1) as f32 * title_line_h
+            + m.px(36.0)
+            + m.px(40.0);
         y += title_block_h;
 
         for (label, key) in [
@@ -1318,10 +1380,10 @@ impl Shell {
                     draw_hline(
                         pixmap,
                         cx - tw / 2.0,
-                        base + m.px(10.0),
+                        base + m.px(12.0),
                         cx + tw / 2.0,
                         ink::ink(),
-                        m.px(3.0),
+                        m.px(4.0),
                     );
                 }
                 self.register_hit(
@@ -1362,8 +1424,9 @@ impl Shell {
             ink::ink(),
         );
         let y = cy + m.px(130.0);
-        let bw = w - margin * 4.0;
-        let bx = margin * 2.0;
+        let max_w = w - margin * 2.0;
+        let bw = max_w;
+        let bx = margin;
         let bh = m.px(BUTTON_H);
         let (label, action) = if self.state.nostos_connected {
             ("Sync with Nostos", Action::OpenSync)
@@ -3022,7 +3085,10 @@ impl Shell {
             };
             first = false;
             let avail = (limit - cursor).max(0.0);
-            let max_lines = ((avail / line_h).floor() as usize).max(1);
+            if avail < line_h {
+                break;
+            }
+            let max_lines = (avail / line_h).floor() as usize;
             let lines = wrap_clamped(&font, text, size, max_w, max_lines);
             for line in lines {
                 cursor += line_h;
@@ -3124,7 +3190,7 @@ impl Shell {
 
         erase_lines_overlapping(pixmap, line_bands, 0.0, bar_h, 0.0, w);
         fill_rect(pixmap, 0.0, 0.0, w, bar_h, ink::paper());
-        draw_hline(pixmap, 0.0, bar_h - m.px(4.0), w, ink::ink(), m.px(4.0));
+        draw_hline(pixmap, 0.0, bar_h - m.px(2.0), w, ink::ink(), m.px(2.0));
         self.register_hit(0.0, 0.0, w, bar_h, Action::Noop);
 
         let ls = m.sp(22.0);
@@ -3477,7 +3543,19 @@ impl Shell {
             self.draw_display_sheet(pixmap, m, line_bands);
         } else if self.state.goto_page_open {
             // "Go to page" number keypad sheet (#73)
-            let sh = m.px(704.0);
+            let top_rule = m.px(10.0);
+            let header_h = m.px(TAP_H);
+            let field_h = m.px(TAP_H);
+            let key_gap = m.px(14.0);
+            let key_h = m.px(TAP_H);
+            let pad_bottom = m.px(20.0);
+            let sh = top_rule
+                + header_h
+                + field_h
+                + m.px(24.0)
+                + key_h * 4.0
+                + key_gap * 3.0
+                + pad_bottom;
             let sy = h - sh;
             erase_lines_overlapping(pixmap, line_bands, sy, h, 0.0, w);
             fill_rect(pixmap, 0.0, sy, w, sh, ink::paper());
@@ -3485,8 +3563,16 @@ impl Shell {
             draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
             self.register_hit(0.0, sy, w, sh, Action::Noop);
 
-            let mut y = sy + m.px(54.0);
-            self.caps(pixmap, "Go to page", m.sp(20.0), margin, y, ink::ink());
+            let header_mid = sy + top_rule + header_h / 2.0;
+            let label_base = header_mid + m.sp(20.0) * 0.36;
+            self.caps(
+                pixmap,
+                "Go to page",
+                m.sp(20.0),
+                margin,
+                label_base,
+                ink::ink(),
+            );
             let range_lbl = format!("1 – {}", book.total_pages);
             let rw = self.caps_width(&range_lbl, m.sp(18.0));
             self.caps(
@@ -3494,13 +3580,12 @@ impl Shell {
                 &range_lbl,
                 m.sp(18.0),
                 w - margin - rw,
-                y,
+                header_mid + m.sp(18.0) * 0.36,
                 ink::muted(),
             );
-            y += m.px(24.0);
+            let mut y = sy + top_rule + header_h;
 
             // Input field + Go button
-            let field_h = m.px(TAP_H);
             let go_w = m.px(160.0);
             let gap = m.px(16.0);
             let field_w = pw - go_w - gap;
@@ -3585,9 +3670,7 @@ impl Shell {
             y += field_h + m.px(24.0);
 
             // 4x3 numeric keypad
-            let key_gap = m.px(14.0);
             let key_w = (pw - key_gap * 2.0) / 3.0;
-            let key_h = m.px(TAP_H);
             let rows: [[(&str, Action); 3]; 4] = [
                 [
                     ("1", Action::GoToPageDigit('1')),
@@ -3879,7 +3962,8 @@ impl Shell {
         let done_x = w - margin - done_w;
         self.text_link(pixmap, m, "Done", done_x, head_base);
         let done_hit_w = (done_w + m.px(40.0)).max(m.px(TAP_H));
-        let done_hit_x = (w - margin - done_hit_w + m.px(20.0)).max(0.0);
+        let done_hit_right = (w - margin + m.px(20.0)).min(w);
+        let done_hit_x = (done_hit_right - done_hit_w).max(0.0);
         self.register_hit(
             done_hit_x,
             head_hit_y,
@@ -3890,11 +3974,12 @@ impl Shell {
         if is_pdf && !pdf_page_view && pdf_text_ready && pdf_has_text {
             let page_s = m.sp(24.0);
             let page_w = measure_text(&self.fonts.sans_bold, "Page", page_s);
-            let page_x = done_x - m.px(32.0) - page_w;
-            self.text_link(pixmap, m, "Page", page_x, head_base);
             let hit_w = (page_w + m.px(32.0)).max(m.px(TAP_H));
+            let hit_x = done_hit_x - m.px(6.0) - hit_w;
+            let page_x = hit_x + hit_w - m.px(16.0) - page_w;
+            self.text_link(pixmap, m, "Page", page_x, head_base);
             self.register_hit(
-                page_x - m.px(16.0),
+                hit_x,
                 head_hit_y,
                 hit_w,
                 head_hit_h,
@@ -3904,7 +3989,7 @@ impl Shell {
 
         let rows_top = sy + top_rule + head_h;
         let label_s = m.sp(18.0);
-        let label_col = m.px(196.0);
+        let label_col = m.px(CONTROL_COL);
         let control_x = margin + label_col;
         let control_w = (w - margin - control_x).max(m.px(160.0));
         let typo = self.state.typography.clone();
@@ -4063,7 +4148,7 @@ impl Shell {
                 mid + label_s * 0.36,
                 ink::faint(),
             );
-            let face_s = m.sp(31.0);
+            let face_s = m.sp(30.0);
             let face_base = mid + face_s * 0.34;
             let control_right = control_x + control_w;
             let half_w = control_w / 2.0;
@@ -4343,53 +4428,17 @@ impl Shell {
         label: &str,
         choices: &[(&str, bool, Action)],
         margin: f32,
-        label_s: f32,
+        _label_s: f32,
         control_x: f32,
         control_w: f32,
     ) {
-        let mid = row_y + row_h / 2.0;
-        self.caps(
-            pixmap,
-            label,
-            label_s,
-            margin,
-            mid + label_s * 0.36,
-            ink::faint(),
+        let options: Vec<(&str, bool, Option<Action>)> = choices
+            .iter()
+            .map(|(name, active, action)| (*name, *active, Some(action.clone())))
+            .collect();
+        self.draw_text_choice_row(
+            pixmap, m, row_y, row_h, margin, label, control_x, control_w, &options,
         );
-        let opt_s = m.sp(31.0);
-        let base = mid + opt_s * 0.34;
-        let half_w = control_w / 2.0;
-        for (i, (name, active, action)) in choices.iter().enumerate() {
-            let tw = measure_text(&self.fonts.serif, name, opt_s);
-            let slot_w = control_w / choices.len() as f32;
-            let x = control_x + (i as f32 + 0.5) * slot_w - tw / 2.0;
-            draw_text(
-                pixmap,
-                &self.fonts.serif,
-                name,
-                opt_s,
-                x,
-                base,
-                if *active { ink::ink() } else { ink::muted() },
-            );
-            if *active {
-                fill_circle(
-                    pixmap,
-                    x + tw / 2.0,
-                    mid + m.px(30.0),
-                    m.px(5.0),
-                    ink::ink(),
-                );
-            }
-            let (hit_x, hit_w) = if choices.len() == 1 {
-                (control_x, control_w)
-            } else if i == 0 {
-                (control_x, half_w)
-            } else {
-                (control_x + half_w, control_w - half_w)
-            };
-            self.register_hit(hit_x, row_y, hit_w, row_h, action.clone());
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4526,10 +4575,19 @@ impl Shell {
         for (tid, name) in suggestions.into_iter().take(3) {
             chips.push((tid, name, None, false));
         }
+        let max_chip_w = (limit - chips_x).max(m.px(TAP_H));
         let mut rows: SheetRows = Vec::new();
         let mut current: Vec<SheetChip> = Vec::new();
         let mut x = chips_x;
-        for chip in chips {
+        for mut chip in chips {
+            let kind = chip.2.as_deref();
+            if self.chip_width(m, &chip.1, kind) > max_chip_w {
+                let kw = kind
+                    .map(|k| self.caps_width(k, m.sp(16.0)) + m.px(16.0))
+                    .unwrap_or(0.0);
+                let max_label_w = (max_chip_w - m.px(48.0) - kw).max(m.px(24.0));
+                chip.1 = truncate_to_width(&self.fonts.serif, &chip.1, m.sp(30.0), max_label_w);
+            }
             let cw = self.chip_width(m, &chip.1, chip.2.as_deref());
             if x + cw > limit && !current.is_empty() {
                 rows.push(std::mem::take(&mut current));
@@ -4560,7 +4618,7 @@ impl Shell {
         let note_h = m.px(180.0);
         let actions_h = m.px(TAP_H);
         let bottom = m.px(20.0);
-        header_h + pen_h + gap + topics_h + gap + note_h + gap + actions_h + bottom
+        m.px(10.0) + header_h + pen_h + gap + topics_h + gap + note_h + gap + actions_h + bottom
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4580,11 +4638,14 @@ impl Shell {
         let sy = (h - sheet_h).max(0.0);
         fill_rect(pixmap, 0.0, sy, w, sheet_h, ink::paper());
         draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+        draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
         let gap = m.px(16.0);
         let header_h = m.px(TAP_H);
+        let top_rule = m.px(10.0);
 
         // Header row: label + "Select words" refinement link + sync dot.
-        let header_mid = sy + header_h / 2.0;
+        let header_top = sy + top_rule;
+        let header_mid = header_top + header_h / 2.0;
         self.caps(
             pixmap,
             "Highlight",
@@ -4613,14 +4674,14 @@ impl Shell {
         let sw_hit_w = (sw_w + m.px(48.0)).max(m.px(TAP_H));
         self.register_hit(
             sw_x - m.px(24.0),
-            sy,
+            header_top,
             sw_hit_w,
             header_h,
             Action::StartWordSelection,
         );
 
         // Pens.
-        let mut y = sy + header_h;
+        let mut y = sy + top_rule + header_h;
         let gap_x = m.px(16.0);
         let pen_w = (max_w - gap_x * 3.0) / 4.0;
         let pen_h = m.px(TAP_H);
@@ -4700,6 +4761,7 @@ impl Shell {
 
         // Margin note preview (three lines before it opens in the composer).
         let note_h = m.px(180.0);
+        let note_audit = crate::draw::audit_scope(margin, y, max_w, note_h);
         fill_rect(pixmap, margin, y, max_w, note_h, ink::quiet());
         let nx = margin + m.px(28.0);
         self.caps(
@@ -4740,6 +4802,7 @@ impl Shell {
             }
         }
         self.register_hit(margin, y, max_w, note_h, Action::OpenNoteComposer);
+        drop(note_audit);
         y += note_h + gap;
 
         // Actions.
@@ -5296,8 +5359,7 @@ impl Shell {
         {
             let src = self.state.book_title(&hl.book_id).to_uppercase();
             y += m.sp(18.0);
-            let src = truncate_to_width(&self.fonts.sans_bold, &src, m.sp(18.0), max_w / 1.16);
-            self.caps(pixmap, &src, m.sp(18.0), margin, y, ink::muted());
+            self.caps_fit(pixmap, &src, m.sp(18.0), margin, y, max_w, ink::muted());
             let qs = m.sp(30.0);
             for line in wrap_clamped(&self.fonts.serif, &hl.selected_text, qs, max_w, 2) {
                 y += qs * 1.4;
@@ -5709,7 +5771,7 @@ impl Shell {
         let margin = m.margin(w);
         let label_s = m.sp(18.0);
         let row_h = m.px(152.0);
-        let label_col = m.px(196.0);
+        let label_col = m.px(CONTROL_COL);
         let control_x = margin + label_col;
         let control_w = (w - margin - control_x).max(m.px(160.0));
         let btn_h = m.px(TAP_H);
@@ -5720,21 +5782,8 @@ impl Shell {
             Head::Back("Library", Action::OpenLibrary),
             HeadRight::Battery,
         );
-        let mut y = top + m.px(34.0);
-        let ts = m.sp(56.0);
-        y += ts * 0.78;
-        draw_text(
-            pixmap,
-            &self.fonts.display,
-            "Settings",
-            ts,
-            margin,
-            y,
-            ink::ink(),
-        );
-        // Leave room for the title's descender above the double rule.
-        y += ts * 0.30 + m.px(8.0);
-        y = self.double_rule(pixmap, m, y);
+        let y = self.title_block(pixmap, m, top, None, "Settings", false, None);
+        let mut y = self.double_rule(pixmap, m, y);
         y += m.px(8.0);
 
         let tabs: Vec<(String, bool, Action)> = [
@@ -6186,13 +6235,14 @@ impl Shell {
                     ink::faint(),
                 );
                 let ns = m.sp(28.0);
-                draw_text(
+                self.text_fit(
                     pixmap,
-                    &self.fonts.serif,
+                    &self.fonts.serif.clone(),
                     &self.state.device_name,
                     ns,
                     control_x,
                     mid + ns * 0.34,
+                    control_w,
                     ink::ink(),
                 );
                 sep(pixmap, row_y);
@@ -6228,25 +6278,25 @@ impl Shell {
                     let gap = m.px(24.0);
                     let confirm_y = open_y - gap - btn_h;
                     let half = (control_w - gap) / 2.0;
-                    self.button_secondary(
+                    self.button_primary(
                         pixmap,
                         m,
                         control_x,
                         confirm_y,
                         half,
                         btn_h,
-                        "Cancel",
-                        Some(Action::CancelRevertToNickel),
+                        "Return to Kobo Nickel",
+                        Action::ConfirmRevertToNickel,
                     );
-                    self.button_primary(
+                    self.button_secondary(
                         pixmap,
                         m,
                         control_x + half + gap,
                         confirm_y,
                         control_w - half - gap,
                         btn_h,
-                        "Return to Kobo Nickel",
-                        Action::ConfirmRevertToNickel,
+                        "Cancel",
+                        Some(Action::CancelRevertToNickel),
                     );
                 } else {
                     self.button_secondary(
@@ -6293,10 +6343,11 @@ impl Shell {
             return;
         }
         let cell_w = control_w / options.len() as f32;
-        let size = m.sp(28.0);
+        let size = m.sp(30.0);
         let base = mid + size * 0.34;
         for (i, (text, active, action)) in options.iter().enumerate() {
             let cell_x = control_x + i as f32 * cell_w;
+            let _cell_audit = crate::draw::audit_scope(cell_x, row_y, cell_w, row_h);
             let cx = cell_x + cell_w / 2.0;
             let fitted = truncate_to_width(
                 &self.fonts.serif,
@@ -7147,6 +7198,7 @@ impl Shell {
         let margin = m.margin(w);
         let bh = m.px(BANNER_H);
         let by = h - bh - if with_nav { m.px(NAV_H) } else { 0.0 };
+        let _audit = crate::draw::audit_scope(0.0, by, w, bh);
         fill_rect(pixmap, 0.0, by, w, bh, ink::ink());
         let ts = m.sp(26.0);
         let base = by + bh / 2.0 + ts * 0.36;
@@ -7716,7 +7768,7 @@ impl Shell {
 type TopicRow = (String, String, Option<String>, Option<String>, usize);
 
 /// Height of the reader's top overlay bar.
-const HEAD_BAR: f32 = 112.0;
+const HEAD_BAR: f32 = crate::ui::HEAD_H;
 
 /// Lower-case roman numeral followed by a full stop (contents numbering).
 fn roman(mut n: usize) -> String {
