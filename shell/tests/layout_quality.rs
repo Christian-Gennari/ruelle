@@ -95,7 +95,7 @@ fn document_from_html(html: &str, language: Language) -> BookDocument {
         title: "Quality".into(),
         author: "Tester".into(),
         format: ruelle_core::reader::BookFormat::Epub,
-        file_sha256: String::new(),
+        file_key: String::new(),
         file_size: 0,
         chapters: vec![chapter],
         toc: vec![],
@@ -402,4 +402,85 @@ fn greek_and_mono_fallback_draw_and_measure_widths_match() {
         }
     }
     assert!(checked >= 3, "checked {checked} Greek/mixed lines");
+}
+
+struct HashText(std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for HashText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        std::hash::Hasher::write(&mut self.0, s.as_bytes());
+        Ok(())
+    }
+}
+
+fn debug_hash(value: &dyn std::fmt::Debug) -> u64 {
+    use std::fmt::Write;
+    let mut out = HashText(std::collections::hash_map::DefaultHasher::new());
+    write!(out, "{value:?}").unwrap();
+    std::hash::Hasher::finish(&out.0)
+}
+
+/// Prints one hash per real book and setting, to compare two versions.
+/// `RUELLE_EPUB_DIR=<dir> cargo test --release -p ruelle-shell
+/// --test layout_quality -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs RUELLE_EPUB_DIR"]
+fn real_book_layout_hashes() {
+    let dir = std::env::var("RUELLE_EPUB_DIR").expect("RUELLE_EPUB_DIR");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "epub"))
+        .collect();
+    files.sort();
+    let fonts = FontPack::load_default().expect("fonts");
+    let measure = ShellMeasure { fonts: &fonts };
+    for path in files {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let Ok(doc) = BookDocument::open(&path) else {
+            println!("{name}: does not open");
+            continue;
+        };
+        let text = debug_hash(&(&doc.title, &doc.author, &doc.chapters, &doc.toc));
+        println!("{name} text {text:016x}");
+        for (size, line_height, margin_px, typeface) in [
+            (48.0, 1.48, 64, Typeface::Serif),
+            (36.0, 1.3, 40, Typeface::Sans),
+            (61.0, 1.6, 110, Typeface::Serif),
+            (90.0, 1.48, 64, Typeface::Serif),
+        ] {
+            let typo = TypographySettings {
+                font_size_px: size,
+                line_height,
+                margin_px,
+                typeface,
+                ..TypographySettings::default()
+            };
+            let frame = PageFrame {
+                first_baseline: 36.0 + size,
+                last_baseline: 1448.0 - 132.0,
+                paragraph_gap: size * 0.52,
+            };
+            let layout = Layout {
+                measure: &measure,
+                frame,
+            };
+            let pages = Paginator::paginate_with(&doc, 1072, 1448, &typo, Some(layout));
+            let boxes = layout::rich_pages_for(&doc, 1072, 1448, &typo, frame)
+                .map(|(_, layouts)| debug_hash(&layouts));
+            if let Ok(out) = std::env::var("RUELLE_LAYOUT_OUT") {
+                let (_, layouts) = layout::rich_pages_for(&doc, 1072, 1448, &typo, frame).unwrap();
+                let text: String = (pages.iter().zip(layouts.iter()))
+                    .map(|(page, layout)| format!("{page:?}\n{layout:?}\n"))
+                    .collect();
+                std::fs::write(format!("{out}/{name}-{size}.txt"), text).unwrap();
+            }
+            println!(
+                "{name} {size} pages {} {:016x} {boxes:x?}",
+                pages.len(),
+                debug_hash(&pages)
+            );
+        }
+    }
 }

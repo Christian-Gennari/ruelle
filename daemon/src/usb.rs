@@ -6,7 +6,7 @@
 //! EPUB/PDF books while preserving existing books by SHA-256 identity.
 
 use crate::sync::DaemonPaths;
-use ruelle_core::reader::BookDocument;
+use ruelle_core::reader::{hash_file, BookDocument};
 use ruelle_core::store::{RuelleStore, StoredBook};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -184,8 +184,11 @@ pub fn reindex_books_dir(store: &RuelleStore, books_dir: &Path) -> Result<Reinde
             report.skipped_files += 1;
             continue;
         }
-        let doc = match catch_unwind(AssertUnwindSafe(|| BookDocument::open(&path))) {
-            Ok(Ok(doc)) => doc,
+        let opened = catch_unwind(AssertUnwindSafe(|| {
+            BookDocument::open(&path).and_then(|doc| Ok((doc, hash_file(&path)?)))
+        }));
+        let (doc, (file_sha256, file_size)) = match opened {
+            Ok(Ok(opened)) => opened,
             _ => {
                 report.skipped_files += 1;
                 if let Some(signature) = signature {
@@ -201,7 +204,7 @@ pub fn reindex_books_dir(store: &RuelleStore, books_dir: &Path) -> Result<Reinde
 
         let path_str = path.to_string_lossy().to_string();
         if let Some(mut existing) = store
-            .find_book_by_sha256(&doc.file_sha256)
+            .find_book_by_sha256(&file_sha256)
             .map_err(|e| e.to_string())?
         {
             let needs_update =
@@ -216,18 +219,15 @@ pub fn reindex_books_dir(store: &RuelleStore, books_dir: &Path) -> Result<Reinde
             continue;
         }
 
-        let book_id = format!(
-            "local-{}",
-            &doc.file_sha256[..16.min(doc.file_sha256.len())]
-        );
+        let book_id = format!("local-{}", &file_sha256[..16.min(file_sha256.len())]);
         let book = StoredBook {
             id: book_id,
             title: doc.title,
             author: doc.author,
             format: doc.format.as_str().to_string(),
             file_path: Some(path_str),
-            file_sha256: doc.file_sha256,
-            file_size: doc.file_size,
+            file_sha256,
+            file_size,
             cover_sha256: None,
             shelf_tags: vec!["Sideloaded".into()],
             reading_status: "unread".into(),

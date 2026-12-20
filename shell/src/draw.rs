@@ -2375,7 +2375,7 @@ pub fn draw_epub_image_at(
     dark: bool,
     is_color: bool,
 ) {
-    let key = format!("{}\0{}\0{}", doc.file_sha256, href, dark);
+    let key = format!("{}\0{}\0{}", doc.file_key, href, dark);
     let cached = RICH_IMAGE_CACHE.with(|cell| {
         let cache = cell.borrow();
         cache

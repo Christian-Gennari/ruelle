@@ -46,6 +46,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static ALLOCATOR: CountingAlloc = CountingAlloc;
 
+/// The allocation peak is per process, so the tests must not overlap.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct MemGuard {
     baseline: usize,
 }
@@ -210,6 +213,7 @@ fn assert_bounded_result(result: Option<tiny_skia::Pixmap>, label: &str) {
 
 #[test]
 fn hostile_images_stay_bounded_and_fast() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // Empty input.
     run_case("empty image", 500, MB, || {
         assert!(decode_image_to_pixmap(b"").is_none());
@@ -321,6 +325,7 @@ fn hostile_images_stay_bounded_and_fast() {
 /// Left half dark, right half light: a reduced image must keep both.
 #[test]
 fn large_pictures_are_shown_at_a_reduced_size() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (w, h) = (2601u32, 3301u32);
     let level = |x: u32| if x < w / 2 { 40u8 } else { 200 };
     let gray: Vec<u8> = (0..h).flat_map(|_| (0..w).map(level)).collect();
