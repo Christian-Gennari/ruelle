@@ -457,33 +457,34 @@ pub mod ink {
         Color::from_rgba8(v, v, v, 255)
     }
 
-    /// Text, rules and the full stop.
+    /// Text, rules and the full stop. Pure white on dark pages keeps the
+    /// 4-bit e-ink panel at its top white level instead of one level below.
     pub fn ink() -> Color {
-        gray(if dark_mode() { 238 } else { 17 })
+        gray(if dark_mode() { 255 } else { 17 })
     }
     /// Bookcloth: dark covers and the sleep screen.
     pub fn cloth() -> Color {
         gray(if dark_mode() { 30 } else { 43 })
     }
-    /// Secondary text (11.3:1 on dark paper, 7.5:1 on light paper).
+    /// Secondary text (13.9:1 on dark paper, 7.5:1 on light paper).
     pub fn muted() -> Color {
-        gray(if dark_mode() { 190 } else { 68 })
+        gray(if dark_mode() { 216 } else { 68 })
     }
-    /// Tertiary text: inactive tabs, numerals (7.1:1 on dark paper).
+    /// Tertiary text: inactive tabs, numerals (9.6:1 on dark paper).
     pub fn faint() -> Color {
-        gray(if dark_mode() { 150 } else { 107 })
+        gray(if dark_mode() { 184 } else { 107 })
     }
     /// Linen: mid-gray covers and pending timeline rules.
     pub fn linen() -> Color {
-        gray(if dark_mode() { 128 } else { 138 })
+        gray(if dark_mode() { 152 } else { 138 })
     }
     /// Hairline rules between rows.
     pub fn rule() -> Color {
-        gray(if dark_mode() { 110 } else { 153 })
+        gray(if dark_mode() { 128 } else { 153 })
     }
     /// Light hairlines and the Amber pen wash.
     pub fn wash() -> Color {
-        gray(if dark_mode() { 60 } else { 217 })
+        gray(if dark_mode() { 64 } else { 217 })
     }
     /// Quiet fills: keyboard bed, note preview.
     pub fn quiet() -> Color {
@@ -3339,13 +3340,26 @@ mod tests {
         assert_eq!(channel(ink::paper()), 255);
         set_dark_mode(true);
         assert_eq!(channel(ink::paper()), 0);
-        assert_eq!(channel(ink::ink()), 238);
-        assert_eq!(channel(ink::muted()), 190);
-        assert_eq!(channel(ink::faint()), 150);
-        assert_eq!(channel(ink::rule()), 110);
-        assert_eq!(channel(ink::wash()), 60);
+        assert_eq!(channel(ink::ink()), 255);
+        assert_eq!(channel(ink::muted()), 216);
+        assert_eq!(channel(ink::faint()), 184);
+        assert_eq!(channel(ink::linen()), 152);
+        assert_eq!(channel(ink::rule()), 128);
+        assert_eq!(channel(ink::wash()), 64);
         assert_eq!(channel(ink::quiet()), 24);
         set_dark_mode(previous);
+    }
+
+    #[test]
+    fn dark_primary_text_is_full_white_on_black() {
+        let previous = dark_mode();
+        set_dark_mode(true);
+        let paper = channel(ink::paper());
+        let ink_channel = channel(ink::ink());
+        let ratio = contrast(ink_channel, paper);
+        set_dark_mode(previous);
+        assert_eq!(ink_channel, 255);
+        assert!(ratio >= 20.0, "dark ink contrast {ratio}");
     }
 
     #[test]

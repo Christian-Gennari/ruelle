@@ -72,6 +72,11 @@ pub enum Action {
     HighlightsPrevPage,
     HighlightsNextPage,
     JumpToChapter(usize),
+    FollowLink {
+        chapter_index: usize,
+        paragraph_index: usize,
+        char_offset: usize,
+    },
     ToggleTypography,
     FontLarger,
     FontSmaller,
@@ -2014,6 +2019,18 @@ impl Shell {
                 self.state.jump_to_chapter(ch);
                 self.render(display, RefreshMode::Full);
             }
+            Action::FollowLink {
+                chapter_index,
+                paragraph_index,
+                char_offset,
+            } => {
+                if self
+                    .state
+                    .follow_link(chapter_index, paragraph_index, char_offset)
+                {
+                    self.render(display, RefreshMode::Full);
+                }
+            }
             Action::ToggleTypography => {
                 self.state.typography_sheet_open = !self.state.typography_sheet_open;
                 self.state.toc_open = false;
@@ -2802,6 +2819,8 @@ impl Shell {
                     self.state.screen != Screen::Reader,
                     self.state.screen != Screen::Reader,
                 ),
+                // In-page note and index links follow the text line box.
+                Action::FollowLink { .. } => (false, false),
                 Action::KeyChar(_)
                 | Action::KeyBackspace
                 | Action::ToggleShift

@@ -614,6 +614,9 @@ fn tap_size_exception(
         {
             Some("in-page highlighted word line follows text line height")
         }
+        Action::FollowLink { .. } if shell.state.screen == Screen::Reader => {
+            Some("in-page note link follows text line height")
+        }
         _ => None,
     }
 }

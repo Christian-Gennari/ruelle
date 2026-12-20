@@ -578,6 +578,8 @@ impl BookDocument {
                 paragraphs: vec![crate::layout::RichParagraph::default()],
                 trailing: Box::new([]),
                 language: book_language,
+                href: "empty.xhtml".into(),
+                anchors: Box::new([]),
             });
         }
 

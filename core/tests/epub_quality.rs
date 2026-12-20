@@ -469,6 +469,92 @@ fn rich_fixture_keeps_text_structure_and_media_metadata() {
         .any(|d| matches!(d, layout::Decoration::Image { .. }))));
 }
 
+#[test]
+fn noteref_links_resolve_to_the_note_paragraph_and_keep_their_text_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rich.epub");
+    rich_fixture_epub(&path);
+    let doc = BookDocument::open(&path).unwrap();
+    let rich = layout::rich_document(&doc).expect("rich metadata");
+    let body_idx = doc.chapters[0]
+        .paragraphs
+        .iter()
+        .position(|p| p.contains("A footnote marker sits here"))
+        .expect("paragraph with noteref");
+    let links = rich.chapters[0].paragraphs[body_idx].links();
+    assert_eq!(links.len(), 1);
+    let chars: Vec<char> = doc.chapters[0].paragraphs[body_idx].chars().collect();
+    let text: String = chars[links[0].start as usize..links[0].end as usize]
+        .iter()
+        .collect();
+    assert_eq!(text, "1");
+    let note_idx = doc.chapters[0]
+        .paragraphs
+        .iter()
+        .position(|p| p.starts_with("1. A footnote body"))
+        .expect("note paragraph");
+    assert_eq!(
+        links[0].target,
+        Some(layout::LinkTarget {
+            chapter_index: 0,
+            paragraph_index: note_idx,
+            char_offset: 0,
+        })
+    );
+}
+
+fn write_link_fixture(path: &Path) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut z = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default();
+    z.start_file("META-INF/container.xml", opts).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+    z.start_file("OEBPS/content.opf", opts).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Links</dc:title><dc:language>en</dc:language></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="notes" href="notes.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="notes"/></spine></package>"#).unwrap();
+    z.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><p>First sentence with a<a id="ref-1" class="noteref" href="notes.xhtml#note-1"><sup>*</sup></a> note and <a href="https://example.com">web</a>.</p></body></html>"#).unwrap();
+    z.start_file("OEBPS/notes.xhtml", opts).unwrap();
+    z.write_all(br#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Notes</h1><p id="note-1">The note text. <a href="ch1.xhtml#ref-1">Back</a></p></body></html>"#).unwrap();
+    z.finish().unwrap();
+}
+
+#[test]
+fn cross_chapter_links_and_backrefs_resolve_and_external_links_stay_inert() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("links.epub");
+    write_link_fixture(&path);
+    let doc = BookDocument::open(&path).unwrap();
+    let rich = layout::rich_document(&doc).expect("rich metadata");
+    assert_eq!(doc.chapters.len(), 2);
+    let body = &rich.chapters[0].paragraphs[0];
+    let links = body.links();
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[1].target, None, "external links are not tappable");
+    let chars: Vec<char> = doc.chapters[0].paragraphs[0].chars().collect();
+    let text: String = chars[links[0].start as usize..links[0].end as usize]
+        .iter()
+        .collect();
+    assert_eq!(text, "*");
+    assert_eq!(
+        links[0].target,
+        Some(layout::LinkTarget {
+            chapter_index: 1,
+            paragraph_index: 1,
+            char_offset: 0,
+        })
+    );
+    let note_links = rich.chapters[1].paragraphs[1].links();
+    assert_eq!(note_links.len(), 1);
+    assert_eq!(
+        note_links[0].target,
+        Some(layout::LinkTarget {
+            chapter_index: 0,
+            paragraph_index: 0,
+            char_offset: links[0].start as usize,
+        })
+    );
+}
+
 struct FixedGlyphMeasure;
 
 impl GlyphMeasure for FixedGlyphMeasure {

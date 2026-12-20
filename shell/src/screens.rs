@@ -2990,6 +2990,43 @@ impl Shell {
                             line_imgs,
                         );
                     }
+                    if !self.reader_has_modal() {
+                        for link in para.links() {
+                            let Some(target) = link.target else {
+                                continue;
+                            };
+                            let lo = (link.start as usize).max(line.start_char as usize);
+                            let hi = (link.end as usize).min(line.end_char as usize);
+                            if lo >= hi {
+                                continue;
+                            }
+                            let local_lo = (lo - line.start_char as usize).min(char_count);
+                            let local_hi = (hi - line.start_char as usize).min(char_count);
+                            let sx = char_x[local_lo];
+                            let ex = boundary_before_image(
+                                line.start_char + local_hi as u32,
+                                char_x[local_hi],
+                            );
+                            let pad_x = m.px(6.0);
+                            let min_w = m.px(44.0);
+                            let inset = ((min_w - (ex - sx)) / 2.0).max(0.0);
+                            let x = (sx - pad_x - inset).max(0.0);
+                            let width = ((ex - sx) + inset * 2.0 + pad_x * 2.0).max(min_w);
+                            let top = (y - font_size * 0.95).max(0.0);
+                            let height = line_h.max(m.px(28.0));
+                            self.register_hit(
+                                x,
+                                top,
+                                width,
+                                height,
+                                Action::FollowLink {
+                                    chapter_index: target.chapter_index,
+                                    paragraph_index: target.paragraph_index,
+                                    char_offset: target.char_offset,
+                                },
+                            );
+                        }
+                    }
                     for img in line_imgs {
                         if let Some(orig) = para.inline_images().get(img.image_index as usize) {
                             crate::draw::draw_epub_image_at(

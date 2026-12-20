@@ -1657,8 +1657,11 @@ fn audit_case(
         }
         let reader_highlight = matches!(action, Action::OpenHighlight(_))
             && built.shell.state.screen == Screen::Reader;
+        let reader_link = matches!(action, Action::FollowLink { .. })
+            && built.shell.state.screen == Screen::Reader;
         if !is_small_target_exempt(action)
             && !reader_highlight
+            && !reader_link
             && (rect.width < min_tap || rect.height < min_tap)
         {
             faults.push(Fault::new(

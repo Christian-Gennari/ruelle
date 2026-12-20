@@ -3,9 +3,9 @@
 //! inline styles, language, images and soft-hyphen opportunities.
 
 use super::{
-    Align, BlockKind, BlockStyle, Decoration, InlineImage, InlineSpan, InlineStyle, ParaExtra,
-    RichChapter, RichParagraph, TableCell, TableRowMeta, BLOCK_ASIDE, BLOCK_BOLD, BLOCK_CODE,
-    BLOCK_ITALIC, BLOCK_KEEP_WITH_NEXT,
+    Align, BlockKind, BlockStyle, ChapterAnchor, Decoration, InlineImage, InlineLink, InlineSpan,
+    InlineStyle, ParaExtra, RichChapter, RichParagraph, TableCell, TableRowMeta, BLOCK_ASIDE,
+    BLOCK_BOLD, BLOCK_CODE, BLOCK_ITALIC, BLOCK_KEEP_WITH_NEXT,
 };
 use crate::hyphenation::Language;
 use quick_xml::events::Event;
@@ -34,6 +34,8 @@ struct TagAttrs {
     role: Option<String>,
     colspan: Option<String>,
     rowspan: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
 }
 
 impl TagAttrs {
@@ -60,6 +62,8 @@ impl TagAttrs {
                 b"role" => out.role = Some(val),
                 b"colspan" => out.colspan = Some(val),
                 b"rowspan" => out.rowspan = Some(val),
+                b"id" => out.id = Some(val),
+                b"name" => out.name = Some(val),
                 _ => {}
             }
         }
@@ -284,6 +288,7 @@ struct Builder {
     pre_indent: u32,
     pre_line_has_content: bool,
     pre_line_indent_pushed: bool,
+    links: Vec<InlineLink>,
 }
 
 impl Builder {
@@ -405,6 +410,8 @@ struct ParserState<'a> {
     open_cells: Vec<(usize, usize)>,
     pending_row: Option<RowBuild>,
     pending_dt_icon: Option<InlineImage>,
+    anchors: Vec<ChapterAnchor>,
+    link_stack: Vec<(u32, Option<Box<str>>)>,
 }
 
 impl<'a> ParserState<'a> {
@@ -416,6 +423,73 @@ impl<'a> ParserState<'a> {
             }
         }
         InlineStyle(bits)
+    }
+
+    fn record_anchor(&mut self, id: &str) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.anchors.push(ChapterAnchor {
+            id: id.into(),
+            paragraph_index: self.rich_paragraphs.len() as u32,
+            char_offset: self.builder.char_count,
+        });
+    }
+
+    fn record_block_anchor(&mut self, attrs: &TagAttrs) {
+        if let Some(id) = attrs.id.as_deref() {
+            self.record_anchor(id);
+        }
+    }
+
+    fn record_inline_anchor(&mut self, attrs: &TagAttrs) {
+        if attrs.id.is_none() && attrs.name.is_none() {
+            return;
+        }
+        self.builder.flush_pending_space();
+        if let Some(id) = attrs.id.as_deref() {
+            self.record_anchor(id);
+        }
+        if let Some(name) = attrs.name.as_deref() {
+            self.record_anchor(name);
+        }
+    }
+
+    fn start_link(&mut self, attrs: &TagAttrs) {
+        let href = attrs
+            .href
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(Box::<str>::from);
+        if href.is_some() || attrs.id.is_some() || attrs.name.is_some() {
+            self.builder.flush_pending_space();
+        }
+        if let Some(id) = attrs.id.as_deref() {
+            self.record_anchor(id);
+        }
+        if let Some(name) = attrs.name.as_deref() {
+            self.record_anchor(name);
+        }
+        self.link_stack.push((self.builder.char_count, href));
+    }
+
+    fn finish_link(&mut self) {
+        let Some((start, href)) = self.link_stack.pop() else {
+            return;
+        };
+        let end = self.builder.char_count;
+        if let Some(href) = href {
+            if end > start {
+                self.builder.links.push(InlineLink {
+                    start,
+                    end,
+                    href,
+                    target: None,
+                });
+            }
+        }
     }
 
     fn push_inline(&mut self, tag: &'static str, style: InlineStyle) {
@@ -718,6 +792,7 @@ impl<'a> ParserState<'a> {
             || !builder.inline_images.is_empty()
             || !builder.forced_breaks.is_empty()
             || !builder.pre_line_indents.is_empty()
+            || !builder.links.is_empty()
             || !before.is_empty()
             || table_row.is_some()
             || dd_icon.is_some();
@@ -732,6 +807,7 @@ impl<'a> ParserState<'a> {
                 pre_line_indents: builder.pre_line_indents.into_boxed_slice(),
                 table_row,
                 dd_icon: dd_icon.map(Box::new),
+                links: builder.links.into_boxed_slice(),
             })
         });
         self.paragraphs.push(builder.plain);
@@ -976,6 +1052,7 @@ impl<'a> ParserState<'a> {
         {
             self.flush_current(false);
         }
+        self.record_block_anchor(attrs);
         match tag {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = tag.as_bytes()[1] - b'0';
@@ -1274,6 +1351,32 @@ pub fn resolve_href(chapter_zip_path: &str, href: &str) -> String {
     parts.join("/")
 }
 
+/// Resolve an href from a chapter to the archive path and fragment it names.
+/// Returns `None` for external links, empty hrefs and URI schemes.
+pub fn resolve_link_href(chapter_zip_path: &str, raw: &str) -> Option<(String, String)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with("//") {
+        return None;
+    }
+    let first_delim = raw.find(['/', '?', '#']);
+    if let Some(colon) = raw.find(':') {
+        if first_delim.is_none_or(|d| colon < d) {
+            return None;
+        }
+    }
+    let (path_part, fragment_part) = match raw.split_once('#') {
+        Some((p, f)) => (p, f),
+        None => (raw, ""),
+    };
+    let path_part = path_part.split('?').next().unwrap_or(path_part);
+    let path = if path_part.is_empty() {
+        chapter_zip_path.to_string()
+    } else {
+        resolve_href(chapter_zip_path, path_part)
+    };
+    Some((path, percent_decode(fragment_part)))
+}
+
 fn lower_tag_into<'a>(raw: &[u8], buf: &'a mut [u8; 16]) -> &'a str {
     if raw.len() > buf.len() {
         return "";
@@ -1322,6 +1425,8 @@ pub fn parse_chapter(
         open_cells: Vec::new(),
         pending_row: None,
         pending_dt_icon: None,
+        anchors: Vec::new(),
+        link_stack: Vec::new(),
     };
 
     loop {
@@ -1366,6 +1471,10 @@ pub fn parse_chapter(
                         }
                     } else if state.in_body {
                         // Inline elements.
+                        let attrs = TagAttrs::parse(&e);
+                        if tag != "a" {
+                            state.record_inline_anchor(&attrs);
+                        }
                         match tag {
                             "b" | "strong" => {
                                 let (t, s) = ("b", InlineStyle::BOLD);
@@ -1381,7 +1490,7 @@ pub fn parse_chapter(
                                 state.push_inline("code", InlineStyle::CODE)
                             }
                             "a" => {
-                                let attrs = TagAttrs::parse(&e);
+                                state.start_link(&attrs);
                                 let style = if attrs.is_noteref() {
                                     InlineStyle::SUPERSCRIPT
                                 } else {
@@ -1390,7 +1499,6 @@ pub fn parse_chapter(
                                 state.push_inline("a", style);
                             }
                             "span" => {
-                                let attrs = TagAttrs::parse(&e);
                                 let mods = mods_from_attrs(&attrs);
                                 let mut style = InlineStyle::NONE;
                                 if mods.flags & BLOCK_BOLD != 0 {
@@ -1438,6 +1546,9 @@ pub fn parse_chapter(
                     } else if tag == "img" && state.in_body {
                         let attrs = TagAttrs::parse(&e);
                         state.push_image(&attrs);
+                    } else if state.in_body {
+                        let attrs = TagAttrs::parse(&e);
+                        state.record_inline_anchor(&attrs);
                     }
                 }
             }
@@ -1461,7 +1572,10 @@ pub fn parse_chapter(
                                 "sup" => state.pop_inline("sup"),
                                 "sub" => state.pop_inline("sub"),
                                 "code" | "kbd" | "samp" | "tt" => state.pop_inline("code"),
-                                "a" => state.pop_inline("a"),
+                                "a" => {
+                                    state.pop_inline("a");
+                                    state.finish_link();
+                                }
                                 "span" => state.pop_inline("span"),
                                 _ => {}
                             }
@@ -1514,6 +1628,8 @@ pub fn parse_chapter(
     let rich = RichChapter {
         paragraphs: state.rich_paragraphs,
         trailing: state.pending_before.into_boxed_slice(),
+        href: chapter_zip_path.into(),
+        anchors: state.anchors.into_boxed_slice(),
         language: state.chapter_language.or_else(|| {
             if state.language.is_none() {
                 let sample: String = state
