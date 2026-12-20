@@ -181,7 +181,7 @@ struct HitZone {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct WordBox {
+pub struct WordBox {
     pub rect: Rect,
     pub chapter_index: usize,
     pub paragraph_index: usize,
@@ -444,6 +444,15 @@ struct NotesLayout {
     heights: Vec<f32>,
 }
 
+/// Last wrapped lines of the open note draft so appending a character
+/// re-wraps only the final line instead of the whole 5,000-character note.
+pub(crate) struct NoteWrapCache {
+    text: String,
+    size_bits: u32,
+    width_bits: u32,
+    lines: Vec<String>,
+}
+
 pub struct Shell {
     pub state: AppState,
     fonts: FontPack,
@@ -484,6 +493,10 @@ pub struct Shell {
     pub(crate) last_library_count_label: String,
     pub(crate) last_library_filtered_count: usize,
     notes_layout: Option<NotesLayout>,
+    pub(crate) note_wrap_cache: Option<NoteWrapCache>,
+    /// Highlight whose uncommitted note draft is in `state.note_draft`, so
+    /// leaving and reopening the same note keeps what was typed until Cancel.
+    note_draft_target: Option<String>,
 }
 
 fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height: u32, rect: Rect) {
@@ -582,6 +595,8 @@ impl Shell {
             last_library_count_label: String::new(),
             last_library_filtered_count: 0,
             notes_layout: None,
+            note_wrap_cache: None,
+            note_draft_target: None,
         }
     }
 
@@ -890,6 +905,23 @@ impl Shell {
             .filter(|z| z.rect.contains(x, y) && !skip(&z.action));
         let top = hits.next()?;
         if top.drawn.contains(x, y) {
+            if matches!(top.action, Action::OpenHighlight(_)) {
+                // With overlapping highlights (one inside another), the
+                // smallest mark under the finger is the specific one.
+                let specific = self
+                    .hit_zones
+                    .iter()
+                    .filter(|z| {
+                        matches!(z.action, Action::OpenHighlight(_))
+                            && z.rect.contains(x, y)
+                            && z.drawn.contains(x, y)
+                            && !skip(&z.action)
+                    })
+                    .min_by_key(|z| z.drawn.width as u64 * z.drawn.height as u64);
+                if let Some(zone) = specific {
+                    return Some(zone.action.clone());
+                }
+            }
             return Some(top.action.clone());
         }
         let contains = |outer: Rect, inner: Rect| {
@@ -908,8 +940,8 @@ impl Shell {
     fn highlight_at(&self, x: i32, y: i32) -> Option<Action> {
         self.hit_zones
             .iter()
-            .rev()
-            .find(|z| matches!(z.action, Action::OpenHighlight(_)) && z.rect.contains(x, y))
+            .filter(|z| matches!(z.action, Action::OpenHighlight(_)) && z.rect.contains(x, y))
+            .min_by_key(|z| z.drawn.width as u64 * z.drawn.height as u64)
             .map(|z| z.action.clone())
     }
 
@@ -1429,15 +1461,31 @@ impl Shell {
         x: i32,
         y: i32,
     ) -> Option<WordBox> {
-        let mut best: Option<(i64, WordBox)> = None;
-        for w in self
+        let words: Vec<WordBox> = self
             .word_boxes
             .iter()
+            .copied()
             .filter(|w| w.chapter_index == chapter_index && w.paragraph_index == paragraph_index)
-        {
-            if w.rect.contains(x, y) {
-                return Some(*w);
-            }
+            .collect();
+        if let Some(w) = words.iter().find(|w| w.rect.contains(x, y)) {
+            return Some(*w);
+        }
+        let top = words.iter().map(|w| w.rect.y).min()?;
+        let bottom = words
+            .iter()
+            .map(|w| w.rect.y + w.rect.height)
+            .max()
+            .unwrap_or(top);
+        // A finger that crossed into another paragraph clamps the selection
+        // to the first or last word of the paragraph where it started.
+        if y <= top as i32 {
+            return words.iter().min_by_key(|w| w.start_char).copied();
+        }
+        if y >= bottom as i32 {
+            return words.iter().max_by_key(|w| w.end_char).copied();
+        }
+        let mut best: Option<(i64, WordBox)> = None;
+        for w in words {
             let cx = (w.rect.x + w.rect.width / 2) as i64;
             let cy = (w.rect.y + w.rect.height / 2) as i64;
             // Weight vertical distance more strongly so words on the target line win.
@@ -1445,7 +1493,7 @@ impl Shell {
             let dy = (y as i64 - cy) * 4;
             let d2 = dx * dx + dy * dy;
             if best.is_none_or(|(bd, _)| d2 < bd) {
-                best = Some((d2, *w));
+                best = Some((d2, w));
             }
         }
         best.map(|(_, w)| w)
@@ -1481,6 +1529,12 @@ impl Shell {
     /// Word rectangles on the reader page from the last render.
     pub fn word_areas(&self) -> Vec<Rect> {
         self.word_boxes.iter().map(|w| w.rect).collect()
+    }
+
+    /// Word hit boxes (with paragraph character offsets) from the last render.
+    #[doc(hidden)]
+    pub fn word_boxes(&self) -> &[WordBox] {
+        &self.word_boxes
     }
 
     pub fn apply_action<D: Display>(&mut self, action: Action, display: &mut D) {
@@ -2137,6 +2191,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::DeleteActiveHighlight => {
+                self.note_draft_target = None;
                 self.state.delete_active_highlight();
                 self.render(display, RefreshMode::Partial);
             }
@@ -2174,13 +2229,16 @@ impl Shell {
             }
             Action::OpenNoteComposer => {
                 self.clear_word_selection_state();
-                let existing = self
+                let active = self
                     .state
                     .active_highlight_index
-                    .and_then(|i| self.state.highlights.get(i))
-                    .map(|h| h.note.clone())
-                    .unwrap_or_default();
-                self.state.note_draft = existing;
+                    .and_then(|i| self.state.highlights.get(i));
+                let target = active.map(|h| h.id.clone());
+                let existing = active.map(|h| h.note.clone()).unwrap_or_default();
+                if target.is_none() || self.note_draft_target != target {
+                    self.state.note_draft = existing;
+                    self.note_draft_target = target;
+                }
                 self.state.kbd_shift = false;
                 self.state.kbd_symbols = false;
                 self.state.screen = Screen::NoteComposer;
@@ -2303,9 +2361,18 @@ impl Shell {
             }
             Action::CommitNote => {
                 self.state.commit_note_draft();
+                self.note_draft_target = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::CancelNote => {
+                let existing = self
+                    .state
+                    .active_highlight_index
+                    .and_then(|i| self.state.highlights.get(i))
+                    .map(|h| h.note.clone())
+                    .unwrap_or_default();
+                self.state.note_draft = existing;
+                self.note_draft_target = None;
                 self.state.screen = Screen::Reader;
                 self.state.annotation_sheet_open = true;
                 self.render(display, RefreshMode::Partial);
