@@ -1428,97 +1428,184 @@ pub fn decode_image_to_pixmap(bytes: &[u8]) -> Option<Pixmap> {
     decode_image_to_pixmap_with_fonts(bytes, None)
 }
 
+/// Largest image payload handed to the decoder.
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest image side the decoder will accept.
+const MAX_IMAGE_DIM: u32 = 8000;
+/// Largest source image. Its pixels are never all held at once, except for
+/// the coefficients of a progressive JPEG.
+const MAX_SOURCE_PIXELS: u64 = 24_000_000;
+/// Largest decoded image (16 MB). More pixels than this are reduced while
+/// decoding; a Kobo screen has at most 2.7 million.
+const MAX_IMAGE_PIXELS: u64 = 4_000_000;
+
+fn image_size_ok(w: u64, h: u64) -> bool {
+    w > 0
+        && h > 0
+        && w <= u64::from(MAX_IMAGE_DIM)
+        && h <= u64::from(MAX_IMAGE_DIM)
+        && w * h <= MAX_SOURCE_PIXELS
+}
+
 /// Decode PNG, JPEG or simple SVG bytes. SVG text uses the bundled fonts when
-/// a `FontPack` is supplied.
+/// a `FontPack` is supplied. Very large images come back at a reduced size.
 pub fn decode_image_to_pixmap_with_fonts(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
     if let Some(pm) = try_decode_svg(bytes, fonts) {
         return Some(pm);
     }
-    const MAX_DIM: u32 = 6000;
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().ok()?;
+        return decode_png(bytes);
+    }
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return decode_jpeg(bytes);
+    }
+    None
+}
+
+fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let (w, h, interlaced) = {
         let info = reader.info();
-        let (w, h) = (info.width, info.height);
-        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        (info.width, info.height, info.interlaced)
+    };
+    if !image_size_ok(u64::from(w), u64::from(h)) {
+        return None;
+    }
+    let (color, _) = reader.output_color_type();
+    let channels = match color {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => return None,
+    };
+    let mut out = ReducingPixmap::new(w, h)?;
+    if interlaced {
+        // Interlaced rows arrive out of order, so the whole frame is needed.
+        if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return None;
         }
         let mut buf = vec![0u8; reader.output_buffer_size()];
-        let out_info = reader.next_frame(&mut buf).ok()?;
-        let raw = &buf[..out_info.buffer_size()];
-        let mut pm = Pixmap::new(w, h)?;
-        let dst = pm.data_mut();
-        match out_info.color_type {
-            png::ColorType::Rgba => {
-                for (src_px, dst_px) in raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    composite_over_paper(src_px[0], src_px[1], src_px[2], src_px[3], dst_px);
-                }
-            }
-            png::ColorType::Rgb => {
-                for (src_px, dst_px) in raw
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    dst_px[0] = src_px[0];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[2];
-                    dst_px[3] = 255;
-                }
-            }
-            png::ColorType::GrayscaleAlpha => {
-                for (src_px, dst_px) in raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    composite_over_paper(src_px[0], src_px[0], src_px[0], src_px[1], dst_px);
-                }
-            }
-            png::ColorType::Grayscale => {
-                for (&g, dst_px) in raw.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
-                    dst_px[0] = g;
-                    dst_px[1] = g;
-                    dst_px[2] = g;
-                    dst_px[3] = 255;
-                }
-            }
-            png::ColorType::Indexed => return None,
+        let info = reader.next_frame(&mut buf).ok()?;
+        for row in buf[..info.buffer_size()].chunks_exact(info.line_size) {
+            out.push_row(row, channels);
         }
-        return Some(pm);
+    } else {
+        while let Some(row) = reader.next_row().ok()? {
+            out.push_row(row.data(), channels);
+        }
     }
+    Some(out.pixmap)
+}
 
-    if bytes.starts_with(&[0xFF, 0xD8]) {
-        use zune_jpeg::zune_core::colorspace::ColorSpace;
-        use zune_jpeg::zune_core::options::DecoderOptions;
-        let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
-        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(bytes, opts);
+fn decode_jpeg(bytes: &[u8]) -> Option<Pixmap> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::{JpegDecoder, JpegScale};
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    let pixels = w as u64 * h as u64;
+    if !image_size_ok(w as u64, h as u64) {
+        return None;
+    }
+    if pixels > MAX_IMAGE_PIXELS {
+        let scale = if pixels > MAX_IMAGE_PIXELS * 4 {
+            JpegScale::Quarter
+        } else {
+            JpegScale::Half
+        };
+        let options = options.jpeg_set_scale(Some(scale));
+        decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
         decoder.decode_headers().ok()?;
-        let (w, h) = decoder.dimensions()?;
-        if w == 0 || h == 0 || w as u32 > MAX_DIM || h as u32 > MAX_DIM {
-            return None;
+    }
+    let (w, h) = decoder.output_dimensions()?;
+    let mut rgba = decoder.decode().ok()?;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    Pixmap::from_vec(rgba, tiny_skia::IntSize::from_wh(w as u32, h as u32)?)
+}
+
+/// Takes image rows from the top and keeps the mean of each `step` x `step`
+/// block, so a large image never needs its full size in memory.
+struct ReducingPixmap {
+    pixmap: Pixmap,
+    step: usize,
+    src_w: usize,
+    src_h: usize,
+    row: usize,
+    sums: Vec<[u32; 3]>,
+}
+
+impl ReducingPixmap {
+    fn new(w: u32, h: u32) -> Option<Self> {
+        let mut step = 1u32;
+        while u64::from(w.div_ceil(step)) * u64::from(h.div_ceil(step)) > MAX_IMAGE_PIXELS {
+            step += 1;
         }
-        let rgba = decoder.decode().ok()?;
-        let mut pm = Pixmap::new(w as u32, h as u32)?;
-        let dst = pm.data_mut();
-        if rgba.len() == dst.len() {
-            dst.copy_from_slice(&rgba);
-            for px in dst.as_chunks_mut::<4>().0 {
-                px[3] = 255;
-            }
-            return Some(pm);
-        }
+        let pixmap = Pixmap::new(w.div_ceil(step), h.div_ceil(step))?;
+        Some(Self {
+            sums: vec![[0; 3]; pixmap.width() as usize],
+            pixmap,
+            step: step as usize,
+            src_w: w as usize,
+            src_h: h as usize,
+            row: 0,
+        })
     }
 
-    None
+    fn push_row(&mut self, row: &[u8], channels: usize) {
+        if self.row >= self.src_h {
+            return;
+        }
+        let width = self.pixmap.width() as usize;
+        let out_y = self.row / self.step;
+        let dst = &mut self.pixmap.data_mut()[out_y * width * 4..][..width * 4];
+        let dst = dst.as_chunks_mut::<4>().0;
+        let opaque = |px: &[u8]| {
+            let mut out = [0u8; 4];
+            match *px {
+                [g] => out = [g, g, g, 255],
+                [g, a] => composite_over_paper(g, g, g, a, &mut out),
+                [r, g, b] => out = [r, g, b, 255],
+                [r, g, b, a] => composite_over_paper(r, g, b, a, &mut out),
+                _ => {}
+            }
+            out
+        };
+        let pixels = row.chunks_exact(channels).take(self.src_w).map(opaque);
+        self.row += 1;
+        if self.step == 1 {
+            for (dst, px) in dst.iter_mut().zip(pixels) {
+                *dst = px;
+            }
+            return;
+        }
+        for (x, px) in pixels.enumerate() {
+            let sum = &mut self.sums[x / self.step];
+            for (sum, value) in sum.iter_mut().zip(px) {
+                *sum += u32::from(value);
+            }
+        }
+        let block_h = self.row - out_y * self.step;
+        if block_h == self.step || self.row == self.src_h {
+            for (x, (dst, sum)) in dst.iter_mut().zip(&mut self.sums).enumerate() {
+                let block_w = self.step.min(self.src_w - x * self.step);
+                let count = (block_w * block_h) as u32;
+                let mean = |v: u32| ((v + count / 2) / count) as u8;
+                *dst = [mean(sum[0]), mean(sum[1]), mean(sum[2]), 255];
+                *sum = [0; 3];
+            }
+        }
+    }
 }
 
 fn composite_over_paper(r: u8, g: u8, b: u8, a: u8, dst: &mut [u8; 4]) {
@@ -2362,9 +2449,24 @@ fn xml_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Largest SVG coordinate or length accepted.
+const MAX_SVG_NUMBER: f32 = 1_000_000.0;
+/// Largest SVG output side (pixels).
+const MAX_SVG_SIDE: f32 = 1600.0;
+/// Largest SVG transform ratio accepted from viewBox units to pixels.
+const MAX_SVG_SCALE: f32 = 10_000.0;
+/// Most SVG elements rasterised from one file.
+const MAX_SVG_ELEMENTS: usize = 20_000;
+/// Most tokens accepted in one path `d` attribute.
+const MAX_SVG_PATH_TOKENS: usize = 100_000;
+/// Longest text label drawn from one SVG `<text>` element (bytes).
+const MAX_SVG_TEXT_BYTES: usize = 4096;
+
 fn parse_svg_num(raw: &str) -> Option<f32> {
     let t = raw.trim().trim_end_matches("px").trim();
-    t.parse::<f32>().ok()
+    t.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && v.abs() <= MAX_SVG_NUMBER)
 }
 
 fn parse_svg_color(raw: &str) -> Option<Color> {
@@ -2373,6 +2475,9 @@ fn parse_svg_color(raw: &str) -> Option<Color> {
         return None;
     }
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         let parse = |a: &str| u8::from_str_radix(a, 16).ok();
         return match hex.len() {
             3 => {
@@ -2450,7 +2555,12 @@ fn svg_path_data(d: &str) -> Option<tiny_skia::Path> {
     let mut cx = 0.0f32;
     let mut cy = 0.0f32;
     let mut started = false;
+    let mut seen = 0usize;
     while let Some(tok) = tokens.next() {
+        seen += 1;
+        if seen > MAX_SVG_PATH_TOKENS {
+            return None;
+        }
         if tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
             cmd = tok.chars().next().unwrap();
             if cmd == 'Z' || cmd == 'z' {
@@ -2458,7 +2568,7 @@ fn svg_path_data(d: &str) -> Option<tiny_skia::Path> {
                 continue;
             }
         }
-        let num = |t: Option<&str>| t.and_then(|s| s.parse::<f32>().ok());
+        let num = |t: Option<&str>| t.and_then(parse_svg_num);
         match cmd {
             'M' | 'm' => {
                 let x = num(Some(tok))?;
@@ -2543,9 +2653,13 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
             let nums: Vec<f32> = v
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter_map(|n| n.parse().ok())
+                .filter(|v: &f32| v.is_finite() && v.abs() <= MAX_SVG_NUMBER)
                 .collect();
-            (nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0)
-                .then_some((nums[0], nums[1], nums[2], nums[3]))
+            if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                Some((nums[0], nums[1], nums[2], nums[3]))
+            } else {
+                None
+            }
         });
     let (vbx, vby, vbw, vbh) = vb.unwrap_or((0.0, 0.0, 600.0, 900.0));
     let w = xml_attr(root_tag, "width")
@@ -2556,19 +2670,34 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
         .and_then(|s| parse_svg_num(&s))
         .filter(|v| *v > 0.0)
         .unwrap_or(vbh);
-    let cap = 1600.0f32;
-    let scale = (cap / w.max(h)).clamp(0.01, 1.0);
-    let out_w = (w * scale).round().max(1.0) as u32;
-    let out_h = (h * scale).round().max(1.0) as u32;
+    let max_dim = w.max(h);
+    let scale = if max_dim > MAX_SVG_SIDE {
+        MAX_SVG_SIDE / max_dim
+    } else {
+        1.0
+    };
+    let out_w = (w * scale).round().clamp(1.0, MAX_SVG_SIDE) as u32;
+    let out_h = (h * scale).round().clamp(1.0, MAX_SVG_SIDE) as u32;
     let mut pm = Pixmap::new(out_w, out_h)?;
     pm.fill(Color::WHITE);
     let sx = out_w as f32 / vbw;
     let sy = out_h as f32 / vbh;
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || sx <= 0.0
+        || sy <= 0.0
+        || sx > MAX_SVG_SCALE
+        || sy > MAX_SVG_SCALE
+    {
+        return None;
+    }
     let tx = |x: f32| (x - vbx) * sx;
     let ty = |y: f32| (y - vby) * sy;
 
     let mut i = svg_tag_end + 1;
     let lower = text.to_ascii_lowercase();
+    let mut elements = 0usize;
+    let mut has_text_close = true;
     while let Some(rel_start) = lower[i..].find('<') {
         let start = i + rel_start;
         let Some(rel_end) = text[start..].find('>') else {
@@ -2577,6 +2706,10 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
         let end = start + rel_end;
         let tag_content = text[start + 1..end].trim();
         i = end + 1;
+        elements += 1;
+        if elements > MAX_SVG_ELEMENTS {
+            break;
+        }
         if tag_content.is_empty() || tag_content.starts_with('!') || tag_content.starts_with('?') {
             continue;
         }
@@ -2679,13 +2812,13 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
             }),
             "path" => get_attr("d").and_then(|d| svg_path_data(&d)),
             "text" => {
-                if !self_close {
+                if !self_close && has_text_close {
                     if let Some(close_rel) = lower[i..].find("</text>") {
                         let content_start = i;
                         let content_end = i + close_rel;
                         let content = text[content_start..content_end].trim();
                         if let Some(fonts) = fonts {
-                            if !content.is_empty() {
+                            if !content.is_empty() && content.len() <= MAX_SVG_TEXT_BYTES {
                                 let x =
                                     get_attr("x").and_then(|v| parse_svg_num(&v)).unwrap_or(0.0);
                                 let y =
@@ -2712,6 +2845,8 @@ fn try_decode_svg(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
                             }
                         }
                         i = content_end + "</text>".len();
+                    } else {
+                        has_text_close = false;
                     }
                 }
                 continue;

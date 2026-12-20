@@ -99,6 +99,12 @@ struct StyleMods {
     footnote: bool,
 }
 
+/// Largest CSS length in ems kept from a book. Positional values above this
+/// would push layout coordinates to infinity; normal book styles stay far below.
+const MAX_CSS_EM: f32 = 64.0;
+/// Largest width or height attribute / SVG dimension kept for an image.
+const MAX_IMAGE_DIMENSION: u32 = 20_000;
+
 fn parse_length_em(raw: &str) -> Option<f32> {
     let s = raw.trim().to_ascii_lowercase();
     let (num, factor) = if let Some(v) = s.strip_suffix("em") {
@@ -114,7 +120,11 @@ fn parse_length_em(raw: &str) -> Option<f32> {
     } else {
         (s.as_str(), 1.0)
     };
-    num.trim().parse::<f32>().ok().map(|v| v * factor)
+    let value = num.trim().parse::<f32>().ok()? * factor;
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value.clamp(-MAX_CSS_EM, MAX_CSS_EM))
 }
 
 fn parse_style_attrs(raw: &str, mods: &mut StyleMods) {
@@ -1000,7 +1010,12 @@ impl<'a> ParserState<'a> {
             }
             "ul" | "ol" => {
                 let ordered = tag == "ol";
-                let depth = self.blocks.iter().filter(|c| c.is_list.is_some()).count() as u8;
+                let depth = self
+                    .blocks
+                    .iter()
+                    .rev()
+                    .find_map(|c| c.is_list.map(|(_, depth)| depth.saturating_add(1)))
+                    .unwrap_or(0);
                 self.push_context(tag, mods, Some((ordered, depth)), None);
             }
             "li" => {
@@ -1121,7 +1136,11 @@ impl<'a> ParserState<'a> {
                 let before = self.paragraphs.len();
                 self.flush_current(false);
                 if self.heading.is_none() && self.paragraphs.len() > before {
-                    self.heading = self.paragraphs.last().cloned();
+                    self.heading = self.paragraphs.last().map(|heading| {
+                        crate::reader::truncate_utf8(heading, crate::reader::MAX_METADATA_BYTES)
+                            .trim_end()
+                            .to_string()
+                    });
                 }
                 self.pop_context(tag);
             }
@@ -1201,8 +1220,8 @@ fn parse_px_dim(raw: &str) -> Option<u32> {
     }
     s.parse::<f32>()
         .ok()
-        .filter(|v| *v > 0.0)
-        .map(|v| v.round() as u32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.round().clamp(1.0, MAX_IMAGE_DIMENSION as f32) as u32)
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -1557,7 +1576,7 @@ pub fn image_dimensions(bytes: &[u8], href: &str) -> Option<(u32, u32)> {
     if bytes.len() >= 24 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
         let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
         let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-        if w > 0 && h > 0 && w <= 20_000 && h <= 20_000 {
+        if w > 0 && h > 0 && w <= MAX_IMAGE_DIMENSION && h <= MAX_IMAGE_DIMENSION {
             return Some((w, h));
         }
         return None;
@@ -1608,12 +1627,18 @@ pub fn image_dimensions(bytes: &[u8], href: &str) -> Option<(u32, u32)> {
         let width = svg_attr(tag, "width");
         let height = svg_attr(tag, "height");
         let viewbox = svg_attr(tag, "viewBox").or_else(|| svg_attr(tag, "viewbox"));
+        let max = MAX_IMAGE_DIMENSION as f32;
+        let valid = |v: f32| v.is_finite() && v > 0.0 && v <= max;
         let vb = viewbox.and_then(|v| {
             let nums: Vec<f32> = v
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter_map(|n| n.parse().ok())
                 .collect();
-            (nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0).then_some((nums[2], nums[3]))
+            if nums.len() >= 4 && valid(nums[2]) && valid(nums[3]) {
+                Some((nums[2], nums[3]))
+            } else {
+                None
+            }
         });
         let parse_attr = |s: Option<&str>| {
             s.and_then(|raw| {
@@ -1621,17 +1646,23 @@ pub fn image_dimensions(bytes: &[u8], href: &str) -> Option<(u32, u32)> {
                 if t.ends_with('%') {
                     None
                 } else {
-                    t.parse::<f32>().ok().filter(|v| *v > 0.0)
+                    t.parse::<f32>().ok().filter(|v| valid(*v))
                 }
             })
         };
         let w = parse_attr(width).or(vb.map(|v| v.0));
         let h = parse_attr(height).or(vb.map(|v| v.1));
         if let (Some(w), Some(h)) = (w, h) {
-            return Some((w.round().max(1.0) as u32, h.round().max(1.0) as u32));
+            return Some((
+                w.round().clamp(1.0, max) as u32,
+                h.round().clamp(1.0, max) as u32,
+            ));
         }
         if let Some(w) = parse_attr(width) {
-            return Some((w.round().max(1.0) as u32, (w * 1.5).round() as u32));
+            return Some((
+                w.round().clamp(1.0, max) as u32,
+                (w * 1.5).round().clamp(1.0, max) as u32,
+            ));
         }
         return Some((300, 450));
     }
