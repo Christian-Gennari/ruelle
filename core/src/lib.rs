@@ -5649,12 +5649,73 @@ fn near_paragraphs(hints: &[usize], para_count: usize) -> Vec<usize> {
     out
 }
 
+/// Shortest passage the letters-only search accepts.
+const MIN_COMPACT_CHARS: usize = 12;
+
+/// Finds a long passage by its first and last letters when a few characters
+/// between them differ. The length may differ by about a tenth.
+fn find_by_ends(text: &str, needle: &str) -> Option<(usize, usize)> {
+    const END: usize = 24;
+    if needle.chars().count() < END * 3 {
+        return None;
+    }
+    let head = &needle[..needle.char_indices().nth(END)?.0];
+    let tail = &needle[needle.char_indices().rev().nth(END - 1)?.0..];
+    let slack = needle.len() / 10 + 8;
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(head) {
+        let start = from + rel;
+        from = start + head.len();
+        let want = start + needle.len();
+        let end = text[from..]
+            .match_indices(tail)
+            .map(|(at, _)| from + at + tail.len())
+            .take_while(|&end| end <= want + slack)
+            .min_by_key(|&end| end.abs_diff(want));
+        if let Some(end) = end.filter(|&end| end + slack >= want) {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// Maps bytes `from..to` of a chapter's letters back to its paragraphs.
+fn match_of_letters(
+    chapter_index: usize,
+    flow: &ChapterFlow,
+    letters: &str,
+    from: usize,
+    to: usize,
+) -> Option<TextMatch> {
+    let before = letters[..from].chars().count();
+    let count = letters[from..to].chars().count();
+    let mut kept = flow
+        .text
+        .char_indices()
+        .filter(|(_, c)| c.is_alphanumeric())
+        .skip(before)
+        .take(count);
+    let (first, _) = kept.next()?;
+    let (last, last_char) = kept.last()?;
+    let (start_paragraph, start_char) = flow_source_start(flow, first)?;
+    let (end_paragraph, end_char) = flow_source_end(flow, last + last_char.len_utf8())?;
+    Some(TextMatch {
+        chapter_index,
+        start_paragraph,
+        start_char,
+        end_paragraph,
+        end_char,
+    })
+}
+
 struct HighlightResolver<'a> {
     doc: &'a BookDocument,
     format: BookFormat,
     loaded: bool,
     para_cache: Vec<Vec<Option<Arc<FoldedPara>>>>,
     flow_cache: Vec<Option<Arc<ChapterFlow>>>,
+    /// Letters and digits of each chapter, made when the last search step runs.
+    compact_cache: Vec<Option<Arc<String>>>,
 }
 
 impl<'a> HighlightResolver<'a> {
@@ -5669,6 +5730,7 @@ impl<'a> HighlightResolver<'a> {
                 .map(|c| vec![None; c.paragraphs.len()])
                 .collect(),
             flow_cache: vec![None; doc.chapters.len()],
+            compact_cache: vec![None; doc.chapters.len()],
         }
     }
 
@@ -6030,60 +6092,44 @@ impl<'a> HighlightResolver<'a> {
         if let Some((_, m)) = best {
             return m.place();
         }
-        // Fall back to the old whitespace-insensitive single-paragraph search
-        // for old extraction that inserted spaces around inline tags.
-        for needle in needles.iter() {
-            let flex = needle.replace(' ', "");
-            if flex.chars().count() < MIN_MATCH_CHARS {
-                continue;
-            }
-            for ch in 0..self.doc.chapters.len() {
-                let para_count = self.doc.chapters[ch].paragraphs.len();
-                for p in 0..para_count {
-                    let Some(folded) = self.fold_para(ch, p) else {
-                        continue;
+        // Last: letters and digits only, for other quote marks, spaces around
+        // inline tags and footnote numbers inside the passage.
+        let compact: Vec<String> = needles
+            .iter()
+            .map(|n| {
+                n.chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+            })
+            .filter(|n| n.chars().count() >= MIN_COMPACT_CHARS)
+            .collect();
+        let mut order: Vec<usize> = (0..self.doc.chapters.len()).collect();
+        if let Some(hc) = hint.chapter {
+            order.sort_by_key(|&ch| ch.abs_diff(hc));
+        }
+        for exact in [true, false] {
+            for &ch in &order {
+                let Some(flow) = self.ensure_flow(ch) else {
+                    continue;
+                };
+                let letters = self.compact_cache[ch]
+                    .get_or_insert_with(|| {
+                        Arc::new(flow.text.chars().filter(|c| c.is_alphanumeric()).collect())
+                    })
+                    .clone();
+                for needle in &compact {
+                    let found = if exact {
+                        letters
+                            .find(needle.as_str())
+                            .map(|at| (at, at + needle.len()))
+                    } else {
+                        find_by_ends(&letters, needle)
                     };
-                    let mut compact = String::with_capacity(folded.text.len());
-                    let mut folded_pos = Vec::with_capacity(folded.text.len());
-                    for (i, ch) in folded.text.char_indices() {
-                        if ch == ' ' {
-                            continue;
-                        }
-                        compact.push(ch);
-                        for _ in 0..ch.len_utf8() {
-                            folded_pos.push(i);
-                        }
+                    if let Some(m) =
+                        found.and_then(|(from, to)| match_of_letters(ch, &flow, &letters, from, to))
+                    {
+                        return m.place();
                     }
-                    let Some(byte_start) = compact.find(&flex) else {
-                        continue;
-                    };
-                    let last = byte_start + flex.len() - 1;
-                    let (Some(&folded_start), Some(&folded_last)) =
-                        (folded_pos.get(byte_start), folded_pos.get(last))
-                    else {
-                        continue;
-                    };
-                    let folded_end = folded_last
-                        + folded.text[folded_last..]
-                            .chars()
-                            .next()
-                            .map_or(1, char::len_utf8);
-                    let (Some(start), Some(end)) = (
-                        folded.source_start(folded_start),
-                        folded.source_end(folded_end),
-                    ) else {
-                        continue;
-                    };
-                    if start >= end {
-                        continue;
-                    }
-                    return HighlightPlace::Text {
-                        chapter_index: ch,
-                        start_paragraph: p,
-                        start_char: start,
-                        end_paragraph: p,
-                        end_char: end,
-                    };
                 }
             }
         }

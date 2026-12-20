@@ -1583,3 +1583,65 @@ fn multi_paragraph_marks_draw_all_pens_in_rich_plain_dark_colour_and_reopen() {
     assert_eq!(h.end_char, Some(end));
     let _ = colour_shell.state.highlights.len();
 }
+
+#[test]
+fn passages_with_other_quote_marks_or_a_footnote_number_still_find_their_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let epub = dir.path().join("letters.epub");
+    let db = dir.path().join("letters.db");
+    let first = "‘Then the city grows larger,’ he said, ‘and needs more room than it had before.’";
+    let second = "‘It does,’ I answered, ‘and the guardians must know this.’";
+    let noted = "A careful reader returns to the same page many times.12 Each visit leaves a trace, and the traces together become a map of the reading that no summary can replace.";
+    write_epub(
+        &epub,
+        &[
+            "<p>Opening words of the book.</p>".into(),
+            format!("<p>{first}</p><p>{second}</p>"),
+            format!("<p>{noted}</p>"),
+        ],
+    );
+    let mut state = book_state(&db, &epub);
+    let quotes = "'Then the city grows larger', he said, 'and needs more room than it had before'.'It does', I answered, 'and the guardians must know this.'\\";
+    let footnote = noted.replace("12 Each", " Each");
+    let absent = noted.replace("careful reader", "hurried writer");
+    for (id, text) in [
+        ("quotes", quotes),
+        ("footnote", footnote.as_str()),
+        ("absent", absent.as_str()),
+    ] {
+        seed_annotation_with_id(&state, id, text, None, SourceAnchorKind::Unknown, None);
+    }
+    state.reload_from_store().unwrap();
+    let (shell, _display) = open_shell(state);
+    let letters = |s: &str| -> String { s.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let covered = |id: &str| -> String {
+        let HighlightPlace::Text {
+            chapter_index,
+            start_paragraph,
+            start_char,
+            end_paragraph,
+            end_char,
+        } = highlight_by_id(&shell, id).place
+        else {
+            panic!("{id} has no text place");
+        };
+        let paras = &shell.state.books[0].document.chapters[chapter_index].paragraphs;
+        (start_paragraph..=end_paragraph)
+            .map(|p| {
+                let from = if p == start_paragraph { start_char } else { 0 };
+                let to = if p == end_paragraph {
+                    end_char
+                } else {
+                    usize::MAX
+                };
+                letters(&paras[p].chars().take(to).skip(from).collect::<String>())
+            })
+            .collect()
+    };
+    assert_eq!(covered("quotes"), letters(first) + &letters(second));
+    assert_eq!(covered("footnote"), letters(noted));
+    assert_eq!(
+        highlight_by_id(&shell, "absent").place,
+        HighlightPlace::NotFound
+    );
+}
