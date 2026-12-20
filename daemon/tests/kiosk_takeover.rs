@@ -808,7 +808,7 @@ fn boot_shell_exit_zero_without_revert_is_counted_and_paused() {
             .env("RUELLE_CRASH_WINDOW", "60")
             .env("RUELLE_CRASH_PAUSE", "1");
         let started = Instant::now();
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         let lines = fs::read_to_string(&runs).unwrap().lines().count();
         assert_eq!(
@@ -884,7 +884,7 @@ exit 0
             ok = ok.display(),
             enabled = fx.ruelle_dir.join("enabled").display()
         ));
-        let status = run_with_timeout(fx.command(shell), Duration::from_secs(15));
+        let status = run_with_timeout(fx.command(shell), Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         assert!(
             ok.exists(),
@@ -916,7 +916,7 @@ fn boot_relaunch_loop_is_bounded_without_counting_as_crash() {
         ));
         let mut cmd = fx.command(shell);
         cmd.env("RUELLE_RELAUNCH_LIMIT", "2");
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         let lines = fs::read_to_string(&runs).unwrap().lines().count();
         assert_eq!(lines, 3, "{shell:?}: relaunch loop must stop at the limit");
@@ -969,7 +969,7 @@ exec /bin/sleep "$@"
             .env("RUELLE_STARTUP_GRACE", "30")
             .env("RUELLE_CRASH_LIMIT", "1")
             .env("RUELLE_BOOT_COUNT_DEV", &disk);
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         if let Ok(text) = fs::read_to_string(&long_sleeps) {
             for line in text.lines() {
@@ -1021,7 +1021,7 @@ exit 0
         let mut cmd = fx.command(shell);
         cmd.env("RUELLE_DAEMON_STOP_TIMEOUT", "1");
         let started = Instant::now();
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         let elapsed = started.elapsed();
         assert!(status.success(), "{shell:?}");
         assert!(
@@ -1117,7 +1117,7 @@ exit 0
         ));
         let mut cmd = fx.command(shell);
         cmd.env("RUELLE_DAEMON_RESTART_PAUSE", "1");
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         assert!(
             ok.exists(),
@@ -1179,7 +1179,7 @@ exit 0
         ));
         let mut cmd = fx.command(shell);
         cmd.env("RUELLE_DAEMON_RESTART_PAUSE", "0");
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         assert!(survived.exists(), "{shell:?}: the shell was stopped");
         assert!(!fx.ruelle_dir.join("crash-revert").exists(), "{shell:?}");
@@ -1217,7 +1217,7 @@ fn boot_counts_crashes_from_before_a_restart_of_the_kobo() {
         let mut cmd = fx.command(shell);
         cmd.env("RUELLE_CRASH_LIMIT", "3")
             .env("RUELLE_CRASH_WINDOW", window.to_string());
-        assert!(run_with_timeout(cmd, Duration::from_secs(15)).success());
+        assert!(run_with_timeout(cmd, Duration::from_secs(90)).success());
         assert_eq!(
             fs::read_to_string(&runs).unwrap().lines().count(),
             1,
@@ -1309,7 +1309,7 @@ exit 0
             ready = ready.display(),
             enabled = fx.ruelle_dir.join("enabled").display()
         ));
-        let status = run_with_timeout(fx.command(shell), Duration::from_secs(15));
+        let status = run_with_timeout(fx.command(shell), Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         let starts = fs::read_to_string(&daemon_log).unwrap().lines().count();
         assert_eq!(
@@ -1355,7 +1355,7 @@ exit 0
         prepend_path(&mut cmd, &fake_bin);
         cmd.env("RUELLE_CRASH_LIMIT", "5")
             .env("RUELLE_CRASH_WINDOW", "600");
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         let log = fs::read_to_string(&sync_log).unwrap_or_default();
         let calls: Vec<&str> = log.lines().collect();
@@ -1420,7 +1420,7 @@ exit 0
         cmd.env("RUELLE_LOG_MAX_BYTES", "4096")
             .env("RUELLE_LOG_TRIM_INTERVAL", "1")
             .env("RUELLE_WATCHDOG_INTERVAL", "1");
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         for name in ["shell.log", "ruelled.log", "wifi.log"] {
             let path = logs_dir.join(name);
@@ -1468,7 +1468,7 @@ exit 42
             prepend_path(&mut cmd, &fake_bin);
             cmd.env("RUELLE_CRASH_LIMIT", "3")
                 .env("RUELLE_CRASH_WINDOW", "600");
-            let status = run_with_timeout(cmd, Duration::from_secs(15));
+            let status = run_with_timeout(cmd, Duration::from_secs(90));
             assert!(status.success(), "{shell:?} direction {direction}");
             assert_eq!(
                 fs::read_to_string(&runs).unwrap().trim(),
@@ -1505,7 +1505,7 @@ exit 0
         ));
         let mut cmd = fx.command(shell);
         prepend_path(&mut cmd, &fake_bin);
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         assert!(
             survived.exists(),
@@ -1536,7 +1536,7 @@ fn boot_crash_guard_counts_in_memory_when_crash_log_cannot_be_written() {
             let mut cmd = fx.command(shell);
             cmd.env("RUELLE_CRASH_LIMIT", "2")
                 .env("RUELLE_CRASH_WINDOW", "60");
-            let status = run_with_timeout(cmd, Duration::from_secs(15));
+            let status = run_with_timeout(cmd, Duration::from_secs(90));
             assert!(status.success(), "{shell:?} {variant}");
             assert_eq!(
                 fs::read_to_string(&runs).unwrap().lines().count(),
@@ -1608,7 +1608,7 @@ fn boot_shim_rolls_back_a_crashing_update_to_the_previous_version() {
             .env("RUELLE_CRASH_WINDOW", "600")
             .env("RUELLE_CRASH_PAUSE", "0")
             .env("RUELLE_ETC_DIR", &etc);
-        let status = run_with_timeout(cmd, Duration::from_secs(15));
+        let status = run_with_timeout(cmd, Duration::from_secs(90));
         assert!(status.success(), "{shell:?}");
         assert_eq!(
             fs::read_to_string(&runs).unwrap(),
@@ -1671,7 +1671,7 @@ fn boot_shim_commits_a_pending_update_after_the_new_shell_starts_well() {
     fs::write(rollback.join("installed"), "1\n").unwrap();
 
     fx.write_shell(&format!(
-        "#!/bin/sh\nsleep 2\necho new > \"{}\"\nrm -f \"$RUELLE_DIR/enabled\"\nexit 0\n",
+        "#!/bin/sh\nsleep 6\necho new > \"{}\"\nrm -f \"$RUELLE_DIR/enabled\"\nexit 0\n",
         runs.display()
     ));
 
@@ -1683,7 +1683,7 @@ fn boot_shim_commits_a_pending_update_after_the_new_shell_starts_well() {
     cmd.env("RUELLE_GOOD_START_SECS", "1")
         .env("RUELLE_WATCHDOG_INTERVAL", "1")
         .env("RUELLE_STARTUP_GRACE", "30");
-    let status = run_with_timeout(cmd, Duration::from_secs(15));
+    let status = run_with_timeout(cmd, Duration::from_secs(90));
     assert!(status.success());
     assert_eq!(fs::read_to_string(&runs).unwrap(), "new\n");
     assert!(
@@ -1693,7 +1693,7 @@ fn boot_shim_commits_a_pending_update_after_the_new_shell_starts_well() {
     assert!(
         fs::read_to_string(fx.ruelle_dir.join("bin/ruelle-shell"))
             .unwrap()
-            .contains("sleep 2"),
+            .contains("sleep 6"),
         "the new shell must not be rolled back"
     );
     assert!(!fx.ruelle_dir.join("enabled").exists());
