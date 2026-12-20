@@ -1751,12 +1751,50 @@ fn read_zip_string_with_budget<R: Read + Seek>(
     }
     let read = bytes.len() as u64;
     *budget = budget.saturating_sub(read);
-    String::from_utf8(bytes).map_err(|err| {
-        ReaderError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            err.utf8_error(),
-        ))
-    })
+    Ok(decode_book_text(bytes))
+}
+
+/// Text of a book file. EPUB allows UTF-8 and UTF-16; older books also use
+/// Windows-1252 or Latin-1. Bytes that fit no encoding become U+FFFD, so one
+/// bad byte does not cost the reader the chapter.
+fn decode_book_text(bytes: Vec<u8>) -> String {
+    let utf16 = |skip: usize, unit: fn([u8; 2]) -> u16| {
+        let units = bytes[skip..].as_chunks::<2>().0.iter().map(|&c| unit(c));
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, ..] => return utf16(2, u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => return utf16(2, u16::from_be_bytes),
+        [b'<', 0, ..] => return utf16(0, u16::from_le_bytes),
+        [0, b'<', ..] => return utf16(0, u16::from_be_bytes),
+        _ => {}
+    }
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return text,
+        Err(err) => err.into_bytes(),
+    };
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+    if ["windows-1252", "iso-8859-1", "latin1"]
+        .iter()
+        .any(|name| head.contains(name))
+    {
+        return bytes.iter().map(|&b| windows_1252_char(b)).collect();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn windows_1252_char(byte: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
 }
 
 fn join_zip_path(dir: &Path, href: &str) -> String {
@@ -3080,6 +3118,26 @@ mod legacy_position_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn book_text_in_old_and_wide_encodings_is_read() {
+        let xml = "<p>Malmö – “é”</p>";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(super::decode_book_text(le), xml);
+        let be: Vec<u8> = xml.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(super::decode_book_text(be), xml);
+        assert_eq!(
+            super::decode_book_text(
+                b"<?xml encoding='windows-1252'?><p>Malm\xf6 \x96 \x93\xe9\x94</p>".to_vec()
+            ),
+            "<?xml encoding='windows-1252'?><p>Malmö – “é”</p>"
+        );
+        assert_eq!(
+            super::decode_book_text(b"<p>ok \xff ok</p>".to_vec()),
+            "<p>ok \u{FFFD} ok</p>"
+        );
+    }
+
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;

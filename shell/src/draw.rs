@@ -1429,119 +1429,183 @@ pub fn decode_image_to_pixmap(bytes: &[u8]) -> Option<Pixmap> {
 }
 
 /// Largest image payload handed to the decoder.
-const MAX_DECODED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Largest image side the decoder will accept.
-const MAX_IMAGE_DIM: u32 = 6000;
-/// Largest image pixel count the decoder will allocate for (about 16 MB + pixmap).
+const MAX_IMAGE_DIM: u32 = 8000;
+/// Largest source image. Its pixels are never all held at once, except for
+/// the coefficients of a progressive JPEG.
+const MAX_SOURCE_PIXELS: u64 = 24_000_000;
+/// Largest decoded image (16 MB). More pixels than this are reduced while
+/// decoding; a Kobo screen has at most 2.7 million.
 const MAX_IMAGE_PIXELS: u64 = 4_000_000;
 
+fn image_size_ok(w: u64, h: u64) -> bool {
+    w > 0
+        && h > 0
+        && w <= u64::from(MAX_IMAGE_DIM)
+        && h <= u64::from(MAX_IMAGE_DIM)
+        && w * h <= MAX_SOURCE_PIXELS
+}
+
 /// Decode PNG, JPEG or simple SVG bytes. SVG text uses the bundled fonts when
-/// a `FontPack` is supplied.
+/// a `FontPack` is supplied. Very large images come back at a reduced size.
 pub fn decode_image_to_pixmap_with_fonts(bytes: &[u8], fonts: Option<&FontPack>) -> Option<Pixmap> {
-    if bytes.is_empty() || bytes.len() > MAX_DECODED_IMAGE_BYTES {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
     if let Some(pm) = try_decode_svg(bytes, fonts) {
         return Some(pm);
     }
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().ok()?;
-        let info = reader.info();
-        let (w, h) = (info.width, info.height);
-        if w == 0
-            || h == 0
-            || w > MAX_IMAGE_DIM
-            || h > MAX_IMAGE_DIM
-            || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS
-        {
-            return None;
-        }
-        let buf_len = reader.output_buffer_size();
-        if buf_len as u64 > MAX_IMAGE_PIXELS * 4 {
-            return None;
-        }
-        let mut buf = vec![0u8; buf_len];
-        let out_info = reader.next_frame(&mut buf).ok()?;
-        let raw = &buf[..out_info.buffer_size()];
-        let mut pm = Pixmap::new(w, h)?;
-        let dst = pm.data_mut();
-        match out_info.color_type {
-            png::ColorType::Rgba => {
-                for (src_px, dst_px) in raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    composite_over_paper(src_px[0], src_px[1], src_px[2], src_px[3], dst_px);
-                }
-            }
-            png::ColorType::Rgb => {
-                for (src_px, dst_px) in raw
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    dst_px[0] = src_px[0];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[2];
-                    dst_px[3] = 255;
-                }
-            }
-            png::ColorType::GrayscaleAlpha => {
-                for (src_px, dst_px) in raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    composite_over_paper(src_px[0], src_px[0], src_px[0], src_px[1], dst_px);
-                }
-            }
-            png::ColorType::Grayscale => {
-                for (&g, dst_px) in raw.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
-                    dst_px[0] = g;
-                    dst_px[1] = g;
-                    dst_px[2] = g;
-                    dst_px[3] = 255;
-                }
-            }
-            png::ColorType::Indexed => return None,
-        }
-        return Some(pm);
+        return decode_png(bytes);
     }
-
     if bytes.starts_with(&[0xFF, 0xD8]) {
-        use zune_jpeg::zune_core::colorspace::ColorSpace;
-        use zune_jpeg::zune_core::options::DecoderOptions;
-        let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
-        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(bytes, opts);
-        decoder.decode_headers().ok()?;
-        let (w, h) = decoder.dimensions()?;
-        if w == 0
-            || h == 0
-            || w as u32 > MAX_IMAGE_DIM
-            || h as u32 > MAX_IMAGE_DIM
-            || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
-        {
+        return decode_jpeg(bytes);
+    }
+    None
+}
+
+fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let (w, h, interlaced) = {
+        let info = reader.info();
+        (info.width, info.height, info.interlaced)
+    };
+    if !image_size_ok(u64::from(w), u64::from(h)) {
+        return None;
+    }
+    let (color, _) = reader.output_color_type();
+    let channels = match color {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => return None,
+    };
+    let mut out = ReducingPixmap::new(w, h)?;
+    if interlaced {
+        // Interlaced rows arrive out of order, so the whole frame is needed.
+        if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return None;
         }
-        let rgba = decoder.decode().ok()?;
-        let mut pm = Pixmap::new(w as u32, h as u32)?;
-        let dst = pm.data_mut();
-        if rgba.len() == dst.len() {
-            dst.copy_from_slice(&rgba);
-            for px in dst.as_chunks_mut::<4>().0 {
-                px[3] = 255;
-            }
-            return Some(pm);
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).ok()?;
+        for row in buf[..info.buffer_size()].chunks_exact(info.line_size) {
+            out.push_row(row, channels);
+        }
+    } else {
+        while let Some(row) = reader.next_row().ok()? {
+            out.push_row(row.data(), channels);
         }
     }
+    Some(out.pixmap)
+}
 
-    None
+fn decode_jpeg(bytes: &[u8]) -> Option<Pixmap> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::{JpegDecoder, JpegScale};
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    let pixels = w as u64 * h as u64;
+    if !image_size_ok(w as u64, h as u64) {
+        return None;
+    }
+    if pixels > MAX_IMAGE_PIXELS {
+        let scale = if pixels > MAX_IMAGE_PIXELS * 4 {
+            JpegScale::Quarter
+        } else {
+            JpegScale::Half
+        };
+        let options = options.jpeg_set_scale(Some(scale));
+        decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        decoder.decode_headers().ok()?;
+    }
+    let (w, h) = decoder.output_dimensions()?;
+    let mut rgba = decoder.decode().ok()?;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    Pixmap::from_vec(rgba, tiny_skia::IntSize::from_wh(w as u32, h as u32)?)
+}
+
+/// Takes image rows from the top and keeps the mean of each `step` x `step`
+/// block, so a large image never needs its full size in memory.
+struct ReducingPixmap {
+    pixmap: Pixmap,
+    step: usize,
+    src_w: usize,
+    src_h: usize,
+    row: usize,
+    sums: Vec<[u32; 3]>,
+}
+
+impl ReducingPixmap {
+    fn new(w: u32, h: u32) -> Option<Self> {
+        let mut step = 1u32;
+        while u64::from(w.div_ceil(step)) * u64::from(h.div_ceil(step)) > MAX_IMAGE_PIXELS {
+            step += 1;
+        }
+        let pixmap = Pixmap::new(w.div_ceil(step), h.div_ceil(step))?;
+        Some(Self {
+            sums: vec![[0; 3]; pixmap.width() as usize],
+            pixmap,
+            step: step as usize,
+            src_w: w as usize,
+            src_h: h as usize,
+            row: 0,
+        })
+    }
+
+    fn push_row(&mut self, row: &[u8], channels: usize) {
+        if self.row >= self.src_h {
+            return;
+        }
+        let width = self.pixmap.width() as usize;
+        let out_y = self.row / self.step;
+        let dst = &mut self.pixmap.data_mut()[out_y * width * 4..][..width * 4];
+        let dst = dst.as_chunks_mut::<4>().0;
+        let opaque = |px: &[u8]| {
+            let mut out = [0u8; 4];
+            match *px {
+                [g] => out = [g, g, g, 255],
+                [g, a] => composite_over_paper(g, g, g, a, &mut out),
+                [r, g, b] => out = [r, g, b, 255],
+                [r, g, b, a] => composite_over_paper(r, g, b, a, &mut out),
+                _ => {}
+            }
+            out
+        };
+        let pixels = row.chunks_exact(channels).take(self.src_w).map(opaque);
+        self.row += 1;
+        if self.step == 1 {
+            for (dst, px) in dst.iter_mut().zip(pixels) {
+                *dst = px;
+            }
+            return;
+        }
+        for (x, px) in pixels.enumerate() {
+            let sum = &mut self.sums[x / self.step];
+            for (sum, value) in sum.iter_mut().zip(px) {
+                *sum += u32::from(value);
+            }
+        }
+        let block_h = self.row - out_y * self.step;
+        if block_h == self.step || self.row == self.src_h {
+            for (x, (dst, sum)) in dst.iter_mut().zip(&mut self.sums).enumerate() {
+                let block_w = self.step.min(self.src_w - x * self.step);
+                let count = (block_w * block_h) as u32;
+                let mean = |v: u32| ((v + count / 2) / count) as u8;
+                *dst = [mean(sum[0]), mean(sum[1]), mean(sum[2]), 255];
+                *sum = [0; 3];
+            }
+        }
+    }
 }
 
 fn composite_over_paper(r: u8, g: u8, b: u8, a: u8, dst: &mut [u8; 4]) {

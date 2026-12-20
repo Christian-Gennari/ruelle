@@ -215,13 +215,15 @@ fn hostile_images_stay_bounded_and_fast() {
         assert!(decode_image_to_pixmap(b"").is_none());
     });
 
-    // PNG and JPEG headers claiming 60000x60000, plus a valid 3000x3000 PNG.
+    // PNG and JPEG headers claiming 60000x60000, plus a valid 2100x2100 PNG
+    // that comes back at half size.
     let mut huge_png = png_rgba_1px();
     patch_png_dims(&mut huge_png, 60_000, 60_000);
-    let big_pixels_png = png_gray_1bit(3000, 3000);
-    run_case("oversized png headers", 1000, 4 * MB, || {
+    let big_pixels_png = png_gray_1bit(2100, 2100);
+    run_case("oversized png", 6000, 14 * MB, || {
         assert!(decode_image_to_pixmap(&huge_png).is_none());
-        assert!(decode_image_to_pixmap(&big_pixels_png).is_none());
+        let reduced = decode_image_to_pixmap(&big_pixels_png).unwrap();
+        assert_eq!((reduced.width(), reduced.height()), (1050, 1050));
     });
 
     let base_jpeg = jpeg_rgb(24, 24);
@@ -229,9 +231,9 @@ fn hostile_images_stay_bounded_and_fast() {
     assert!(patch_jpeg_dims(&mut huge_jpeg, 60_000, 60_000));
     let mut big_pixels_jpeg = base_jpeg.clone();
     assert!(patch_jpeg_dims(&mut big_pixels_jpeg, 3000, 3000));
-    run_case("oversized jpeg headers", 1000, 4 * MB, || {
+    run_case("oversized jpeg headers", 2000, 48 * MB, || {
         assert!(decode_image_to_pixmap(&huge_jpeg).is_none());
-        assert!(decode_image_to_pixmap(&big_pixels_jpeg).is_none());
+        assert_bounded_result(decode_image_to_pixmap(&big_pixels_jpeg), "jpeg");
     });
 
     // Truncated PNG and JPEG at many offsets.
@@ -314,4 +316,29 @@ fn hostile_images_stay_bounded_and_fast() {
             assert_bounded_result(result, "extreme svg");
         }
     });
+}
+
+/// Left half dark, right half light: a reduced image must keep both.
+#[test]
+fn large_pictures_are_shown_at_a_reduced_size() {
+    let (w, h) = (2601u32, 3301u32);
+    let level = |x: u32| if x < w / 2 { 40u8 } else { 200 };
+    let gray: Vec<u8> = (0..h).flat_map(|_| (0..w).map(level)).collect();
+    let mut png = Vec::new();
+    let mut enc = png::Encoder::new(&mut png, w, h);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.write_header().unwrap().write_image_data(&gray).unwrap();
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90)
+        .encode(&gray, w as u16, h as u16, jpeg_encoder::ColorType::Luma)
+        .unwrap();
+    for bytes in [png, jpeg] {
+        let pm = decode_image_to_pixmap(&bytes).unwrap();
+        assert_eq!((pm.width(), pm.height()), (1301, 1651));
+        for y in [0, 800, 1650] {
+            let (dark, light) = (pm.pixel(300, y).unwrap(), pm.pixel(1300, y).unwrap());
+            assert!(dark.red().abs_diff(40) < 4 && light.red().abs_diff(200) < 4);
+            assert_eq!((dark.alpha(), light.alpha()), (255, 255));
+        }
+    }
 }

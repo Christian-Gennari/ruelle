@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const REINDEX_FAILED_KEY: &str = "reindex_failed_books";
+/// Named after the version: a new Ruelle may open what an old one could not.
+const REINDEX_FAILED_KEY: &str = concat!("reindex_failed_books_", env!("CARGO_PKG_VERSION"));
 
 /// Identity of a book file the last re-index could not open. Unchanged files
 /// are not parsed again on every start; replacing or editing the file retries.

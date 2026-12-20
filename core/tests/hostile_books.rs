@@ -760,10 +760,14 @@ fn hostile_book_files_stay_bounded_and_fast() {
         b"<html><body><p>Keep &amp; &nbsp; &unknown; &#99999999; text.</p></body></html>",
     );
     run_case("broken encodings and entities", 2000, 24 * MB, || {
-        let _ = BookDocument::open(&bad_utf8);
-        let _ = BookDocument::open(&utf16_container);
-        let utf16 = BookDocument::open(&utf16_chapter).unwrap();
-        assert!(!utf16.chapters.is_empty());
+        let text = |path: &Path| {
+            BookDocument::open(path).unwrap().chapters[0]
+                .paragraphs
+                .join(" ")
+        };
+        assert!(text(&bad_utf8).contains("broken"));
+        assert_eq!(text(&utf16_container), "Text.");
+        assert_eq!(text(&utf16_chapter), "UTF-16 chapter text.");
         let entities = BookDocument::open(&entities).unwrap();
         let text = entities.chapters[0].paragraphs.join(" ");
         assert!(text.contains("Keep") && text.contains("text."), "{text}");

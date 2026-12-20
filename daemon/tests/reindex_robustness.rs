@@ -82,7 +82,7 @@ fn bad_files_do_not_block_import_and_are_not_retried_unchanged() {
 
     // Both damaged paths are remembered, so the next start does not retry them.
     let cached = store
-        .get_kv("reindex_failed_books")
+        .get_kv(concat!("reindex_failed_books_", env!("CARGO_PKG_VERSION")))
         .unwrap()
         .expect("failed files are tracked");
     assert!(cached.contains("a_broken.epub"), "{cached}");
@@ -95,7 +95,10 @@ fn bad_files_do_not_block_import_and_are_not_retried_unchanged() {
     assert_eq!(second.skipped_files, 2);
     assert_eq!(store.list_books().unwrap().len(), 2);
     assert_eq!(
-        store.get_kv("reindex_failed_books").unwrap().as_deref(),
+        store
+            .get_kv(concat!("reindex_failed_books_", env!("CARGO_PKG_VERSION")))
+            .unwrap()
+            .as_deref(),
         Some(cached.as_str())
     );
 
@@ -119,7 +122,10 @@ fn bad_files_do_not_block_import_and_are_not_retried_unchanged() {
         titles.iter().any(|title| title == "Fixed Book"),
         "{titles:?}"
     );
-    let cached = store.get_kv("reindex_failed_books").unwrap().unwrap();
+    let cached = store
+        .get_kv(concat!("reindex_failed_books_", env!("CARGO_PKG_VERSION")))
+        .unwrap()
+        .unwrap();
     assert!(!cached.contains("a_broken.epub"), "{cached}");
     assert!(cached.contains("b_broken.pdf"), "{cached}");
 
@@ -129,7 +135,10 @@ fn bad_files_do_not_block_import_and_are_not_retried_unchanged() {
     assert_eq!(cleaned.scanned_files, 3);
     assert_eq!(cleaned.skipped_files, 0);
     assert_eq!(
-        store.get_kv("reindex_failed_books").unwrap().as_deref(),
+        store
+            .get_kv(concat!("reindex_failed_books_", env!("CARGO_PKG_VERSION")))
+            .unwrap()
+            .as_deref(),
         Some("{}")
     );
 }
