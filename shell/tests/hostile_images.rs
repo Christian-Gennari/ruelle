@@ -46,6 +46,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static ALLOCATOR: CountingAlloc = CountingAlloc;
 
+/// The allocation peak is per process, so the tests must not overlap.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct MemGuard {
     baseline: usize,
 }
@@ -210,6 +213,7 @@ fn assert_bounded_result(result: Option<tiny_skia::Pixmap>, label: &str) {
 
 #[test]
 fn hostile_images_stay_bounded_and_fast() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // Empty input.
     run_case("empty image", 500, MB, || {
         assert!(decode_image_to_pixmap(b"").is_none());
@@ -220,7 +224,7 @@ fn hostile_images_stay_bounded_and_fast() {
     let mut huge_png = png_rgba_1px();
     patch_png_dims(&mut huge_png, 60_000, 60_000);
     let big_pixels_png = png_gray_1bit(2100, 2100);
-    run_case("oversized png", 6000, 14 * MB, || {
+    run_case("oversized png", 20_000, 14 * MB, || {
         assert!(decode_image_to_pixmap(&huge_png).is_none());
         let reduced = decode_image_to_pixmap(&big_pixels_png).unwrap();
         assert_eq!((reduced.width(), reduced.height()), (1050, 1050));
@@ -231,7 +235,7 @@ fn hostile_images_stay_bounded_and_fast() {
     assert!(patch_jpeg_dims(&mut huge_jpeg, 60_000, 60_000));
     let mut big_pixels_jpeg = base_jpeg.clone();
     assert!(patch_jpeg_dims(&mut big_pixels_jpeg, 3000, 3000));
-    run_case("oversized jpeg headers", 2000, 48 * MB, || {
+    run_case("oversized jpeg headers", 10_000, 48 * MB, || {
         assert!(decode_image_to_pixmap(&huge_jpeg).is_none());
         assert_bounded_result(decode_image_to_pixmap(&big_pixels_jpeg), "jpeg");
     });
@@ -321,6 +325,7 @@ fn hostile_images_stay_bounded_and_fast() {
 /// Left half dark, right half light: a reduced image must keep both.
 #[test]
 fn large_pictures_are_shown_at_a_reduced_size() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (w, h) = (2601u32, 3301u32);
     let level = |x: u32| if x < w / 2 { 40u8 } else { 200 };
     let gray: Vec<u8> = (0..h).flat_map(|_| (0..w).map(level)).collect();

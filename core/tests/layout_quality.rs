@@ -138,7 +138,7 @@ fn document_from_html(html: &str) -> BookDocument {
         title: "Quality".into(),
         author: "Tester".into(),
         format: ruelle_core::reader::BookFormat::Epub,
-        file_sha256: String::new(),
+        file_key: String::new(),
         file_size: 0,
         chapters: vec![chapter],
         toc: vec![],

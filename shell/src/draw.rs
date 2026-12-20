@@ -596,6 +596,55 @@ pub fn pen_tint(pen: HighlightColour) -> Color {
     }
 }
 
+/// Anti-aliased filled dot using a small coverage mask instead of building
+/// and rasterizing one vector path per dot (many dots per page on e-ink).
+fn fill_dot_fast(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let x0 = (cx - r).floor() as i32;
+    let x1 = (cx + r).ceil() as i32;
+    let y0 = (cy - r).floor() as i32;
+    let y1 = (cy + r).ceil() as i32;
+    let r2 = r * r;
+    let sr = (color.red() * 255.0).round();
+    let sg = (color.green() * 255.0).round();
+    let sb = (color.blue() * 255.0).round();
+    let sa = color.alpha();
+    let data = pixmap.data_mut();
+    for py in y0..=y1 {
+        if py < 0 || py >= ph {
+            continue;
+        }
+        for px in x0..=x1 {
+            if px < 0 || px >= pw {
+                continue;
+            }
+            let mut hits = 0u32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let fx = px as f32 + (sx as f32 + 0.5) / 4.0;
+                    let fy = py as f32 + (sy as f32 + 0.5) / 4.0;
+                    let dx = fx - cx;
+                    let dy = fy - cy;
+                    if dx * dx + dy * dy <= r2 {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits == 0 {
+                continue;
+            }
+            let alpha = (hits as f32 / 16.0 * sa).clamp(0.0, 1.0);
+            let idx = ((py as u32 * pw as u32 + px as u32) * 4) as usize;
+            let inv = 1.0 - alpha;
+            data[idx] = (sr * alpha + data[idx] as f32 * inv).round() as u8;
+            data[idx + 1] = (sg * alpha + data[idx + 1] as f32 * inv).round() as u8;
+            data[idx + 2] = (sb * alpha + data[idx + 2] as f32 * inv).round() as u8;
+            data[idx + 3] = 255;
+        }
+    }
+}
+
 /// Mark one line of highlighted text spanning `x..x+w` with its baseline at
 /// `baseline` for a font of `size` px.
 ///
@@ -637,9 +686,10 @@ pub fn draw_pen_mark(
         HighlightColour::Sage => {
             let dot = stroke * 1.1;
             let step = dot * 3.2;
+            let color = ink::ink();
             let mut cx = x + dot;
             while cx < x + w {
-                fill_circle(pixmap, cx, under, dot, ink::ink());
+                fill_dot_fast(pixmap, cx, under, dot, color);
                 cx += step;
             }
         }
@@ -2750,7 +2800,7 @@ pub fn draw_epub_image_at(
     dark: bool,
     is_color: bool,
 ) {
-    let key = format!("{}\0{}\0{}", doc.file_sha256, href, dark);
+    let key = format!("{}\0{}\0{}", doc.file_key, href, dark);
     let cached = RICH_IMAGE_CACHE.with(|cell| {
         let cache = cell.borrow();
         cache

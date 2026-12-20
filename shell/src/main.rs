@@ -575,6 +575,7 @@ struct Timers {
     progress_poll: Option<Instant>,
     reindex_at: Option<Instant>,
     pdf_work: bool,
+    search_work: bool,
 }
 
 /// How long the main loop may sleep when nothing happens.
@@ -588,7 +589,7 @@ fn loop_timeout(now: Instant, t: &Timers) -> Duration {
         if let Some(at) = t.reindex_at {
             deadline = deadline.min(at);
         }
-        if t.pdf_work {
+        if t.pdf_work || t.search_work {
             deadline = deadline.min(now + Duration::from_millis(30));
         }
     }
@@ -1488,6 +1489,7 @@ fn run_kobo_loop(db_path: PathBuf, socket_path: PathBuf) -> Result<KoboExit, Str
                     .then_some(last_progress_poll),
                 reindex_at: initial_reindex.retry_at.filter(|_| !initial_reindex.done),
                 pdf_work: !usb_pending && pdf_work_pending(&shell),
+                search_work: !usb_pending && shell.state.has_pending_search(),
             },
         );
         let wait_fds = if usb_pending { Vec::new() } else { input.fds() };
@@ -1577,6 +1579,7 @@ mod tests {
             progress_poll: None,
             reindex_at: None,
             pdf_work: false,
+            search_work: false,
         }
     }
 
@@ -1599,6 +1602,11 @@ mod tests {
             ..idle_timers(now)
         };
         assert_eq!(loop_timeout(now, &pdf), Duration::from_millis(30));
+        let search = Timers {
+            search_work: true,
+            ..idle_timers(now)
+        };
+        assert_eq!(loop_timeout(now, &search), Duration::from_millis(30));
         let reindex = Timers {
             reindex_at: Some(now + Duration::from_millis(250)),
             ..idle_timers(now)
@@ -1617,6 +1625,7 @@ mod tests {
             progress_poll: Some(start),
             reindex_at: Some(start),
             pdf_work: true,
+            search_work: true,
         };
         assert_eq!(loop_timeout(now, &usb), HEARTBEAT_EVERY);
     }

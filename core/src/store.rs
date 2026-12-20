@@ -23,6 +23,7 @@ pub enum StoreError {
     Sql(rusqlite::Error),
     Io(std::io::Error),
     Integrity(String),
+    NotFound,
 }
 
 impl std::fmt::Display for StoreError {
@@ -31,6 +32,7 @@ impl std::fmt::Display for StoreError {
             Self::Sql(e) => write!(f, "sqlite error: {e}"),
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::Integrity(msg) => write!(f, "database integrity error: {msg}"),
+            Self::NotFound => write!(f, "no longer exists"),
         }
     }
 }
@@ -206,6 +208,10 @@ pub struct StoredHighlightRow {
     pub content: String,
     pub highlight_colour: HighlightColour,
     pub cfi_range: Option<String>,
+    pub source_anchor_kind: SourceAnchorKind,
+    pub source_anchor_value: Option<String>,
+    pub context_before: Option<String>,
+    pub context_after: Option<String>,
     pub topic_ids: Vec<String>,
     pub dirty: bool,
 }
@@ -1517,12 +1523,15 @@ impl RuelleStore {
 
     pub fn update_annotation_colour(&self, note_id: &str, colour: HighlightColour) -> Result<()> {
         let now = now_rfc3339();
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE annotations
              SET highlight_colour = ?2, updated_at = ?3, dirty = 1, revision = revision + 1
-             WHERE note_id = ?1",
+             WHERE note_id = ?1 AND deleted_at IS NULL",
             params![note_id, colour_to_str(colour), now],
         )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
@@ -1538,12 +1547,12 @@ impl RuelleStore {
         context_after: Option<&str>,
     ) -> Result<()> {
         let now = now_rfc3339();
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE annotations
              SET selected_text = ?2, cfi_range = ?3, source_anchor_kind = ?4,
                  source_anchor_value = ?5, context_before = ?6, context_after = ?7,
                  updated_at = ?8, dirty = 1, revision = revision + 1
-             WHERE note_id = ?1",
+             WHERE note_id = ?1 AND deleted_at IS NULL",
             params![
                 note_id,
                 selected_text,
@@ -1555,18 +1564,24 @@ impl RuelleStore {
                 now,
             ],
         )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
     pub fn update_annotation_note(&self, note_id: &str, content: &str) -> Result<Vec<String>> {
         let now = now_rfc3339();
         let tx = immediate_tx(&self.conn)?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE annotations
              SET content = ?2, updated_at = ?3, dirty = 1, revision = revision + 1
-             WHERE note_id = ?1",
+             WHERE note_id = ?1 AND deleted_at IS NULL",
             params![note_id, content, now],
         )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
         for name in extract_wikilink_topics(content) {
             let tid = ensure_topic_tx(&tx, &name, None)?;
             tx.execute(
@@ -1587,12 +1602,15 @@ impl RuelleStore {
             "INSERT OR IGNORE INTO annotation_topics(note_id, topic_id) VALUES (?1, ?2)",
             params![note_id, topic_id],
         )?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE annotations
              SET updated_at = ?2, dirty = 1, revision = revision + 1
-             WHERE note_id = ?1",
+             WHERE note_id = ?1 AND deleted_at IS NULL",
             params![note_id, now],
         )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1605,24 +1623,30 @@ impl RuelleStore {
             "DELETE FROM annotation_topics WHERE note_id = ?1 AND topic_id = ?2",
             params![note_id, topic_id],
         )?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE annotations
              SET updated_at = ?2, dirty = 1, revision = revision + 1
-             WHERE note_id = ?1",
+             WHERE note_id = ?1 AND deleted_at IS NULL",
             params![note_id, now],
         )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn soft_delete_annotation(&self, note_id: &str) -> Result<()> {
         let now = now_rfc3339();
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE annotations
              SET deleted_at = ?2, updated_at = ?2, dirty = 1, revision = revision + 1
-             WHERE note_id = ?1",
+             WHERE note_id = ?1 AND deleted_at IS NULL",
             params![note_id, now],
         )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
@@ -1723,13 +1747,15 @@ impl RuelleStore {
     /// allocating the sync-only columns that the reader never uses.
     pub fn list_highlight_rows(&self) -> Result<Vec<StoredHighlightRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT note_id, book_id, selected_text, content, highlight_colour, cfi_range, dirty
+            "SELECT note_id, book_id, selected_text, content, highlight_colour, cfi_range,
+                    source_anchor_kind, source_anchor_value, context_before, context_after, dirty
              FROM annotations
              WHERE deleted_at IS NULL
              ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let colour: String = r.get(4)?;
+            let anchor_kind: String = r.get(6)?;
             Ok(StoredHighlightRow {
                 note_id: r.get(0)?,
                 book_id: r.get(1)?,
@@ -1737,8 +1763,12 @@ impl RuelleStore {
                 content: r.get(3)?,
                 highlight_colour: str_to_colour(&colour),
                 cfi_range: r.get(5)?,
+                source_anchor_kind: str_to_anchor_kind(&anchor_kind),
+                source_anchor_value: r.get(7)?,
+                context_before: r.get(8)?,
+                context_after: r.get(9)?,
                 topic_ids: Vec::new(),
-                dirty: r.get::<_, i64>(6)? != 0,
+                dirty: r.get::<_, i64>(10)? != 0,
             })
         })?;
         let mut out = Vec::new();

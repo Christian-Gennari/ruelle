@@ -216,37 +216,116 @@ impl TypographySettings {
 
 /// Case-insensitive, accent-insensitive folding for search matching
 /// (e.g. `"Hölderlin"` and `"Holderlin"` both fold to `"holderlin"`).
+/// Typographic quotes and dashes match their plain forms, ligatures and soft
+/// hyphens fold away, and runs of whitespace become one space so phrases match
+/// across line breaks and styled inline runs.
 pub fn fold_for_search(input: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    if input.is_ascii() {
+    if is_simple_ascii_search(input) {
         return input.to_ascii_lowercase();
     }
     let mut out = String::with_capacity(input.len());
-    for c in input.nfd() {
-        if is_combining_mark(c) {
-            continue;
-        }
-        match c {
-            'ø' | 'Ø' => out.push('o'),
-            'ł' | 'Ł' => out.push('l'),
-            'đ' | 'Đ' | 'ð' | 'Ð' => out.push('d'),
-            'ß' => out.push_str("ss"),
-            'æ' | 'Æ' => out.push_str("ae"),
-            'œ' | 'Œ' => out.push_str("oe"),
-            'þ' | 'Þ' => out.push_str("th"),
-            'ﬁ' => out.push_str("fi"),
-            'ﬂ' => out.push_str("fl"),
-            'ﬀ' => out.push_str("ff"),
-            'ﬃ' => out.push_str("ffi"),
-            'ﬄ' => out.push_str("ffl"),
-            _ => {
-                for lc in c.to_lowercase() {
-                    out.push(lc);
-                }
-            }
-        }
+    let mut last_was_space = true;
+    for ch in input.chars() {
+        fold_search_char(ch, &mut out, &mut last_was_space);
+    }
+    while out.ends_with(' ') {
+        out.pop();
     }
     out
+}
+
+/// True for printable ASCII with only single inner spaces: lowercase folding
+/// then works byte by byte without touching accents or whitespace runs.
+fn is_simple_ascii_search(input: &str) -> bool {
+    if !input.is_ascii() {
+        return false;
+    }
+    let bytes = input.as_bytes();
+    let mut prev_space = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !(0x20..=0x7e).contains(&b) {
+            return false;
+        }
+        if b == b' ' {
+            if i == 0 || i + 1 == bytes.len() || prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+    }
+    true
+}
+
+/// Append the search-folded form of one original character. `last_was_space`
+/// starts as `true`, which drops leading and repeated whitespace.
+fn fold_search_char(ch: char, out: &mut String, last_was_space: &mut bool) {
+    if ch == '\u{00ad}' || ch == '\u{200b}' {
+        return;
+    }
+    if ch.is_whitespace() {
+        if !*last_was_space {
+            out.push(' ');
+            *last_was_space = true;
+        }
+        return;
+    }
+    *last_was_space = false;
+    match ch {
+        '’' | '‘' | '‚' | '‛' | 'ʼ' | '′' => {
+            out.push('\'');
+            return;
+        }
+        '“' | '”' | '„' | '‟' | '″' => {
+            out.push('"');
+            return;
+        }
+        '‐' | '‑' | '‒' | '–' | '—' | '―' | '−' => {
+            out.push('-');
+            return;
+        }
+        '…' => {
+            out.push_str("...");
+            return;
+        }
+        _ => {}
+    }
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+        return;
+    }
+    use unicode_normalization::char::decompose_canonical;
+    decompose_canonical(ch, |part| {
+        if is_combining_mark(part) {
+            return;
+        }
+        for lc in part.to_lowercase() {
+            push_folded_lower(lc, out);
+        }
+    });
+}
+
+fn push_folded_lower(ch: char, out: &mut String) {
+    match ch {
+        'ø' => out.push('o'),
+        'ł' => out.push('l'),
+        'đ' | 'ð' => out.push('d'),
+        'ß' => out.push_str("ss"),
+        'æ' => out.push_str("ae"),
+        'œ' => out.push_str("oe"),
+        'þ' => out.push_str("th"),
+        'ﬀ' => out.push_str("ff"),
+        'ﬁ' => out.push_str("fi"),
+        'ﬂ' => out.push_str("fl"),
+        'ﬃ' => out.push_str("ffi"),
+        'ﬄ' => out.push_str("ffl"),
+        'ﬅ' | 'ﬆ' => out.push_str("st"),
+        'ĳ' => out.push_str("ij"),
+        'ſ' => out.push('s'),
+        'ı' => out.push('i'),
+        _ => out.push(ch),
+    }
 }
 
 #[inline]
@@ -292,7 +371,9 @@ pub struct BookDocument {
     pub title: String,
     pub author: String,
     pub format: BookFormat,
-    pub file_sha256: String,
+    /// Path, size and change time of the file: names cached pictures without
+    /// reading a large book once more on each open.
+    pub file_key: String,
     pub file_size: u64,
     pub chapters: Vec<Chapter>,
     pub toc: Vec<TocEntry>,
@@ -335,7 +416,7 @@ impl BookDocument {
             title: title.into(),
             author: author.into(),
             format: BookFormat::Epub,
-            file_sha256: String::new(),
+            file_key: String::new(),
             file_size: 0,
             chapters: vec![Chapter {
                 index: 0,
@@ -359,8 +440,7 @@ impl BookDocument {
     }
 
     pub fn open_epub<P: AsRef<Path>>(path: P) -> Result<Self> {
-        check_book_file_size(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
-        let (file_sha256, file_size) = hash_file(&path)?;
+        let (file_key, file_size) = book_file_key(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
         let mut text_budget = MAX_EPUB_TEXT_BYTES;
@@ -527,7 +607,7 @@ impl BookDocument {
             title: opf.title,
             author: opf.author,
             format: BookFormat::Epub,
-            file_sha256,
+            file_key,
             file_size,
             chapters,
             toc,
@@ -539,8 +619,7 @@ impl BookDocument {
     /// Re-extract an EPUB with the pre-rich-layout paragraph rules. Only used
     /// once per book to recover the words an old saved page started with.
     pub fn open_epub_legacy_for_migration<P: AsRef<Path>>(path: P) -> Result<Self> {
-        check_book_file_size(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
-        let (file_sha256, file_size) = hash_file(&path)?;
+        let (file_key, file_size) = book_file_key(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
         let mut text_budget = MAX_EPUB_TEXT_BYTES;
@@ -605,7 +684,7 @@ impl BookDocument {
             title: opf.title,
             author: opf.author,
             format: BookFormat::Epub,
-            file_sha256,
+            file_key,
             file_size,
             chapters,
             toc,
@@ -615,8 +694,7 @@ impl BookDocument {
     }
 
     pub fn open_pdf<P: AsRef<Path>>(path: P) -> Result<Self> {
-        check_book_file_size(path.as_ref(), MAX_PDF_FILE_BYTES)?;
-        let (file_sha256, file_size) = hash_file(&path)?;
+        let (file_key, file_size) = book_file_key(path.as_ref(), MAX_PDF_FILE_BYTES)?;
         // Images are never shown (Ruelle reads a PDF's text) but would be
         // decoded into memory: a 4 MB scanned PDF needed ~180 MB, too much for
         // a 512 MB Kobo. Drop image streams while parsing.
@@ -823,7 +901,7 @@ impl BookDocument {
             title,
             author,
             format: BookFormat::Pdf,
-            file_sha256,
+            file_key,
             file_size,
             chapters,
             toc,
@@ -896,7 +974,13 @@ impl BookDocument {
         let chars: Vec<char> = text.chars().collect();
         let start = start_char.min(chars.len());
         let end = end_char.clamp(start, chars.len());
-        let selected: String = chars[start..end].iter().collect();
+        // Soft hyphens and zero-width spaces are invisible break hints, not
+        // part of the stored words the reader selected.
+        let selected: String = chars[start..end]
+            .iter()
+            .copied()
+            .filter(|&c| c != '\u{00ad}' && c != '\u{200b}')
+            .collect();
         let before_start = start.saturating_sub(64);
         let after_end = (end + 64).min(chars.len());
         let context_before: String = chars[before_start..start].iter().collect();
@@ -1230,10 +1314,20 @@ pub struct BookSearchHit {
     pub chapter_title: String,
     pub paragraph_index: usize,
     pub char_offset: usize,
+    pub char_end: usize,
     pub page_index: usize,
     pub excerpt_before: String,
     pub excerpt_match: String,
     pub excerpt_after: String,
+}
+
+/// Transient match marker drawn on the reader page after opening a hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMarker {
+    pub chapter_index: usize,
+    pub paragraph_index: usize,
+    pub start_char: usize,
+    pub end_char: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1252,11 +1346,36 @@ pub fn search_book(
     query: &str,
     max_hits: usize,
 ) -> BookSearchResults {
+    search_book_inner(doc, pages, query, max_hits, None).unwrap_or_default()
+}
+
+/// Same search, stopped promptly when `cancel` returns true (used by the
+/// background book search). Returns `None` when cancelled.
+pub(crate) fn search_book_cancellable(
+    doc: &BookDocument,
+    pages: &[RenderedPage],
+    query: &str,
+    max_hits: usize,
+    cancel: &dyn Fn() -> bool,
+) -> Option<BookSearchResults> {
+    search_book_inner(doc, pages, query, max_hits, Some(cancel))
+}
+
+fn search_book_inner(
+    doc: &BookDocument,
+    pages: &[RenderedPage],
+    query: &str,
+    max_hits: usize,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Option<BookSearchResults> {
     let trimmed = query.trim();
     let folded_query = fold_for_search(trimmed);
     if folded_query.is_empty() {
-        return BookSearchResults::default();
+        return Some(BookSearchResults::default());
     }
+    let needle = folded_query.as_bytes();
+    let needle_len = needle.len();
+    let pi = kmp_prefix(needle);
     let query_is_ascii = folded_query.is_ascii();
     let mut results = BookSearchResults {
         query: trimmed.to_string(),
@@ -1265,7 +1384,6 @@ pub fn search_book(
     };
 
     let mut folded_buf = String::new();
-    let mut byte_spans: Vec<(usize, usize)> = Vec::new();
     let mut page_cursor = 0usize;
 
     for chapter in &doc.chapters {
@@ -1273,50 +1391,72 @@ pub fn search_book(
             if para.is_empty() {
                 continue;
             }
-            if para.is_ascii() {
-                if !query_is_ascii {
+            if is_simple_ascii_search(para) {
+                if !query_is_ascii || needle_len > para.len() {
                     continue;
                 }
                 let hay = para.as_bytes();
-                let needle = folded_query.as_bytes();
-                let mut pos = 0usize;
-                while let Some(start) = find_ascii_ci(hay, needle, pos) {
-                    let end = start + needle.len();
+                let mut scan = KmpState::default();
+                loop {
+                    let found = match next_match::<true>(hay, needle, &pi, &mut scan, cancel) {
+                        Ok(found) => found,
+                        Err(()) => return None,
+                    };
+                    let Some((start, end)) = found else {
+                        break;
+                    };
                     results.total_hits += 1;
                     if results.hits.len() < max_hits {
-                        let char_offset = start; // ASCII: bytes == chars
                         let page_index = find_page_for_offset(
                             pages,
                             &mut page_cursor,
                             chapter.index,
                             p_idx,
-                            char_offset,
+                            start,
                         );
                         let (before, matched, after) = build_excerpt(para, start, end);
                         results.hits.push(BookSearchHit {
                             chapter_index: chapter.index,
                             chapter_title: chapter.title.clone(),
                             paragraph_index: p_idx,
-                            char_offset,
+                            char_offset: start,
+                            char_end: end,
                             page_index,
                             excerpt_before: before,
                             excerpt_match: matched,
                             excerpt_after: after,
                         });
                     }
-                    pos = end.max(start + 1);
                 }
             } else {
-                fold_with_byte_spans(para, &mut folded_buf, &mut byte_spans);
-                let mut pos = 0usize;
-                while let Some(rel) = folded_buf[pos..].find(&folded_query) {
-                    let start = pos + rel;
-                    let end = start + folded_query.len();
+                if !fold_search_text(para, &mut folded_buf, cancel) {
+                    return None;
+                }
+                if folded_buf.len() < needle_len {
+                    continue;
+                }
+                let hay = folded_buf.as_bytes();
+                let mut scan = KmpState::default();
+                let mut aligner = FoldAligner::new(para);
+                loop {
+                    let found = match next_match::<false>(hay, needle, &pi, &mut scan, cancel) {
+                        Ok(found) => found,
+                        Err(()) => return None,
+                    };
+                    let Some((start, end)) = found else {
+                        break;
+                    };
                     results.total_hits += 1;
-                    if results.hits.len() < max_hits && start < byte_spans.len() && end > start {
-                        let orig_start = byte_spans[start].0;
-                        let orig_end = byte_spans[end - 1].1.min(para.len());
-                        let char_offset = para[..orig_start].chars().count();
+                    if results.hits.len() < max_hits {
+                        let Some((orig_start, orig_end, char_offset, char_end)) =
+                            aligner.range_for(start, end)
+                        else {
+                            continue;
+                        };
+                        let orig_end = orig_end.min(para.len());
+                        if orig_start >= orig_end {
+                            continue;
+                        }
                         let page_index = find_page_for_offset(
                             pages,
                             &mut page_cursor,
@@ -1330,90 +1470,244 @@ pub fn search_book(
                             chapter_title: chapter.title.clone(),
                             paragraph_index: p_idx,
                             char_offset,
+                            char_end,
                             page_index,
                             excerpt_before: before,
                             excerpt_match: matched,
                             excerpt_after: after,
                         });
                     }
-                    pos = end.max(start + 1);
                 }
             }
         }
     }
 
-    results
+    Some(results)
 }
 
-fn find_ascii_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from >= hay.len() || needle.len() > hay.len() - from {
-        return None;
-    }
-    if needle.len() == 1 {
-        let n = needle[0];
-        for (i, &b) in hay[from..].iter().enumerate() {
-            if b.to_ascii_lowercase() == n {
-                return Some(from + i);
-            }
-        }
-        return None;
-    }
-    let first = needle[0];
-    let last_start = hay.len() - needle.len();
-    let mut i = from;
-    while i <= last_start {
-        if hay[i].to_ascii_lowercase() == first {
-            let mut j = 1usize;
-            while j < needle.len() && hay[i + j].to_ascii_lowercase() == needle[j] {
-                j += 1;
-            }
-            if j == needle.len() {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn fold_with_byte_spans(input: &str, out: &mut String, spans: &mut Vec<(usize, usize)>) {
-    use unicode_normalization::char::decompose_canonical;
+/// Fold a whole paragraph into `out` for matching. ASCII runs avoid the
+/// Unicode decomposition path so a 4M-character book stays fast.
+fn fold_search_text(input: &str, out: &mut String, cancel: Option<&dyn Fn() -> bool>) -> bool {
     out.clear();
-    spans.clear();
-    let mut push_piece = |s: &str, orig_start: usize, orig_end: usize| {
-        out.push_str(s);
-        for _ in 0..s.len() {
-            spans.push((orig_start, orig_end));
-        }
-    };
-    let mut tmp = [0u8; 4];
-    for (orig_start, ch) in input.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        decompose_canonical(ch, |c| {
-            if is_combining_mark(c) {
-                return;
-            }
-            match c {
-                'ø' | 'Ø' => push_piece("o", orig_start, orig_end),
-                'ł' | 'Ł' => push_piece("l", orig_start, orig_end),
-                'đ' | 'Đ' | 'ð' | 'Ð' => push_piece("d", orig_start, orig_end),
-                'ß' => push_piece("ss", orig_start, orig_end),
-                'æ' | 'Æ' => push_piece("ae", orig_start, orig_end),
-                'œ' | 'Œ' => push_piece("oe", orig_start, orig_end),
-                'þ' | 'Þ' => push_piece("th", orig_start, orig_end),
-                'ﬁ' => push_piece("fi", orig_start, orig_end),
-                'ﬂ' => push_piece("fl", orig_start, orig_end),
-                'ﬀ' => push_piece("ff", orig_start, orig_end),
-                'ﬃ' => push_piece("ffi", orig_start, orig_end),
-                'ﬄ' => push_piece("ffl", orig_start, orig_end),
-                _ => {
-                    for lc in c.to_lowercase() {
-                        let enc = lc.encode_utf8(&mut tmp);
-                        push_piece(enc, orig_start, orig_end);
-                    }
+    out.reserve(input.len());
+    let bytes = input.as_bytes();
+    let mut last_was_space = true;
+    let mut i = 0usize;
+    let mut next_check = 0usize;
+    while i < bytes.len() {
+        if i >= next_check {
+            if let Some(c) = cancel {
+                if c() {
+                    return false;
                 }
             }
-        });
+            next_check = i.saturating_add(16_384);
+        }
+        let b = bytes[i];
+        if b < 0x80 {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                if !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            } else if (0x21..0x7f).contains(&b) {
+                out.push(b.to_ascii_lowercase() as char);
+                last_was_space = false;
+            } else {
+                fold_search_char(b as char, out, &mut last_was_space);
+            }
+            i += 1;
+        } else {
+            let ch = input[i..].chars().next().expect("valid char boundary");
+            fold_search_char(ch, out, &mut last_was_space);
+            i += ch.len_utf8();
+        }
+    }
+    true
+}
+
+fn kmp_prefix(needle: &[u8]) -> Vec<usize> {
+    let mut pi = vec![0usize; needle.len()];
+    let mut j = 0usize;
+    for i in 1..needle.len() {
+        while j > 0 && needle[i] != needle[j] {
+            j = pi[j - 1];
+        }
+        if needle[i] == needle[j] {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    pi
+}
+
+#[derive(Default)]
+struct KmpState {
+    i: usize,
+    j: usize,
+}
+
+/// Next non-overlapping match in `hay`, in folded byte offsets. KMP keeps
+/// long queries and repeated text linear; cancellation is checked regularly.
+fn next_match<const ASCII_CI: bool>(
+    hay: &[u8],
+    needle: &[u8],
+    pi: &[usize],
+    state: &mut KmpState,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> std::result::Result<Option<(usize, usize)>, ()> {
+    if needle.len() == 1 {
+        let target = needle[0];
+        loop {
+            if state.i >= hay.len() {
+                return Ok(None);
+            }
+            if let Some(c) = cancel {
+                if c() {
+                    return Err(());
+                }
+            }
+            let end = (state.i + 16_384).min(hay.len());
+            let found = if ASCII_CI {
+                hay[state.i..end]
+                    .iter()
+                    .position(|&b| b.to_ascii_lowercase() == target)
+            } else {
+                hay[state.i..end].iter().position(|&b| b == target)
+            };
+            if let Some(pos) = found {
+                let start = state.i + pos;
+                state.i = start + 1;
+                return Ok(Some((start, start + 1)));
+            }
+            state.i = end;
+        }
+    }
+    loop {
+        if state.i >= hay.len() {
+            return Ok(None);
+        }
+        if let Some(c) = cancel {
+            if state.i & 0x3fff == 0 && c() {
+                return Err(());
+            }
+        }
+        let b = if ASCII_CI {
+            hay[state.i].to_ascii_lowercase()
+        } else {
+            hay[state.i]
+        };
+        while state.j > 0 && needle[state.j] != b {
+            state.j = pi[state.j - 1];
+        }
+        if needle[state.j] == b {
+            state.j += 1;
+        }
+        state.i += 1;
+        if state.j == needle.len() {
+            let end = state.i;
+            let start = end - needle.len();
+            state.j = 0;
+            return Ok(Some((start, end)));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FoldPiece {
+    end: usize,
+    orig_byte_start: usize,
+    orig_byte_end: usize,
+    orig_char_start: usize,
+}
+
+/// Maps folded byte offsets back to original char and byte offsets without
+/// storing a span per byte (a single huge paragraph stays bounded in memory).
+struct FoldAligner<'a> {
+    para: &'a str,
+    next_byte: usize,
+    next_char: usize,
+    folded_pos: usize,
+    last_was_space: bool,
+    scratch: String,
+    current: Option<FoldPiece>,
+}
+
+impl<'a> FoldAligner<'a> {
+    fn new(para: &'a str) -> Self {
+        Self {
+            para,
+            next_byte: 0,
+            next_char: 0,
+            folded_pos: 0,
+            last_was_space: true,
+            scratch: String::new(),
+            current: None,
+        }
+    }
+
+    fn load_next(&mut self) -> Option<FoldPiece> {
+        while self.next_byte < self.para.len() {
+            let ch = self.para[self.next_byte..].chars().next()?;
+            let orig_byte_start = self.next_byte;
+            let orig_byte_end = orig_byte_start + ch.len_utf8();
+            let orig_char_start = self.next_char;
+            self.next_byte = orig_byte_end;
+            self.next_char += 1;
+            self.scratch.clear();
+            fold_search_char(ch, &mut self.scratch, &mut self.last_was_space);
+            let len = self.scratch.len();
+            if len == 0 {
+                continue;
+            }
+            self.folded_pos += len;
+            return Some(FoldPiece {
+                end: self.folded_pos,
+                orig_byte_start,
+                orig_byte_end,
+                orig_char_start,
+            });
+        }
+        None
+    }
+
+    fn range_for(&mut self, start: usize, end: usize) -> Option<(usize, usize, usize, usize)> {
+        loop {
+            if self.current.is_none() {
+                self.current = self.load_next();
+            }
+            let piece = self.current?;
+            if piece.end <= start {
+                self.current = None;
+                continue;
+            }
+            break;
+        }
+        let first = self.current?;
+        let orig_byte_start = first.orig_byte_start;
+        let orig_char_start = first.orig_char_start;
+        if first.end >= end {
+            return Some((
+                orig_byte_start,
+                first.orig_byte_end,
+                orig_char_start,
+                first.orig_char_start + 1,
+            ));
+        }
+        self.current = None;
+        let (orig_byte_end, orig_char_end) = loop {
+            let piece = self.load_next()?;
+            if piece.end >= end {
+                self.current = Some(piece);
+                break (piece.orig_byte_end, piece.orig_char_start + 1);
+            }
+        };
+        Some((
+            orig_byte_start,
+            orig_byte_end,
+            orig_char_start,
+            orig_char_end,
+        ))
     }
 }
 
@@ -1461,11 +1755,12 @@ fn find_page_for_offset(
 
 fn build_excerpt(para: &str, orig_start: usize, orig_end: usize) -> (String, String, String) {
     let before_slice = &para[..orig_start];
-    let matched = para[orig_start..orig_end].to_string();
+    let matched_slice = &para[orig_start..orig_end];
     let after_slice = &para[orig_end..];
 
     const BEFORE_CHARS: usize = 42;
     const AFTER_CHARS: usize = 72;
+    const MATCH_CHARS: usize = 80;
 
     // Take only the last BEFORE_CHARS without scanning the whole prefix: a
     // single long paragraph can be megabytes and is searched hit by hit.
@@ -1481,16 +1776,26 @@ fn build_excerpt(para: &str, orig_start: usize, orig_end: usize) -> (String, Str
         _ => before_slice.to_string(),
     };
 
-    let after = match after_slice.char_indices().nth(AFTER_CHARS) {
-        Some((cut_idx, _)) => {
-            let head = &after_slice[..cut_idx];
-            let trimmed = head
-                .rfind(char::is_whitespace)
-                .map(|sp| head[..sp].trim_end())
-                .unwrap_or(head);
-            format!("{trimmed}…")
+    // Keep stored snippets bounded even when a very long query matches a very
+    // long run of text.
+    let (matched, truncated) = match matched_slice.char_indices().nth(MATCH_CHARS) {
+        Some((cut_idx, _)) => (format!("{}…", &matched_slice[..cut_idx]), true),
+        None => (matched_slice.to_string(), false),
+    };
+    let after = if truncated {
+        String::new()
+    } else {
+        match after_slice.char_indices().nth(AFTER_CHARS) {
+            Some((cut_idx, _)) => {
+                let head = &after_slice[..cut_idx];
+                let trimmed = head
+                    .rfind(char::is_whitespace)
+                    .map(|sp| head[..sp].trim_end())
+                    .unwrap_or(head);
+                format!("{trimmed}…")
+            }
+            None => after_slice.to_string(),
         }
-        None => after_slice.to_string(),
     };
 
     (before, matched, after)
@@ -1671,14 +1976,20 @@ const MAX_EPUB_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest PDF file read whole for page rendering or text extraction.
 pub(crate) const MAX_PDF_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-fn check_book_file_size(path: &Path, max: u64) -> Result<()> {
-    let len = std::fs::metadata(path)?.len();
+fn book_file_key(path: &Path, max: u64) -> Result<(String, u64)> {
+    let meta = std::fs::metadata(path)?;
+    let len = meta.len();
     if len > max {
         return Err(ReaderError::Limit(format!(
             "file is {len} bytes, over the {max} byte limit"
         )));
     }
-    Ok(())
+    let changed = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Ok((format!("{}\0{len}\0{changed}", path.display()), len))
 }
 
 pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<(String, u64)> {
@@ -3218,7 +3529,7 @@ mod tests {
         assert_eq!(doc.title, "Meditations");
         assert_eq!(doc.author, "Marcus Aurelius");
         assert_eq!(doc.format, BookFormat::Epub);
-        assert_eq!(doc.file_sha256.len(), 64);
+        assert_eq!(hash_file(&epub_path).unwrap().0.len(), 64);
         assert_eq!(doc.chapters.len(), 2);
         assert_eq!(doc.toc[0].title, "Book IV");
         assert_eq!(doc.toc[1].title, "Book V");
@@ -3599,7 +3910,7 @@ mod pagination_fit_tests {
             title: "War and Peace".into(),
             author: "Leo Tolstoy".into(),
             format: BookFormat::Epub,
-            file_sha256: String::new(),
+            file_key: String::new(),
             file_size: total_bytes as u64,
             toc: Vec::new(),
             chapters,

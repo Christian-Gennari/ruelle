@@ -84,6 +84,21 @@ pub enum WifiEditField {
     Password,
 }
 
+const BOOK_SEARCH_MAX_HITS: usize = 250;
+/// Above this much text a book search runs in the background so typing and
+/// taps never wait for the scan.
+const ASYNC_SEARCH_BYTES: usize = 200_000;
+
+struct SearchJob {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<SearchOutcome>,
+}
+
+struct SearchOutcome {
+    id: u64,
+    results: BookSearchResults,
+}
+
 /// Tab the reader's bottom Display sheet opens on; remembers the last used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DisplayTab {
@@ -1098,6 +1113,10 @@ pub struct Highlight {
     pub note: String,
     pub colour: HighlightColour,
     pub cfi_range: Option<String>,
+    pub source_anchor_kind: SourceAnchorKind,
+    pub source_anchor_value: Option<String>,
+    pub context_before: Option<String>,
+    pub context_after: Option<String>,
     pub topic_ids: Vec<String>,
     pub synced: bool,
 }
@@ -1167,6 +1186,13 @@ pub struct AppState {
     pub book_search_results: BookSearchResults,
     pub book_search_page: usize,
     pub book_search_keyboard_open: bool,
+    pub book_search_pending: bool,
+    pub book_search_marker: Option<reader::SearchMarker>,
+    search_job: Option<SearchJob>,
+    search_generation: u64,
+    /// Pagination the stored search results were computed against, so
+    /// reopening search keeps results until typography actually changes.
+    search_pages: Option<Arc<Vec<RenderedPage>>>,
 
     // Topic picker & margin note composer buffers
     pub topic_search_query: String,
@@ -1295,14 +1321,23 @@ impl AppState {
             .map(|a| {
                 let selected = a.selected_text.unwrap_or_default();
                 let book = book_index.get(a.book_id.as_str()).copied();
-                let (chapter_idx, para_idx) =
-                    resolve_highlight_position_for(book, a.cfi_range.as_deref(), &selected);
-                let (start_char, end_char) = resolve_highlight_span_for(
+                let (chapter_idx, para_idx) = resolve_highlight_position_full(
+                    book,
+                    a.cfi_range.as_deref(),
+                    a.source_anchor_kind,
+                    a.source_anchor_value.as_deref(),
+                    &selected,
+                    a.context_before.as_deref(),
+                    a.context_after.as_deref(),
+                );
+                let (start_char, end_char) = resolve_highlight_span_full(
                     book,
                     chapter_idx,
                     para_idx,
                     a.cfi_range.as_deref(),
                     &selected,
+                    a.context_before.as_deref(),
+                    a.context_after.as_deref(),
                 );
                 Highlight {
                     id: a.note_id,
@@ -1315,6 +1350,10 @@ impl AppState {
                     note: a.content,
                     colour: a.highlight_colour,
                     cfi_range: a.cfi_range,
+                    source_anchor_kind: a.source_anchor_kind,
+                    source_anchor_value: a.source_anchor_value,
+                    context_before: a.context_before,
+                    context_after: a.context_after,
                     topic_ids: a.topic_ids,
                     synced: !a.dirty,
                 }
@@ -1439,6 +1478,11 @@ impl AppState {
             book_search_results: BookSearchResults::default(),
             book_search_page: 0,
             book_search_keyboard_open: true,
+            book_search_pending: false,
+            book_search_marker: None,
+            search_job: None,
+            search_generation: 0,
+            search_pages: None,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
             note_draft: String::new(),
@@ -1785,7 +1829,11 @@ impl AppState {
                 selected_text: quote.into(),
                 note: note.into(),
                 colour,
-                cfi_range: Some(cfi),
+                cfi_range: Some(cfi.clone()),
+                source_anchor_kind: SourceAnchorKind::EpubCfi,
+                source_anchor_value: Some(format!("epubcfi(/6/2!/4/{})", (para + 1) * 2)),
+                context_before: None,
+                context_after: None,
                 topic_ids,
                 synced: !dirty,
             });
@@ -1850,6 +1898,11 @@ impl AppState {
             book_search_results: BookSearchResults::default(),
             book_search_page: 0,
             book_search_keyboard_open: true,
+            book_search_pending: false,
+            book_search_marker: None,
+            search_job: None,
+            search_generation: 0,
+            search_pages: None,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
             note_draft: String::new(),
@@ -1905,7 +1958,8 @@ impl AppState {
     /// Import an EPUB or PDF file from disk into the SQLite store & active library.
     pub fn import_book_file<P: AsRef<Path>>(&mut self, path: P) -> Result<usize, String> {
         let doc = BookDocument::open(&path).map_err(|e| e.to_string())?;
-        if let Ok(Some(existing)) = self.store.find_book_by_sha256(&doc.file_sha256) {
+        let (file_sha256, file_size) = reader::hash_file(&path).map_err(|e| e.to_string())?;
+        if let Ok(Some(existing)) = self.store.find_book_by_sha256(&file_sha256) {
             if let Some(pos) = self.books.iter().position(|b| b.id == existing.id) {
                 return Ok(pos);
             }
@@ -1919,8 +1973,8 @@ impl AppState {
             author: doc.author.clone(),
             format: doc.format.as_str().into(),
             file_path: Some(file_path.clone()),
-            file_sha256: doc.file_sha256.clone(),
-            file_size: doc.file_size,
+            file_sha256,
+            file_size,
             cover_sha256: None,
             shelf_tags: vec![],
             reading_status: "unread".into(),
@@ -1940,7 +1994,7 @@ impl AppState {
             author: doc.author.clone(),
             format,
             file_path: Some(file_path),
-            file_size: doc.file_size,
+            file_size,
             reading_status: "unread".into(),
             shelf_tags: vec![],
             percent: 0,
@@ -2187,14 +2241,23 @@ impl AppState {
             .map(|a| {
                 let selected = a.selected_text.unwrap_or_default();
                 let book = book_index.get(a.book_id.as_str()).copied();
-                let (chapter_idx, para_idx) =
-                    resolve_highlight_position_for(book, a.cfi_range.as_deref(), &selected);
-                let (start_char, end_char) = resolve_highlight_span_for(
+                let (chapter_idx, para_idx) = resolve_highlight_position_full(
+                    book,
+                    a.cfi_range.as_deref(),
+                    a.source_anchor_kind,
+                    a.source_anchor_value.as_deref(),
+                    &selected,
+                    a.context_before.as_deref(),
+                    a.context_after.as_deref(),
+                );
+                let (start_char, end_char) = resolve_highlight_span_full(
                     book,
                     chapter_idx,
                     para_idx,
                     a.cfi_range.as_deref(),
                     &selected,
+                    a.context_before.as_deref(),
+                    a.context_after.as_deref(),
                 );
                 Highlight {
                     id: a.note_id,
@@ -2207,6 +2270,10 @@ impl AppState {
                     note: a.content,
                     colour: a.highlight_colour,
                     cfi_range: a.cfi_range,
+                    source_anchor_kind: a.source_anchor_kind,
+                    source_anchor_value: a.source_anchor_value,
+                    context_before: a.context_before,
+                    context_after: a.context_after,
                     topic_ids: a.topic_ids,
                     synced: !a.dirty,
                 }
@@ -2277,7 +2344,7 @@ impl AppState {
         self.active_book_index = still_there.unwrap_or(0);
         self.active_highlight_index =
             prev_hl_id.and_then(|id| self.highlights.iter().position(|h| h.id == id));
-        if self.screen == Screen::Reader && !self.books.is_empty() {
+        if self.screen.in_book() && !self.books.is_empty() {
             self.ensure_book_loaded(self.active_book_index);
         }
         if self.books.is_empty() && self.screen == Screen::Reader {
@@ -2613,17 +2680,23 @@ impl AppState {
         let loaded_book = self.books.get(idx);
         // Highlights could only be placed on paragraphs once the text exists.
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
-            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_for(
+            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_full(
                 loaded_book,
                 hl.cfi_range.as_deref(),
+                hl.source_anchor_kind,
+                hl.source_anchor_value.as_deref(),
                 &hl.selected_text,
+                hl.context_before.as_deref(),
+                hl.context_after.as_deref(),
             );
-            (hl.start_char, hl.end_char) = resolve_highlight_span_for(
+            (hl.start_char, hl.end_char) = resolve_highlight_span_full(
                 loaded_book,
                 hl.chapter_index,
                 hl.paragraph_index,
                 hl.cfi_range.as_deref(),
                 &hl.selected_text,
+                hl.context_before.as_deref(),
+                hl.context_after.as_deref(),
             );
         }
     }
@@ -2714,6 +2787,8 @@ impl AppState {
 
     pub fn open_book(&mut self, idx: usize) {
         if idx < self.books.len() {
+            self.cancel_book_search_job();
+            self.book_search_marker = None;
             let switched = idx != self.active_book_index;
             self.ensure_book_loaded(idx);
             self.active_book_index = idx;
@@ -2738,6 +2813,8 @@ impl AppState {
                 self.book_search_query.clear();
                 self.book_search_results = BookSearchResults::default();
                 self.book_search_page = 0;
+                self.book_search_pending = false;
+                self.search_pages = None;
             }
             if self.books[idx].is_pdf() && self.books[idx].pdf.is_some() {
                 if !self.books[idx].pdf_has_text() {
@@ -2990,17 +3067,23 @@ impl AppState {
         }
         let loaded_book = self.books.get(idx);
         for hl in self.highlights.iter_mut().filter(|h| h.book_id == book_id) {
-            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_for(
+            (hl.chapter_index, hl.paragraph_index) = resolve_highlight_position_full(
                 loaded_book,
                 hl.cfi_range.as_deref(),
+                hl.source_anchor_kind,
+                hl.source_anchor_value.as_deref(),
                 &hl.selected_text,
+                hl.context_before.as_deref(),
+                hl.context_after.as_deref(),
             );
-            (hl.start_char, hl.end_char) = resolve_highlight_span_for(
+            (hl.start_char, hl.end_char) = resolve_highlight_span_full(
                 loaded_book,
                 hl.chapter_index,
                 hl.paragraph_index,
                 hl.cfi_range.as_deref(),
                 &hl.selected_text,
+                hl.context_before.as_deref(),
+                hl.context_after.as_deref(),
             );
         }
         if let Some(hi) = self.pending_highlight {
@@ -3023,10 +3106,10 @@ impl AppState {
         true
     }
 
-    /// Poll background PDF rendering and text extraction without blocking.
-    /// Returns true when the visible state changed.
+    /// Poll background PDF rendering/text extraction and book search without
+    /// blocking. Returns true when the visible state changed.
     pub fn poll_background(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_book_search();
         let mut results = Vec::new();
         for (i, book) in self.books.iter().enumerate() {
             if let Some(pdf) = book.pdf.as_ref() {
@@ -3052,6 +3135,7 @@ impl AppState {
         changed
     }
 
+    /// Open book search. Reopening keeps the previous query and result page.
     pub fn open_book_search(&mut self) {
         self.reader_overlay_open = false;
         self.toc_open = false;
@@ -3069,13 +3153,51 @@ impl AppState {
                 }
             }
         }
-        if !self.book_search_query.trim().is_empty() {
-            self.run_book_search();
+        let trimmed = self.book_search_query.trim().to_string();
+        if !trimmed.is_empty() {
+            let same_results = self.book_search_results.query == trimmed;
+            let same_pages = self.search_pages.as_ref().is_some_and(|pages| {
+                self.active_book()
+                    .is_some_and(|book| Arc::ptr_eq(pages, &book.pages))
+            });
+            if !(same_results
+                && same_pages
+                && self.search_job.is_none()
+                && !self.book_search_pending)
+            {
+                self.start_book_search(false);
+            }
+        } else {
+            self.cancel_book_search_job();
+            self.book_search_results = BookSearchResults::default();
+            self.book_search_page = 0;
+            self.book_search_marker = None;
+            self.search_pages = None;
         }
     }
 
     pub fn run_book_search(&mut self) {
-        let query = self.book_search_query.clone();
+        self.start_book_search(true);
+    }
+
+    fn start_book_search(&mut self, reset_page: bool) {
+        let trimmed = self.book_search_query.trim().to_string();
+        if trimmed.is_empty() {
+            self.cancel_book_search_job();
+            self.book_search_results = BookSearchResults::default();
+            self.book_search_page = 0;
+            self.book_search_marker = None;
+            self.search_pages = None;
+            return;
+        }
+        let query_changed = self.book_search_results.query != trimmed;
+        self.cancel_book_search_job();
+        if reset_page {
+            self.book_search_page = 0;
+        }
+        if query_changed || reset_page {
+            self.book_search_marker = None;
+        }
         let waiting_text = self
             .active_book()
             .is_some_and(|b| b.is_pdf() && !b.pdf_text_loaded);
@@ -3085,31 +3207,128 @@ impl AppState {
             }
             self.book_search_results = BookSearchResults::default();
             self.book_search_page = 0;
+            self.search_pages = None;
             return;
         }
-        self.book_search_results = self
-            .active_book()
-            .map(|b| b.search(&query, 250))
-            .unwrap_or_default();
-        self.book_search_page = 0;
+        let Some(book) = self.books.get(self.active_book_index) else {
+            self.book_search_results = BookSearchResults::default();
+            self.book_search_pending = false;
+            return;
+        };
+        let doc = book.document.clone();
+        let pages = book.pages.clone();
+        // While the same pages are searched, the last results stay on screen
+        // until the new ones arrive, so typing does not blank the list.
+        let same_pages = self
+            .search_pages
+            .replace(pages.clone())
+            .is_some_and(|old| Arc::ptr_eq(&old, &pages));
+        if !same_pages {
+            self.book_search_results = BookSearchResults::default();
+        }
+        let total_bytes: usize = doc
+            .chapters
+            .iter()
+            .flat_map(|c| c.paragraphs.iter())
+            .map(String::len)
+            .sum();
+        let id = self.search_generation;
+        if total_bytes > ASYNC_SEARCH_BYTES {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_cancel = cancel.clone();
+            let thread_doc = doc.clone();
+            let thread_pages = pages.clone();
+            let thread_query = trimmed.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("ruelle-search".into())
+                .spawn(move || {
+                    let should_cancel = || thread_cancel.load(std::sync::atomic::Ordering::Relaxed);
+                    if let Some(results) = reader::search_book_cancellable(
+                        &thread_doc,
+                        &thread_pages,
+                        &thread_query,
+                        BOOK_SEARCH_MAX_HITS,
+                        &should_cancel,
+                    ) {
+                        let _ = tx.send(SearchOutcome { id, results });
+                    }
+                });
+            if let Ok(_handle) = spawned {
+                self.search_job = Some(SearchJob { cancel, rx });
+                self.book_search_pending = true;
+                return;
+            }
+            // Thread creation failed: fall back to a foreground search.
+            self.book_search_pending = false;
+            self.book_search_results =
+                reader::search_book(&doc, &pages, &trimmed, BOOK_SEARCH_MAX_HITS);
+        } else {
+            self.book_search_pending = false;
+            self.book_search_results =
+                reader::search_book(&doc, &pages, &trimmed, BOOK_SEARCH_MAX_HITS);
+        }
+    }
+
+    fn cancel_book_search_job(&mut self) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        if let Some(job) = self.search_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.book_search_pending = false;
+    }
+
+    /// Cancel a running background search (used when leaving the screen).
+    pub fn cancel_book_search_job_now(&mut self) {
+        self.cancel_book_search_job();
+    }
+
+    fn poll_book_search(&mut self) -> bool {
+        if self.screen != Screen::BookSearch && self.search_job.is_some() {
+            self.cancel_book_search_job();
+            return true;
+        }
+        let Some(job) = self.search_job.as_ref() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(outcome) => {
+                self.search_job = None;
+                self.book_search_pending = false;
+                if outcome.id == self.search_generation && self.screen == Screen::BookSearch {
+                    self.book_search_results = outcome.results;
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.search_job = None;
+                self.book_search_pending = false;
+                true
+            }
+        }
+    }
+
+    /// True while a background book search still runs.
+    pub fn has_pending_search(&self) -> bool {
+        self.search_job.is_some()
     }
 
     pub fn clear_book_search(&mut self) {
+        self.cancel_book_search_job();
         self.book_search_query.clear();
         self.book_search_results = BookSearchResults::default();
         self.book_search_page = 0;
         self.book_search_keyboard_open = true;
+        self.book_search_marker = None;
+        self.search_pages = None;
     }
 
     pub fn select_book_search_hit(&mut self, hit_idx: usize) -> bool {
-        let Some(page_index) = self
-            .book_search_results
-            .hits
-            .get(hit_idx)
-            .map(|h| h.page_index)
-        else {
+        let Some(hit) = self.book_search_results.hits.get(hit_idx).cloned() else {
             return false;
         };
+        self.cancel_book_search_job();
         if let Some(book) = self.books.get_mut(self.active_book_index) {
             if book.is_pdf() && book.pdf.is_some() {
                 book.pdf_view_mode = PdfViewMode::Text;
@@ -3118,7 +3337,13 @@ impl AppState {
             }
         }
         self.screen = Screen::Reader;
-        self.jump_to_page(page_index);
+        self.jump_to_page(hit.page_index);
+        self.book_search_marker = Some(reader::SearchMarker {
+            chapter_index: hit.chapter_index,
+            paragraph_index: hit.paragraph_index,
+            start_char: hit.char_offset,
+            end_char: hit.char_end.max(hit.char_offset + 1),
+        });
         true
     }
 
@@ -3126,6 +3351,7 @@ impl AppState {
     /// clears after a few pages, and the remote-progress notice after a few
     /// more. The strips never cover text, so this only keeps the footer quiet.
     fn note_reader_page_turn(&mut self) {
+        self.book_search_marker = None;
         if let Some(book) = self.books.get_mut(self.active_book_index) {
             if let Some(back) = book.jump_back_page {
                 if book.current_page == back {
@@ -4014,6 +4240,19 @@ impl AppState {
                 (Some(s), Some(e), anchor)
             }
             None => {
+                let selected_text = self
+                    .books
+                    .iter()
+                    .find(|b| b.id == book_id)
+                    .and_then(|b| {
+                        b.document
+                            .chapters
+                            .get(chapter_index)
+                            .and_then(|c| c.paragraphs.get(paragraph_index))
+                    })
+                    .filter(|text| !text.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| selected_text.clone());
                 let anchor = self.books.iter().find(|b| b.id == book_id).map(|b| {
                     b.document.build_anchor(
                         chapter_index,
@@ -4069,6 +4308,13 @@ impl AppState {
         for tid in &stored_topic_ids {
             *self.topic_highlight_counts.entry(tid.clone()).or_insert(0) += 1;
         }
+        let source_anchor_kind = anchor
+            .as_ref()
+            .map(|a| a.source_anchor_kind)
+            .unwrap_or(SourceAnchorKind::Unknown);
+        let source_anchor_value = anchor.as_ref().and_then(|a| a.source_anchor_value.clone());
+        let context_before = anchor.as_ref().and_then(|a| a.context_before.clone());
+        let context_after = anchor.as_ref().and_then(|a| a.context_after.clone());
         self.highlights.push(Highlight {
             id,
             book_id,
@@ -4080,6 +4326,10 @@ impl AppState {
             note,
             colour,
             cfi_range,
+            source_anchor_kind,
+            source_anchor_value,
+            context_before,
+            context_after,
             topic_ids: stored_topic_ids,
             synced: false,
         });
@@ -4133,6 +4383,10 @@ impl AppState {
             hl.end_char = stored_span.map(|(_, y)| y);
             hl.selected_text = anchor.selected_text.clone();
             hl.cfi_range = anchor.cfi_range.clone();
+            hl.source_anchor_kind = anchor.source_anchor_kind;
+            hl.source_anchor_value = anchor.source_anchor_value.clone();
+            hl.context_before = anchor.context_before.clone();
+            hl.context_after = anchor.context_after.clone();
             hl.synced = false;
             if let Err(e) = self.store.update_annotation_anchor(
                 &hl.id,
@@ -4218,7 +4472,11 @@ impl AppState {
                 if let Err(e) = self.store.update_annotation_note(&h.id, &draft) {
                     failure = Some(format!("Highlight not saved: {e}"));
                 }
+            } else {
+                failure = Some("Highlight not saved: no longer exists".to_string());
             }
+        } else {
+            failure = Some("Highlight not saved: no longer exists".to_string());
         }
         if let Some(message) = failure {
             self.status_banner = Some(message);
@@ -4231,9 +4489,20 @@ impl AppState {
     }
 
     pub fn delete_active_highlight(&mut self) {
-        if let Some(idx) = self.active_highlight_index.take() {
-            if idx < self.highlights.len() {
-                let removed = self.highlights.remove(idx);
+        let Some(idx) = self.active_highlight_index else {
+            self.annotation_sheet_open = false;
+            return;
+        };
+        let Some(removed) = self.highlights.get(idx).cloned() else {
+            self.active_highlight_index = None;
+            self.annotation_sheet_open = false;
+            return;
+        };
+        match self.store.soft_delete_annotation(&removed.id) {
+            // Sync may have removed it already: that is what the reader wants.
+            Ok(()) | Err(store::StoreError::NotFound) => {
+                self.active_highlight_index = None;
+                self.highlights.remove(idx);
                 if let Some(count) = self.book_highlight_counts.get_mut(&removed.book_id) {
                     *count = count.saturating_sub(1);
                 }
@@ -4242,12 +4511,12 @@ impl AppState {
                         *count = count.saturating_sub(1);
                     }
                 }
-                if let Err(e) = self.store.soft_delete_annotation(&removed.id) {
-                    self.status_banner = Some(format!("Highlight not saved: {e}"));
-                }
+                self.annotation_sheet_open = false;
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Highlight not saved: {e}"));
             }
         }
-        self.annotation_sheet_open = false;
     }
 
     fn persist_typography(&self) {
@@ -4768,17 +5037,90 @@ fn resolve_highlight_position(
     resolve_highlight_position_for(book, cfi_range, selected_text)
 }
 
+#[cfg(test)]
 fn resolve_highlight_position_for(
     book: Option<&Book>,
     cfi_range: Option<&str>,
     selected_text: &str,
 ) -> (usize, usize) {
-    let fallback = locator_position(book, cfi_range);
+    resolve_highlight_position_full(
+        book,
+        cfi_range,
+        SourceAnchorKind::Unknown,
+        None,
+        selected_text,
+        None,
+        None,
+    )
+}
+
+fn highlight_locator(
+    cfi_range: Option<&str>,
+    anchor_kind: SourceAnchorKind,
+    anchor_value: Option<&str>,
+) -> Option<String> {
+    if let Some(cfi) = cfi_range.filter(|c| !c.trim().is_empty()) {
+        return Some(cfi.to_string());
+    }
+    let value = anchor_value.filter(|v| !v.trim().is_empty())?;
+    if anchor_kind == SourceAnchorKind::PdfPage {
+        if value.starts_with("pdf") || value.starts_with('{') {
+            Some(value.to_string())
+        } else {
+            Some(format!("pdf:page:{value}"))
+        }
+    } else {
+        Some(value.to_string())
+    }
+}
+
+fn highlight_context_key(
+    selected_text: &str,
+    context_before: Option<&str>,
+    context_after: Option<&str>,
+) -> Option<String> {
+    let before = context_before.unwrap_or("");
+    let after = context_after.unwrap_or("");
+    if before.trim().is_empty() && after.trim().is_empty() {
+        return None;
+    }
+    if selected_text.trim().is_empty() {
+        return None;
+    }
+    Some(normalize_for_match(&format!(
+        "{before}{selected_text}{after}"
+    )))
+}
+
+fn paragraph_matches_highlight(paragraph: &str, context_key: Option<&str>, key: &str) -> bool {
+    if let Some(context_key) = context_key {
+        if normalize_for_match(paragraph).contains(context_key) {
+            return true;
+        }
+    }
+    if key.chars().count() < 4 {
+        return false;
+    }
+    paragraph_contains(paragraph, key)
+}
+
+fn resolve_highlight_position_full(
+    book: Option<&Book>,
+    cfi_range: Option<&str>,
+    anchor_kind: SourceAnchorKind,
+    anchor_value: Option<&str>,
+    selected_text: &str,
+    context_before: Option<&str>,
+    context_after: Option<&str>,
+) -> (usize, usize) {
+    let locator = highlight_locator(cfi_range, anchor_kind, anchor_value);
+    let fallback = locator_position(book, locator.as_deref());
     let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
         return fallback;
     };
     let key = selection_key(selected_text);
-    if key.chars().count() < 4 {
+    let context_key = highlight_context_key(selected_text, context_before, context_after);
+    if key.chars().count() < 4 && context_key.is_none() {
         return fallback;
     }
     // The locator already names a chapter and paragraph. Any match in that
@@ -4796,13 +5138,23 @@ fn resolve_highlight_position_for(
             let max_delta = fallback.1.max(ch.paragraphs.len() - 1 - fallback.1);
             for delta in 0..=max_delta {
                 if let Some(idx) = fallback.1.checked_sub(delta) {
-                    if paragraph_contains(&ch.paragraphs[idx], &key) {
+                    if paragraph_matches_highlight(
+                        &ch.paragraphs[idx],
+                        context_key.as_deref(),
+                        &key,
+                    ) {
                         return (fallback.0, idx);
                     }
                 }
                 if delta > 0 {
                     let idx = fallback.1 + delta;
-                    if idx < ch.paragraphs.len() && paragraph_contains(&ch.paragraphs[idx], &key) {
+                    if idx < ch.paragraphs.len()
+                        && paragraph_matches_highlight(
+                            &ch.paragraphs[idx],
+                            context_key.as_deref(),
+                            &key,
+                        )
+                    {
                         return (fallback.0, idx);
                     }
                 }
@@ -4813,7 +5165,7 @@ fn resolve_highlight_position_for(
     let mut best: Option<(usize, usize)> = None;
     for ch in book.document.chapters.iter() {
         for (pi, p) in ch.paragraphs.iter().enumerate() {
-            if paragraph_contains(p, &key) {
+            if paragraph_matches_highlight(p, context_key.as_deref(), &key) {
                 let cand = (ch.index, pi);
                 let dist = |c: (usize, usize)| {
                     c.0.abs_diff(fallback.0) * 100_000 + c.1.abs_diff(fallback.1)
@@ -4938,7 +5290,12 @@ fn span_matches_selected(para: &str, start: usize, end: usize, selected: &str) -
         return true;
     }
     let slice: String = para.chars().skip(start).take(end - start).collect();
-    nonspace_chars(&slice) == nonspace_chars(selected_trim)
+    let comparable = |s: &str| -> Vec<char> {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '\u{00ad}' && *c != '\u{200b}')
+            .collect()
+    };
+    comparable(&slice) == comparable(selected_trim)
 }
 
 /// Resolve a highlight's sub-paragraph character range `(start_char, end_char)`
@@ -4962,6 +5319,26 @@ fn resolve_highlight_span_for(
     para_idx: usize,
     cfi_range: Option<&str>,
     selected_text: &str,
+) -> (Option<usize>, Option<usize>) {
+    resolve_highlight_span_full(
+        book,
+        chapter_idx,
+        para_idx,
+        cfi_range,
+        selected_text,
+        None,
+        None,
+    )
+}
+
+fn resolve_highlight_span_full(
+    book: Option<&Book>,
+    chapter_idx: usize,
+    para_idx: usize,
+    cfi_range: Option<&str>,
+    selected_text: &str,
+    context_before: Option<&str>,
+    context_after: Option<&str>,
 ) -> (Option<usize>, Option<usize>) {
     let Some(book) = book.filter(|b| b.loaded || b.file_path.is_none()) else {
         return (None, None);
@@ -4990,6 +5367,24 @@ fn resolve_highlight_span_for(
         }
     }
 
+    // The surrounding context picks the exact occurrence when the same words
+    // appear twice in one paragraph (and keeps short words anchored).
+    let raw_before = context_before.unwrap_or("");
+    let raw_after = context_after.unwrap_or("");
+    if (!raw_before.is_empty() || !raw_after.is_empty()) && !selected_text.is_empty() {
+        let needle = format!("{raw_before}{selected_text}{raw_after}");
+        if let Some(byte_start) = para.find(&needle) {
+            let start = para[..byte_start].chars().count() + raw_before.chars().count();
+            let end = start + selected_text.chars().count();
+            if start < end && end <= para_chars {
+                if start == 0 && end == para_chars {
+                    return (None, None);
+                }
+                return (Some(start), Some(end));
+            }
+        }
+    }
+
     let trimmed = selected_text.trim();
     if !trimmed.is_empty() && trimmed.chars().count() < para_chars {
         if let Some(byte_start) = para.find(trimmed) {
@@ -4999,7 +5394,28 @@ fn resolve_highlight_span_for(
                 return (Some(start), Some(end));
             }
         }
+        let without_soft: String = trimmed
+            .chars()
+            .filter(|&c| c != '\u{00ad}' && c != '\u{200b}')
+            .collect();
+        if without_soft != trimmed {
+            if let Some(byte_start) = para.find(&without_soft) {
+                let start = para[..byte_start].chars().count();
+                let end = start + without_soft.chars().count();
+                if start < end && end <= para_chars {
+                    if start == 0 && end == para_chars {
+                        return (None, None);
+                    }
+                    return (Some(start), Some(end));
+                }
+            }
+        }
         if let Some((start, end)) = find_flexible_span(para, trimmed) {
+            if start < end && end <= para_chars && !(start == 0 && end == para_chars) {
+                return (Some(start), Some(end));
+            }
+        }
+        if let Some((start, end)) = find_flexible_span(para, &without_soft) {
             if start < end && end <= para_chars && !(start == 0 && end == para_chars) {
                 return (Some(start), Some(end));
             }
