@@ -3170,14 +3170,21 @@ impl AppState {
         };
         let doc = book.document.clone();
         let pages = book.pages.clone();
-        self.search_pages = Some(pages.clone());
+        // While the same pages are searched, the last results stay on screen
+        // until the new ones arrive, so typing does not blank the list.
+        let same_pages = self
+            .search_pages
+            .replace(pages.clone())
+            .is_some_and(|old| Arc::ptr_eq(&old, &pages));
+        if !same_pages {
+            self.book_search_results = BookSearchResults::default();
+        }
         let total_bytes: usize = doc
             .chapters
             .iter()
             .flat_map(|c| c.paragraphs.iter())
             .map(String::len)
             .sum();
-        self.book_search_results = BookSearchResults::default();
         let id = self.search_generation;
         if total_bytes > ASYNC_SEARCH_BYTES {
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3239,8 +3246,7 @@ impl AppState {
         };
         match job.rx.try_recv() {
             Ok(outcome) => {
-                let job = self.search_job.take().expect("checked job");
-                let _ = job;
+                self.search_job = None;
                 self.book_search_pending = false;
                 if outcome.id == self.search_generation && self.screen == Screen::BookSearch {
                     self.book_search_results = outcome.results;
@@ -3298,6 +3304,7 @@ impl AppState {
     /// clears after a few pages, and the remote-progress notice after a few
     /// more. The strips never cover text, so this only keeps the footer quiet.
     fn note_reader_page_turn(&mut self) {
+        self.book_search_marker = None;
         if let Some(book) = self.books.get_mut(self.active_book_index) {
             if let Some(back) = book.jump_back_page {
                 if book.current_page == back {

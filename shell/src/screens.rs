@@ -4837,8 +4837,8 @@ impl Shell {
         if let Some(summary) = summary {
             self.caps_fit(pixmap, &summary, m.sp(18.0), margin, y, max_w, ink::muted());
             y += m.px(16.0);
+            draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(2.0));
         }
-        draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(2.0));
         y += m.px(12.0);
 
         let bottom = if kbd_open {
