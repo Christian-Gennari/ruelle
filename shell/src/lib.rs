@@ -368,6 +368,10 @@ struct FontLineMeasure {
     sans: ab_glyph::FontArc,
     sans_bold: ab_glyph::FontArc,
     mono: ab_glyph::FontArc,
+    libron: ab_glyph::FontArc,
+    libron_italic: ab_glyph::FontArc,
+    libron_bold: ab_glyph::FontArc,
+    libron_bold_italic: ab_glyph::FontArc,
 }
 
 impl ruelle_core::reader::LineMeasure for FontLineMeasure {
@@ -381,6 +385,7 @@ impl ruelle_core::reader::LineMeasure for FontLineMeasure {
         let font = match typeface {
             ruelle_core::reader::Typeface::Serif => &self.serif,
             ruelle_core::reader::Typeface::Sans => &self.sans,
+            ruelle_core::reader::Typeface::Libron => &self.libron,
         };
         draw::wrap_text(font, text, font_px, max_w)
     }
@@ -401,6 +406,10 @@ impl ruelle_core::reader::LineMeasure for FontLineMeasure {
             &self.sans,
             &self.sans_bold,
             &self.mono,
+            &self.libron,
+            &self.libron_italic,
+            &self.libron_bold,
+            &self.libron_bold_italic,
         ))
     }
 
@@ -423,17 +432,26 @@ impl ruelle_core::reader::LineMeasure for FontLineMeasure {
             &self.sans,
             &self.sans_bold,
             &self.mono,
+            &self.libron,
+            &self.libron_italic,
+            &self.libron_bold,
+            &self.libron_bold_italic,
         )
     }
 
     fn measure_face(&self, text: &str, face: ruelle_core::layout::FontFace, size_px: f32) -> f32 {
+        use ruelle_core::layout::FontFace;
         let font = match face {
-            ruelle_core::layout::FontFace::Serif => &self.serif,
-            ruelle_core::layout::FontFace::SerifItalic => &self.serif_italic,
-            ruelle_core::layout::FontFace::SerifBold => &self.serif_bold,
-            ruelle_core::layout::FontFace::Sans => &self.sans,
-            ruelle_core::layout::FontFace::SansBold => &self.sans_bold,
-            ruelle_core::layout::FontFace::Mono => &self.mono,
+            FontFace::Serif => &self.serif,
+            FontFace::SerifItalic => &self.serif_italic,
+            FontFace::SerifBold => &self.serif_bold,
+            FontFace::Sans => &self.sans,
+            FontFace::SansBold => &self.sans_bold,
+            FontFace::Mono => &self.mono,
+            FontFace::Libron => &self.libron,
+            FontFace::LibronItalic => &self.libron_italic,
+            FontFace::LibronBold => &self.libron_bold,
+            FontFace::LibronBoldItalic => &self.libron_bold_italic,
         };
         draw::measure_text(font, text, size_px)
     }
@@ -576,6 +594,10 @@ impl Shell {
             sans: fonts.sans.clone(),
             sans_bold: fonts.sans_bold.clone(),
             mono: fonts.mono.clone(),
+            libron: fonts.libron.clone(),
+            libron_italic: fonts.libron_italic.clone(),
+            libron_bold: fonts.libron_bold.clone(),
+            libron_bold_italic: fonts.libron_bold_italic.clone(),
         }));
         Self {
             state,
@@ -2101,8 +2123,9 @@ impl Shell {
             Action::ToggleTypeface => {
                 self.adjust_typography(display, |t| {
                     t.typeface = match t.typeface {
+                        Typeface::Libron => Typeface::Serif,
                         Typeface::Serif => Typeface::Sans,
-                        Typeface::Sans => Typeface::Serif,
+                        Typeface::Sans => Typeface::Libron,
                     };
                 });
                 self.render(display, RefreshMode::Partial);
@@ -3181,6 +3204,9 @@ mod tests {
             }
         }
         state.books[0].repaginate(1072, 1448, &state.typography);
+        state.highlights.clear();
+        state.active_highlight_index = None;
+        state.annotation_sheet_open = false;
         let mut shell = Shell::new(state, fonts);
         let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
         shell.apply_action(Action::OpenBook(0), &mut display);
@@ -3443,6 +3469,53 @@ mod tests {
         assert_eq!(typo.typeface, ruelle_core::reader::Typeface::Sans);
         assert_eq!(typo.full_refresh_interval, 12);
         assert!(!typo.night_mode);
+    }
+
+    #[test]
+    fn libron_is_the_default_reading_face_and_old_serif_settings_migrate() {
+        let typo = ruelle_core::reader::TypographySettings::default();
+        assert_eq!(typo.typeface, Typeface::Libron);
+        let legacy: ruelle_core::reader::TypographySettings =
+            serde_json::from_str(r#"{"typeface":"serif"}"#).expect("legacy serif loads");
+        assert_eq!(legacy.typeface, Typeface::Libron);
+        let newsreader: ruelle_core::reader::TypographySettings =
+            serde_json::from_str(r#"{"typeface":"newsreader"}"#).expect("newsreader loads");
+        assert_eq!(newsreader.typeface, Typeface::Serif);
+        let libron: ruelle_core::reader::TypographySettings =
+            serde_json::from_str(r#"{"typeface":"libron"}"#).expect("libron loads");
+        assert_eq!(libron.typeface, Typeface::Libron);
+        let saved = serde_json::to_string(&ruelle_core::reader::TypographySettings {
+            typeface: Typeface::Serif,
+            ..ruelle_core::reader::TypographySettings::default()
+        })
+        .expect("serialize");
+        assert!(saved.contains(r#""typeface":"newsreader""#), "{saved}");
+    }
+
+    #[test]
+    fn display_sheet_offers_three_typefaces_with_libron_selected_by_default() {
+        let fonts = fonts_for();
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        assert_eq!(shell.state.typography.typeface, Typeface::Libron);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        shell.apply_action(Action::ToggleTypography, &mut display);
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Text), &mut display);
+        for face in [Typeface::Libron, Typeface::Serif, Typeface::Sans] {
+            let (x, y) = shell
+                .hit_center(&Action::SetTypeface(face))
+                .unwrap_or_else(|| panic!("missing {face:?} option"));
+            if face == Typeface::Serif {
+                assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+                assert_eq!(shell.state.typography.typeface, Typeface::Serif);
+            }
+        }
+        let (x, y) = shell
+            .hit_center(&Action::SetTypeface(Typeface::Libron))
+            .expect("Libron option");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.typography.typeface, Typeface::Libron);
     }
 
     #[test]
@@ -5559,7 +5632,7 @@ mod tests {
         };
         let row_h = rect_of(&shell, &Action::FontSmaller).height;
         for action in [
-            Action::SetTypeface(Typeface::Serif),
+            Action::SetTypeface(Typeface::Libron),
             Action::SetLineHeightStop(0),
             Action::SetMarginStop(0),
         ] {
@@ -5567,11 +5640,14 @@ mod tests {
             assert_eq!(r.x, left, "{action:?} left edge");
             assert_eq!(r.height, row_h, "{action:?} height");
         }
-        for action in [
-            Action::SetTypeface(Typeface::Sans),
-            Action::SetLineHeightStop(3),
-            Action::SetMarginStop(3),
-        ] {
+        let libron_r = rect_of(&shell, &Action::SetTypeface(Typeface::Libron));
+        let serif_r = rect_of(&shell, &Action::SetTypeface(Typeface::Serif));
+        let sans_r = rect_of(&shell, &Action::SetTypeface(Typeface::Sans));
+        assert!((serif_r.x as i32 - (libron_r.x + libron_r.width) as i32).abs() <= 1);
+        assert!((sans_r.x as i32 - (serif_r.x + serif_r.width) as i32).abs() <= 1);
+        assert!((sans_r.x + sans_r.width).abs_diff(right) <= 1);
+        assert_eq!(sans_r.height, row_h);
+        for action in [Action::SetLineHeightStop(3), Action::SetMarginStop(3)] {
             let r = rect_of(&shell, &action);
             assert_eq!(r.x + r.width, right, "{action:?} right edge");
             assert_eq!(r.height, row_h, "{action:?} height");

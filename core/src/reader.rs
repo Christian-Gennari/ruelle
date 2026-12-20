@@ -69,8 +69,15 @@ impl BookFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Typeface {
+    /// Libron: the Nostos reading face and Ruelle's default book typeface.
+    /// Old settings saved the former default as `"serif"`; those migrate here.
     #[default]
+    #[serde(rename = "libron", alias = "serif")]
+    Libron,
+    /// Newsreader: the original Ruelle book serif.
+    #[serde(rename = "newsreader")]
     Serif,
+    /// Hanken Grotesk: the sans reading face.
     Sans,
 }
 
@@ -137,7 +144,7 @@ impl Default for TypographySettings {
             font_size_px: 48.0,
             line_height: 1.48,
             margin_px: 64,
-            typeface: Typeface::Serif,
+            typeface: Typeface::Libron,
             full_refresh_interval: 6,
             night_mode: false,
         }

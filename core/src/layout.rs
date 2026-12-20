@@ -433,6 +433,7 @@ impl LayoutKey {
             typeface: match typo.typeface {
                 Typeface::Serif => 0,
                 Typeface::Sans => 1,
+                Typeface::Libron => 2,
             },
             first_baseline: frame.first_baseline.to_bits(),
             last_baseline: frame.last_baseline.to_bits(),
@@ -587,6 +588,10 @@ pub enum FontFace {
     Sans,
     SansBold,
     Mono,
+    Libron,
+    LibronItalic,
+    LibronBold,
+    LibronBoldItalic,
 }
 
 pub trait GlyphMeasure {
@@ -683,6 +688,10 @@ pub fn font_face(typeface: Typeface, style: InlineStyle) -> FontFace {
         style.contains(InlineStyle::ITALIC),
         style.contains(InlineStyle::BOLD),
     ) {
+        (Typeface::Libron, true, true) => FontFace::LibronBoldItalic,
+        (Typeface::Libron, true, false) => FontFace::LibronItalic,
+        (Typeface::Libron, false, true) => FontFace::LibronBold,
+        (Typeface::Libron, false, false) => FontFace::Libron,
         (Typeface::Serif, true, _) => FontFace::SerifItalic,
         (Typeface::Serif, false, true) => FontFace::SerifBold,
         (Typeface::Serif, false, false) => FontFace::Serif,
@@ -1127,6 +1136,10 @@ fn face_key(face: FontFace) -> u8 {
         FontFace::Sans => 3,
         FontFace::SansBold => 4,
         FontFace::Mono => 5,
+        FontFace::Libron => 6,
+        FontFace::LibronItalic => 7,
+        FontFace::LibronBold => 8,
+        FontFace::LibronBoldItalic => 9,
     }
 }
 

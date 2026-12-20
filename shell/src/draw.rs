@@ -329,10 +329,11 @@ impl Drop for LightPaletteGuard {
 }
 
 /// Bundled typefaces (SIL Open Font License, see `shell/fonts/`):
-/// Newsreader for titles, book text and navigation; Hanken Grotesk for
-/// running heads, labels, numbers and buttons; JetBrains Mono for code.
+/// Libron for default book text; Newsreader for page titles, UI text and the
+/// original reading face; Hanken Grotesk for running heads, labels, numbers
+/// and buttons; JetBrains Mono for code.
 pub struct FontPack {
-    /// Newsreader Regular (text optical size): book text and body copy.
+    /// Newsreader Regular (text optical size): UI text and alternative book face.
     pub serif: FontArc,
     /// Newsreader Italic: authors, notes, quiet secondary lines.
     pub serif_italic: FontArc,
@@ -344,6 +345,14 @@ pub struct FontPack {
     pub sans_bold: FontArc,
     /// JetBrains Mono Regular: code blocks and inline code.
     pub mono: FontArc,
+    /// Libron Regular: default book text (Nostos's reading face).
+    pub libron: FontArc,
+    /// Libron Italic: italic book text.
+    pub libron_italic: FontArc,
+    /// Libron Bold: bold book text.
+    pub libron_bold: FontArc,
+    /// Libron Bold Italic: bold italic book text.
+    pub libron_bold_italic: FontArc,
 }
 
 const NEWSREADER_REGULAR: &[u8] = include_bytes!("../fonts/Newsreader-Regular.ttf");
@@ -352,6 +361,10 @@ const NEWSREADER_DISPLAY: &[u8] = include_bytes!("../fonts/Newsreader-DisplayMed
 const HANKEN_REGULAR: &[u8] = include_bytes!("../fonts/HankenGrotesk-Regular.ttf");
 const HANKEN_SEMIBOLD: &[u8] = include_bytes!("../fonts/HankenGrotesk-SemiBold.ttf");
 const CODE_MONO: &[u8] = include_bytes!("../fonts/CodeMono-Regular.ttf");
+const LIBRON_REGULAR: &[u8] = include_bytes!("../fonts/Libron-Regular.ttf");
+const LIBRON_ITALIC: &[u8] = include_bytes!("../fonts/Libron-Italic.ttf");
+const LIBRON_BOLD: &[u8] = include_bytes!("../fonts/Libron-Bold.ttf");
+const LIBRON_BOLD_ITALIC: &[u8] = include_bytes!("../fonts/Libron-BoldItalic.ttf");
 
 /// Fallbacks used only for glyphs the bundled Latin subsets do not cover. EB
 /// Garamond (OFL) gives the serif book faces Greek; DejaVu Sans (Bitstream
@@ -414,6 +427,10 @@ impl FontPack {
             sans,
             sans_bold: embedded(HANKEN_SEMIBOLD, "Hanken Grotesk SemiBold")?,
             mono: embedded(CODE_MONO, "JetBrains Mono Regular")?,
+            libron: embedded(LIBRON_REGULAR, "Libron Regular")?,
+            libron_italic: embedded(LIBRON_ITALIC, "Libron Italic")?,
+            libron_bold: embedded(LIBRON_BOLD, "Libron Bold")?,
+            libron_bold_italic: embedded(LIBRON_BOLD_ITALIC, "Libron Bold Italic")?,
         };
         let greek_serif = static_font(&GREEK_SERIF_FONT, GREEK_SERIF, "Greek serif fallback");
         let greek_italic = static_font(
@@ -429,6 +446,13 @@ impl FontPack {
         // DejaVu Sans Regular is already as dark as Hanken Grotesk SemiBold.
         register_fallback(&pack.sans_bold, [Some(wide_sans), None]);
         register_fallback(&pack.mono, [Some(wide_sans), None]);
+        register_fallback(&pack.libron, [Some(greek_serif), Some(wide_sans)]);
+        register_fallback(&pack.libron_italic, [Some(greek_italic), Some(wide_sans)]);
+        register_fallback(&pack.libron_bold, [Some(greek_serif), Some(wide_sans)]);
+        register_fallback(
+            &pack.libron_bold_italic,
+            [Some(greek_italic), Some(wide_sans)],
+        );
         Ok(pack)
     }
 }
@@ -2075,6 +2099,10 @@ struct RichMeasurer<'a> {
     sans: &'a FontArc,
     sans_bold: &'a FontArc,
     mono: &'a FontArc,
+    libron: &'a FontArc,
+    libron_italic: &'a FontArc,
+    libron_bold: &'a FontArc,
+    libron_bold_italic: &'a FontArc,
 }
 
 impl GlyphMeasure for RichMeasurer<'_> {
@@ -2086,6 +2114,10 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
             FontFace::Mono => self.mono,
+            FontFace::Libron => self.libron,
+            FontFace::LibronItalic => self.libron_italic,
+            FontFace::LibronBold => self.libron_bold,
+            FontFace::LibronBoldItalic => self.libron_bold_italic,
         };
         let metrics = self.cache.get(font, size_px);
         if text.is_ascii() {
@@ -2143,6 +2175,10 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
             FontFace::Mono => self.mono,
+            FontFace::Libron => self.libron,
+            FontFace::LibronItalic => self.libron_italic,
+            FontFace::LibronBold => self.libron_bold,
+            FontFace::LibronBoldItalic => self.libron_bold_italic,
         };
         let metrics = self.cache.get(font, size_px);
         (
@@ -2166,6 +2202,10 @@ impl GlyphMeasure for RichMeasurer<'_> {
             FontFace::Sans => self.sans,
             FontFace::SansBold => self.sans_bold,
             FontFace::Mono => self.mono,
+            FontFace::Libron => self.libron,
+            FontFace::LibronItalic => self.libron_italic,
+            FontFace::LibronBold => self.libron_bold,
+            FontFace::LibronBoldItalic => self.libron_bold_italic,
         };
         let metrics = self.cache.get(font, size_px);
         if metrics.ascii_kern.is_empty() {
@@ -2214,6 +2254,10 @@ pub fn measure_rich_range(
     sans: &FontArc,
     sans_bold: &FontArc,
     mono: &FontArc,
+    libron: &FontArc,
+    libron_italic: &FontArc,
+    libron_bold: &FontArc,
+    libron_bold_italic: &FontArc,
 ) -> f32 {
     FONT_METRICS.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -2225,6 +2269,10 @@ pub fn measure_rich_range(
             sans,
             sans_bold,
             mono,
+            libron,
+            libron_italic,
+            libron_bold,
+            libron_bold_italic,
         };
         ruelle_core::layout::measure_rich_range(
             request,
@@ -2236,6 +2284,7 @@ pub fn measure_rich_range(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn layout_rich(
     request: &RichLayoutRequest<'_>,
     serif: &FontArc,
@@ -2244,6 +2293,10 @@ pub fn layout_rich(
     sans: &FontArc,
     sans_bold: &FontArc,
     mono: &FontArc,
+    libron: &FontArc,
+    libron_italic: &FontArc,
+    libron_bold: &FontArc,
+    libron_bold_italic: &FontArc,
 ) -> Vec<LaidItem> {
     FONT_METRICS.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -2255,6 +2308,10 @@ pub fn layout_rich(
             sans,
             sans_bold,
             mono,
+            libron,
+            libron_italic,
+            libron_bold,
+            libron_bold_italic,
         };
         ruelle_core::layout::layout_paragraph(request, &mut measurer)
     })
@@ -2274,6 +2331,10 @@ fn font_for_face(fonts: &FontPack, face: FontFace) -> &FontArc {
         FontFace::Sans => &fonts.sans,
         FontFace::SansBold => &fonts.sans_bold,
         FontFace::Mono => &fonts.mono,
+        FontFace::Libron => &fonts.libron,
+        FontFace::LibronItalic => &fonts.libron_italic,
+        FontFace::LibronBold => &fonts.libron_bold,
+        FontFace::LibronBoldItalic => &fonts.libron_bold_italic,
     }
 }
 
@@ -3406,6 +3467,10 @@ mod fallback_tests {
             &fonts.display,
             &fonts.sans,
             &fonts.sans_bold,
+            &fonts.libron,
+            &fonts.libron_italic,
+            &fonts.libron_bold,
+            &fonts.libron_bold_italic,
         ] {
             assert!(fallback_for(font)[0].is_some(), "missing fallback face");
         }
@@ -3441,6 +3506,10 @@ mod fallback_tests {
             &fonts.sans,
             &fonts.sans_bold,
             &fonts.mono,
+            &fonts.libron,
+            &fonts.libron_italic,
+            &fonts.libron_bold,
+            &fonts.libron_bold_italic,
         ] {
             with_measurer(font, 36.0, |m| {
                 for ch in "←↩→⇒✓✗∑≈∞⅓⅔☐■Жюṣ".chars() {

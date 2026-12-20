@@ -2149,6 +2149,7 @@ impl Shell {
         }
 
         let body_font = match scaled_typo.typeface {
+            Typeface::Libron => self.fonts.libron.clone(),
             Typeface::Serif => self.fonts.serif.clone(),
             Typeface::Sans => self.fonts.sans.clone(),
         };
@@ -2706,6 +2707,7 @@ impl Shell {
             .filter(|m| m.chapter_index == page_chapter && m.start_char < m.end_char)
             .map(|m| (m.paragraph_index, (m.start_char, m.end_char)));
         let body_font = match typo.typeface {
+            Typeface::Libron => self.fonts.libron.clone(),
             Typeface::Serif => self.fonts.serif.clone(),
             Typeface::Sans => self.fonts.sans.clone(),
         };
@@ -4210,7 +4212,7 @@ impl Shell {
             });
             separator(pixmap, row_y);
 
-            // 2. Typeface: both names set in their own face, active has `r.`.
+            // 2. Typeface: three names set in their own face, active has `r.`.
             let row_y = rows_top + row_h;
             let mid = row_y + row_h / 2.0;
             self.caps(
@@ -4223,74 +4225,37 @@ impl Shell {
             );
             let face_s = m.sp(30.0);
             let face_base = mid + face_s * 0.34;
-            let control_right = control_x + control_w;
-            let half_w = control_w / 2.0;
-            let serif_name = "Newsreader";
-            let sans_name = "Hanken Grotesk";
-            let w_serif = measure_text(&self.fonts.serif, serif_name, face_s);
-            let w_sans = measure_text(&self.fonts.sans, sans_name, face_s);
-            let serif_x = control_x;
-            let sans_x = control_right - w_sans;
-            let serif_active = typo.typeface == Typeface::Serif;
-            draw_text(
-                pixmap,
-                &self.fonts.serif,
-                serif_name,
-                face_s,
-                serif_x,
-                face_base,
-                if serif_active {
-                    ink::ink()
-                } else {
-                    ink::muted()
-                },
-            );
-            if serif_active {
-                fill_circle(
+            let cell_w = control_w / 3.0;
+            let faces = [
+                (Typeface::Libron, "Libron", self.fonts.libron.clone()),
+                (Typeface::Serif, "Newsreader", self.fonts.serif.clone()),
+                (Typeface::Sans, "Hanken Grotesk", self.fonts.sans.clone()),
+            ];
+            for (i, (face, name, font)) in faces.into_iter().enumerate() {
+                let active = typo.typeface == face;
+                let tw = measure_text(&font, name, face_s);
+                let center_x = control_x + (i as f32 + 0.5) * cell_w;
+                let text_x = center_x - tw / 2.0;
+                draw_text(
                     pixmap,
-                    serif_x + w_serif / 2.0,
-                    mid + m.px(30.0),
-                    m.px(5.0),
-                    ink::ink(),
+                    &font,
+                    name,
+                    face_s,
+                    text_x,
+                    face_base,
+                    if active { ink::ink() } else { ink::muted() },
                 );
-            }
-            let sans_active = typo.typeface == Typeface::Sans;
-            draw_text(
-                pixmap,
-                &self.fonts.sans,
-                sans_name,
-                face_s,
-                sans_x,
-                face_base,
-                if sans_active {
-                    ink::ink()
+                if active {
+                    fill_circle(pixmap, center_x, mid + m.px(30.0), m.px(5.0), ink::ink());
+                }
+                let hit_x = control_x + i as f32 * cell_w;
+                let hit_w = if i == 2 {
+                    control_w - 2.0 * cell_w
                 } else {
-                    ink::muted()
-                },
-            );
-            if sans_active {
-                fill_circle(
-                    pixmap,
-                    sans_x + w_sans / 2.0,
-                    mid + m.px(30.0),
-                    m.px(5.0),
-                    ink::ink(),
-                );
+                    cell_w
+                };
+                self.register_hit(hit_x, row_y, hit_w, row_h, Action::SetTypeface(face));
             }
-            self.register_hit(
-                control_x,
-                row_y,
-                half_w,
-                row_h,
-                Action::SetTypeface(Typeface::Serif),
-            );
-            self.register_hit(
-                control_x + half_w,
-                row_y,
-                control_w - half_w,
-                row_h,
-                Action::SetTypeface(Typeface::Sans),
-            );
             separator(pixmap, row_y);
 
             // 3. Line spacing: four drawn rows of lines, closer to wider.

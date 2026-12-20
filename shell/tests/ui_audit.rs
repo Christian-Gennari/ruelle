@@ -78,6 +78,10 @@ fn clone_fonts(f: &FontPack) -> FontPack {
         sans: f.sans.clone(),
         sans_bold: f.sans_bold.clone(),
         mono: f.mono.clone(),
+        libron: f.libron.clone(),
+        libron_italic: f.libron_italic.clone(),
+        libron_bold: f.libron_bold.clone(),
+        libron_bold_italic: f.libron_bold_italic.clone(),
     }
 }
 

@@ -25,9 +25,9 @@ does not ship.
    gamified stats, or unsolicited update prompts. Only destructive actions
    (delete book, reset device, uninstall Ruelle) use a confirmation dialog.
 7. **One way to do each thing.** One library view, one calm reader, a small
-   curated set of book typefaces (Newsreader, Literata, Hanken Grotesk, plus
-   publisher default), and clean e-ink controls (size, margins, line height,
-   frontlight, warmth). No plugin zoo.
+   curated set of book typefaces (Libron, Newsreader, Hanken Grotesk), and
+   clean e-ink controls (size, margins, line height, frontlight, warmth). No
+   plugin zoo.
 8. **Reversible.** Ruelle installs on top of Kobo's stock Linux kernel and does
    not change the bootloader, the kernel, or the partition layout. Its only
    changes to the stock root filesystem are one udev rule and one guarded

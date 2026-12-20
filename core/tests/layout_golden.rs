@@ -21,6 +21,10 @@ impl GlyphMeasure for FixedGlyphMeasure {
             FontFace::Sans => 0.52,
             FontFace::SansBold => 0.56,
             FontFace::Mono => 0.60,
+            FontFace::Libron => 0.49,
+            FontFace::LibronItalic => 0.50,
+            FontFace::LibronBold => 0.53,
+            FontFace::LibronBoldItalic => 0.54,
         };
         text.chars()
             .map(|c| if c == ' ' { size * 0.30 } else { size * factor })
@@ -583,27 +587,27 @@ fn golden_layout_output_is_unchanged() {
     // was added. They are stored below as a table so any divergence names the
     // exact book and setting.
     const EXPECTED: &[(&str, &str, u64)] = &[
-        ("mixed-en", "default", 0xe47ed4761250d807),
-        ("mixed-en", "font_larger", 0xcca39e13386a719e),
-        ("mixed-en", "font_smaller", 0xc80dcbe9d253346d),
-        ("mixed-en", "margin", 0x29dc3faac981c6c8),
-        ("mixed-en", "line_height", 0x803d8d6b5bb7b7d6),
+        ("mixed-en", "default", 0xc4eb245ed5a158ef),
+        ("mixed-en", "font_larger", 0xc9ffe704fbf69e74),
+        ("mixed-en", "font_smaller", 0x06a8cd8813ef1468),
+        ("mixed-en", "margin", 0x85a19a3eb6784f27),
+        ("mixed-en", "line_height", 0xcdc42daa028d955d),
         ("mixed-en", "sans", 0xfcb0ba545e98d301),
-        ("mixed-en", "dpi227", 0x67655dac45de4553),
-        ("structures-en", "default", 0x4b5515841ab05db2),
-        ("structures-en", "font_larger", 0x703b32d132a67e4d),
-        ("structures-en", "font_smaller", 0xbc14f5121b5bc9cf),
-        ("structures-en", "margin", 0x04d15137831092e1),
-        ("structures-en", "line_height", 0x81543ae44e6343c7),
+        ("mixed-en", "dpi227", 0xd269e39be90d59f1),
+        ("structures-en", "default", 0xca8e87c8c93dc53a),
+        ("structures-en", "font_larger", 0x5c832c616fe47db3),
+        ("structures-en", "font_smaller", 0xc148eedc0be58e68),
+        ("structures-en", "margin", 0xa86cf771b2ba07de),
+        ("structures-en", "line_height", 0x9db49649a354ad0c),
         ("structures-en", "sans", 0x536f5eb785180dc5),
-        ("structures-en", "dpi227", 0xf8f035abe1719435),
-        ("greek-mixed", "default", 0x37c3ab619bcae381),
-        ("greek-mixed", "font_larger", 0xca231b4d9c328f29),
-        ("greek-mixed", "font_smaller", 0x85fcfc2022131fc7),
-        ("greek-mixed", "margin", 0x2e0cecda3a2eeca4),
-        ("greek-mixed", "line_height", 0x94e19cf67570b21a),
+        ("structures-en", "dpi227", 0xe60917945aa6d7d6),
+        ("greek-mixed", "default", 0x7b0ae77a7920ea63),
+        ("greek-mixed", "font_larger", 0xd2bdcdb3897598f6),
+        ("greek-mixed", "font_smaller", 0x67c8107fac397ba4),
+        ("greek-mixed", "margin", 0xbe3aaf77c4709eab),
+        ("greek-mixed", "line_height", 0x81df229d7ab9309e),
         ("greek-mixed", "sans", 0x663e6703a5036471),
-        ("greek-mixed", "dpi227", 0x2033339fd0101127),
+        ("greek-mixed", "dpi227", 0x58fa3caf57a8865b),
     ];
     for &(name, setting, hash) in EXPECTED {
         let (_, _, actual) = records
