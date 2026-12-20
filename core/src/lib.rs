@@ -4499,7 +4499,8 @@ impl AppState {
             return;
         };
         match self.store.soft_delete_annotation(&removed.id) {
-            Ok(()) => {
+            // Sync may have removed it already: that is what the reader wants.
+            Ok(()) | Err(store::StoreError::NotFound) => {
                 self.active_highlight_index = None;
                 self.highlights.remove(idx);
                 if let Some(count) = self.book_highlight_counts.get_mut(&removed.book_id) {
