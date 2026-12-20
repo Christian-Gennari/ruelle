@@ -21,6 +21,285 @@ thread_local! {
     static DARK_THEME: Cell<bool> = const { Cell::new(false) };
 }
 
+/// One drawn text run recorded by the debug-only UI audit.
+///
+/// Coordinates are inclusive integer pixel bounds of the inked glyphs.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub struct DrawTextBox {
+    pub text: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    /// Foreground colour as sRGB bytes.
+    pub color: [u8; 3],
+    /// Background colour sampled just before the text was drawn.
+    pub background: [u8; 3],
+    pub size: f32,
+    /// Innermost component container active when the text was drawn.
+    pub container: Option<(i32, i32, i32, i32)>,
+    /// A later opaque fill overlaps part of this text box.
+    pub clipped_by_fill: bool,
+}
+
+/// Debug-only component container scope. Text drawn inside the scope is
+/// checked against this rectangle by the UI audit.
+#[cfg(debug_assertions)]
+pub struct AuditScope;
+#[cfg(not(debug_assertions))]
+pub struct AuditScope;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static AUDIT_CONTAINERS: RefCell<Vec<(i32, i32, i32, i32)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(debug_assertions)]
+pub fn audit_scope(x: f32, y: f32, w: f32, h: f32) -> AuditScope {
+    AUDIT_CONTAINERS.with(|c| {
+        c.borrow_mut().push((
+            x.floor() as i32,
+            y.floor() as i32,
+            (x + w).ceil() as i32,
+            (y + h).ceil() as i32,
+        ));
+    });
+    AuditScope
+}
+
+#[cfg(not(debug_assertions))]
+pub fn audit_scope(_x: f32, _y: f32, _w: f32, _h: f32) -> AuditScope {
+    AuditScope
+}
+
+#[cfg(debug_assertions)]
+impl Drop for AuditScope {
+    fn drop(&mut self) {
+        AUDIT_CONTAINERS.with(|c| {
+            c.borrow_mut().pop();
+        });
+    }
+}
+
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy)]
+struct AuditFill {
+    seq: u64,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+#[cfg(debug_assertions)]
+struct AuditState {
+    active: bool,
+    seq: u64,
+    texts: Vec<(u64, DrawTextBox)>,
+    fills: Vec<AuditFill>,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static TEXT_AUDIT: RefCell<AuditState> = const {
+        RefCell::new(AuditState {
+            active: false,
+            seq: 0,
+            texts: Vec::new(),
+            fills: Vec::new(),
+        })
+    };
+}
+
+/// Start recording every text run and opaque fill for one frame. Debug builds
+/// only; release builds compile the audit out entirely.
+#[cfg(debug_assertions)]
+pub fn begin_text_audit() {
+    TEXT_AUDIT.with(|a| {
+        let mut a = a.borrow_mut();
+        a.active = true;
+        a.seq = 0;
+        a.texts.clear();
+        a.fills.clear();
+    });
+    AUDIT_CONTAINERS.with(|c| c.borrow_mut().clear());
+}
+
+#[cfg(debug_assertions)]
+fn audit_next_seq() -> Option<u64> {
+    TEXT_AUDIT.with(|a| {
+        let mut a = a.borrow_mut();
+        if !a.active {
+            return None;
+        }
+        let seq = a.seq;
+        a.seq += 1;
+        Some(seq)
+    })
+}
+
+#[cfg(debug_assertions)]
+fn audit_record_fill(x0: f32, y0: f32, x1: f32, y1: f32, color: Color) {
+    if color.alpha() < 0.99 || x1 - x0 < 8.0 || y1 - y0 < 8.0 {
+        return;
+    }
+    TEXT_AUDIT.with(|a| {
+        let mut a = a.borrow_mut();
+        if !a.active {
+            return;
+        }
+        let seq = a.seq;
+        a.seq += 1;
+        a.fills.push(AuditFill {
+            seq,
+            x0,
+            y0,
+            x1,
+            y1,
+        });
+    });
+}
+
+#[cfg(debug_assertions)]
+#[allow(clippy::too_many_arguments)]
+fn audit_record_text(
+    seq: u64,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    color: [u8; 3],
+    background: [u8; 3],
+    size: f32,
+) {
+    if text.trim().is_empty() || right <= left || bottom <= top {
+        return;
+    }
+    let container = AUDIT_CONTAINERS.with(|c| c.borrow().last().copied());
+    TEXT_AUDIT.with(|a| {
+        let mut a = a.borrow_mut();
+        if !a.active {
+            return;
+        }
+        a.texts.push((
+            seq,
+            DrawTextBox {
+                text: text.to_string(),
+                left,
+                top,
+                right,
+                bottom,
+                color,
+                background,
+                size,
+                container,
+                clipped_by_fill: false,
+            },
+        ));
+    });
+}
+
+#[cfg(debug_assertions)]
+fn audit_pixel(data: &[u8], pw: i32, ph: i32, x: f32, y: f32) -> Option<[u8; 3]> {
+    let px = x.round() as i32;
+    let py = y.round() as i32;
+    if px < 0 || py < 0 || px >= pw || py >= ph {
+        return None;
+    }
+    let idx = ((py * pw + px) * 4) as usize;
+    if idx + 2 >= data.len() {
+        return None;
+    }
+    Some([data[idx], data[idx + 1], data[idx + 2]])
+}
+
+/// Sample the background around a text run, taking the candidate furthest in
+/// RGB from the foreground so glyph pixels from an earlier synthetic-bold
+/// pass do not count as background.
+#[cfg(debug_assertions)]
+#[allow(clippy::too_many_arguments)]
+fn audit_sample_background(
+    data: &[u8],
+    pw: i32,
+    ph: i32,
+    x: f32,
+    baseline: f32,
+    width: f32,
+    size: f32,
+    fg: [u8; 3],
+) -> [u8; 3] {
+    let pts = [
+        (x + width * 0.5, baseline - size * 0.78),
+        (x + width * 0.5, baseline + size * 0.26),
+        (x + width * 0.25, baseline - size * 0.25),
+        (x + width * 0.75, baseline - size * 0.25),
+        (x - 2.0, baseline - size * 0.25),
+        (x + width + 2.0, baseline - size * 0.25),
+    ];
+    let mut best = None;
+    let mut best_d = -1.0f32;
+    for (px, py) in pts {
+        if let Some(bg) = audit_pixel(data, pw, ph, px, py) {
+            let d = (bg[0] as f32 - fg[0] as f32).powi(2)
+                + (bg[1] as f32 - fg[1] as f32).powi(2)
+                + (bg[2] as f32 - fg[2] as f32).powi(2);
+            if d > best_d {
+                best_d = d;
+                best = Some(bg);
+            }
+        }
+    }
+    best.unwrap_or([255, 255, 255])
+}
+
+/// Stop recording and return the visible text runs in draw order. Text fully
+/// covered by a later opaque fill (for example page text under a sheet) is
+/// dropped; text only partly covered is kept and flagged.
+#[cfg(debug_assertions)]
+pub fn take_text_audit() -> Vec<DrawTextBox> {
+    TEXT_AUDIT.with(|a| {
+        let mut a = a.borrow_mut();
+        a.active = false;
+        let fills = std::mem::take(&mut a.fills);
+        let texts = std::mem::take(&mut a.texts);
+        let mut out = Vec::with_capacity(texts.len());
+        for (seq, mut tb) in texts {
+            let later: Vec<&AuditFill> = fills.iter().filter(|f| f.seq > seq).collect();
+            if later.is_empty() {
+                out.push(tb);
+                continue;
+            }
+            // Sample the box on a 6x6 grid: all covered means hidden, some
+            // covered means a later fill cuts the text.
+            let w = tb.right as f32 - tb.left as f32;
+            let h = tb.bottom as f32 - tb.top as f32;
+            let mut covered = 0usize;
+            let mut total = 0usize;
+            for gy in 0..6 {
+                for gx in 0..6 {
+                    let x = tb.left as f32 + (gx as f32 + 0.5) / 6.0 * w;
+                    let y = tb.top as f32 + (gy as f32 + 0.5) / 6.0 * h;
+                    total += 1;
+                    if later
+                        .iter()
+                        .any(|f| x >= f.x0 && x <= f.x1 && y >= f.y0 && y <= f.y1)
+                    {
+                        covered += 1;
+                    }
+                }
+            }
+            if covered == total {
+                continue;
+            }
+            tb.clipped_by_fill = covered > 0;
+            out.push(tb);
+        }
+        out
+    })
+}
+
 /// Set the colour palette used by every `ink::*` token on this thread.
 pub fn set_dark_mode(dark: bool) {
     DARK_THEME.with(|theme| theme.set(dark));
@@ -409,6 +688,8 @@ pub fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Col
         return;
     }
     if let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) {
+        #[cfg(debug_assertions)]
+        audit_record_fill(x0, y0, x1, y1, color);
         let mut paint = Paint {
             anti_alias: false,
             ..Default::default()
@@ -464,6 +745,8 @@ pub fn fill_rounded_rect(
     color: Color,
 ) {
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        #[cfg(debug_assertions)]
+        audit_record_fill(x, y, x + w, y + h, color);
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;
@@ -963,6 +1246,10 @@ pub fn truncate_to_width(font: &FontArc, text: &str, size: f32, max_width: f32) 
             out.pop();
         }
         out.push('…');
+        debug_assert!(
+            out.ends_with('…'),
+            "shortened text must end with an ellipsis"
+        );
         out
     })
 }
@@ -1014,6 +1301,10 @@ pub fn truncate_tracked_to_width(
             out.pop();
         }
         out.push('…');
+        debug_assert!(
+            out.ends_with('…'),
+            "shortened tracked text must end with an ellipsis"
+        );
         out
     })
 }
@@ -1379,6 +1670,27 @@ pub fn draw_tracked(
     let data = pixmap.data_mut();
 
     with_measurer(font, size, |measurer| {
+        #[cfg(debug_assertions)]
+        let audit_seq = audit_next_seq();
+        #[cfg(debug_assertions)]
+        let mut ink_bounds: Option<(i32, i32, i32, i32)> = None;
+        #[cfg(debug_assertions)]
+        let background = if audit_seq.is_some() {
+            let approx =
+                measurer.width(text) + tracking * text.chars().count().saturating_sub(1) as f32;
+            audit_sample_background(
+                data,
+                pw,
+                ph,
+                start_x,
+                baseline_y,
+                approx,
+                size,
+                [sr as u8, sg as u8, sb as u8],
+            )
+        } else {
+            [255, 255, 255]
+        };
         let mut cursor_x = start_x;
         let mut prev = None;
         for ch in text.chars() {
@@ -1393,6 +1705,19 @@ pub fn draw_tracked(
                 let bounds = outlined.px_bounds();
                 let min_x = bounds.min.x as i32;
                 let min_y = bounds.min.y as i32;
+                #[cfg(debug_assertions)]
+                {
+                    let l = bounds.min.x.floor() as i32;
+                    let t = bounds.min.y.floor() as i32;
+                    let r = bounds.max.x.ceil() as i32;
+                    let b = bounds.max.y.ceil() as i32;
+                    if r > l && b > t {
+                        ink_bounds = Some(match ink_bounds {
+                            Some((il, it, ir, ib)) => (il.min(l), it.min(t), ir.max(r), ib.max(b)),
+                            None => (l, t, r, b),
+                        });
+                    }
+                }
                 outlined.draw(|gx, gy, cov| {
                     let alpha = if sa == 1.0 {
                         cov.clamp(0.0, 1.0)
@@ -1417,6 +1742,20 @@ pub fn draw_tracked(
             }
             cursor_x += measurer.h_advance(gid);
             prev = Some(gid);
+        }
+        #[cfg(debug_assertions)]
+        if let (Some(seq), Some((l, t, r, b))) = (audit_seq, ink_bounds) {
+            audit_record_text(
+                seq,
+                text,
+                l,
+                t,
+                r,
+                b,
+                [sr as u8, sg as u8, sb as u8],
+                background,
+                size,
+            );
         }
     });
 }
@@ -2064,6 +2403,25 @@ pub fn draw_rich_line_with_images(
     let sg = (color.green() * 255.0).round();
     let sb = (color.blue() * 255.0).round();
     let sa = color.alpha();
+    #[cfg(debug_assertions)]
+    let audit_seq = audit_next_seq();
+    #[cfg(debug_assertions)]
+    let background = if audit_seq.is_some() {
+        let d = pixmap.data();
+        let approx_w = slice.chars().count() as f32 * line.font_size * 0.5;
+        audit_sample_background(
+            d,
+            pw,
+            ph,
+            line.x,
+            line.baseline,
+            approx_w,
+            line.font_size,
+            [sr as u8, sg as u8, sb as u8],
+        )
+    } else {
+        [255, 255, 255]
+    };
     let base_style = block_base_style(&paragraph.block);
     let total_chars = line.end_char.saturating_sub(line.start_char) as usize;
     let mut char_x: Vec<f32> = Vec::with_capacity(total_chars + 1);
@@ -2227,6 +2585,23 @@ pub fn draw_rich_line_with_images(
         }
         let _ = byte_in_slice;
     });
+    #[cfg(debug_assertions)]
+    if let Some(seq) = audit_seq {
+        let x1 = char_x.last().copied().unwrap_or(line.x);
+        let top = (line.baseline - line.font_size * 0.72).floor() as i32;
+        let bottom = (line.baseline + line.font_size * 0.24).ceil() as i32;
+        audit_record_text(
+            seq,
+            slice,
+            line.x.floor() as i32,
+            top,
+            x1.ceil() as i32,
+            bottom,
+            [sr as u8, sg as u8, sb as u8],
+            background,
+            line.font_size,
+        );
+    }
     RichLineMetrics { char_x }
 }
 

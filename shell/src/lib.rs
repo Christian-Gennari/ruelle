@@ -484,6 +484,9 @@ pub struct Shell {
     pub(crate) last_library_count_label: String,
     pub(crate) last_library_filtered_count: usize,
     notes_layout: Option<NotesLayout>,
+    /// Text runs recorded during the last render (debug builds only).
+    #[cfg(debug_assertions)]
+    text_boxes: Vec<draw::DrawTextBox>,
 }
 
 fn copy_frame_rect<D: Display>(display: &mut D, frame: &[u8], width: u32, height: u32, rect: Rect) {
@@ -582,6 +585,8 @@ impl Shell {
             last_library_count_label: String::new(),
             last_library_filtered_count: 0,
             notes_layout: None,
+            #[cfg(debug_assertions)]
+            text_boxes: Vec::new(),
         }
     }
 
@@ -593,6 +598,13 @@ impl Shell {
     #[doc(hidden)]
     pub fn rendered_frame(&self) -> Option<&[u8]> {
         self.last_pixmap.as_ref().map(Pixmap::data)
+    }
+
+    /// Text runs recorded during the last render (debug builds only).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn recorded_text_boxes(&self) -> &[draw::DrawTextBox] {
+        &self.text_boxes
     }
 
     /// Poll background PDF rendering/text extraction without blocking and
@@ -697,6 +709,8 @@ impl Shell {
         self.word_boxes.clear();
         self.scrubber_track = None;
         self.slider_zones.clear();
+        #[cfg(debug_assertions)]
+        draw::begin_text_audit();
 
         match self.state.screen {
             Screen::FirstRun => self.draw_first_run(&mut pixmap, m, spec.is_color),
@@ -730,6 +744,10 @@ impl Shell {
                 && self.state.library_search_open
                 && self.state.library_search_keyboard_open);
             self.draw_status_banner(&mut pixmap, m, with_nav);
+        }
+        #[cfg(debug_assertions)]
+        {
+            self.text_boxes = draw::take_text_audit();
         }
 
         let frame = pixmap.data();
@@ -845,7 +863,16 @@ impl Shell {
             }
             _ => Pixmap::new(spec.width, spec.height).expect("valid display dimensions"),
         };
+        self.hit_zones.clear();
+        self.slider_zones.clear();
+        self.word_boxes.clear();
+        #[cfg(debug_assertions)]
+        draw::begin_text_audit();
         self.paint_sleep(&mut pixmap, m, spec.is_color);
+        #[cfg(debug_assertions)]
+        {
+            self.text_boxes = draw::take_text_audit();
+        }
         display.set_dark(false);
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
@@ -867,7 +894,16 @@ impl Shell {
             }
             _ => Pixmap::new(spec.width, spec.height).expect("valid display dimensions"),
         };
+        self.hit_zones.clear();
+        self.slider_zones.clear();
+        self.word_boxes.clear();
+        #[cfg(debug_assertions)]
+        draw::begin_text_audit();
         self.paint_usb(&mut pixmap, m);
+        #[cfg(debug_assertions)]
+        {
+            self.text_boxes = draw::take_text_audit();
+        }
         display.pixels_mut().copy_from_slice(pixmap.data());
         display.flush(Rect::full(spec.width, spec.height), RefreshMode::Full);
         self.last_pixmap = None;
