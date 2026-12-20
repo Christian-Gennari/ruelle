@@ -39,6 +39,10 @@ fn brand_amber() -> Color {
 type SheetChip = (String, String, Option<String>, bool);
 type SheetRows = Vec<Vec<SheetChip>>;
 
+/// Highlights grouped by paragraph (index, pen colour, character span).
+type ParaHighlightMarks =
+    std::collections::HashMap<usize, Vec<(usize, HighlightColour, Option<(usize, usize)>)>>;
+
 /// Read-only display form of a margin note: `[[Topic]]` and
 /// `[[Topic|label]]` show the topic name or label without brackets. Unclosed
 /// brackets show their content; empty brackets show nothing. Stored notes,
@@ -101,8 +105,12 @@ fn notes_content_hash(highlights: &[ruelle_core::Highlight], has_topics: &[bool]
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (hl, has_topics) in highlights.iter().zip(has_topics) {
-        let note = display_note(&hl.note);
-        (&hl.selected_text, note, has_topics).hash(&mut hasher);
+        if hl.note.contains("[[") {
+            let note = display_note(&hl.note);
+            (&hl.selected_text, note, has_topics).hash(&mut hasher);
+        } else {
+            (&hl.selected_text, &hl.note, has_topics).hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -2132,6 +2140,17 @@ impl Shell {
                 );
             }
         } else {
+            let mut para_highlights_map: ParaHighlightMarks = std::collections::HashMap::new();
+            if !book.open_failed {
+                for (i, hl) in self.state.highlights.iter().enumerate() {
+                    if hl.book_id == book.id && hl.chapter_index == page_chapter {
+                        para_highlights_map
+                            .entry(hl.paragraph_index)
+                            .or_default()
+                            .push((i, hl.colour, hl.start_char.zip(hl.end_char)));
+                    }
+                }
+            }
             for pp in &page_paragraphs {
                 if y > frame.last_baseline + 0.5 {
                     break;
@@ -2145,20 +2164,11 @@ impl Shell {
                     .and_then(|c| c.paragraphs.get(pp.paragraph_index))
                     .map(|p| p.chars().collect());
 
-                // Collect all highlights matching this paragraph (supports multiple & sub-paragraph spans).
-                let para_highlights: Vec<_> = self
-                    .state
-                    .highlights
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, hl)| {
-                        !book.open_failed
-                            && hl.book_id == book.id
-                            && hl.chapter_index == page_chapter
-                            && hl.paragraph_index == pp.paragraph_index
-                    })
-                    .map(|(i, hl)| (i, hl.colour, hl.start_char.zip(hl.end_char)))
-                    .collect();
+                // Highlights matching this paragraph (supports multiple & sub-paragraph spans).
+                let para_highlights = para_highlights_map
+                    .get(&pp.paragraph_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
 
                 let live_span = self
                     .active_selection
@@ -2248,7 +2258,7 @@ impl Shell {
                         }
                     };
 
-                    for &(hl_idx, pen, span) in &para_highlights {
+                    for &(hl_idx, pen, span) in para_highlights {
                         if let Some((sx, sw)) = span_rect(span) {
                             draw_pen_mark(pixmap, sx, y, sw, font_size, pen, is_color, m.px(2.0));
                             if !self.reader_has_modal() {
@@ -2571,28 +2581,24 @@ impl Shell {
         let Some(rich_chapter) = rich.chapters.get(page_chapter) else {
             return;
         };
-        let para_highlights: Vec<(
+        let mut para_highlights: std::collections::HashMap<
             usize,
-            usize,
-            ruelle_protocol::HighlightColour,
-            Option<(usize, usize)>,
-        )> = self
-            .state
-            .highlights
-            .iter()
-            .enumerate()
-            .filter(|(_, hl)| {
-                !book.open_failed && hl.book_id == book.id && hl.chapter_index == page_chapter
-            })
-            .map(|(i, hl)| {
-                (
-                    i,
-                    hl.paragraph_index,
-                    hl.colour,
-                    hl.start_char.zip(hl.end_char),
-                )
-            })
-            .collect();
+            Vec<(
+                usize,
+                ruelle_protocol::HighlightColour,
+                Option<(usize, usize)>,
+            )>,
+        > = std::collections::HashMap::new();
+        if !book.open_failed {
+            for (i, hl) in self.state.highlights.iter().enumerate() {
+                if hl.book_id == book.id && hl.chapter_index == page_chapter {
+                    para_highlights
+                        .entry(hl.paragraph_index)
+                        .or_default()
+                        .push((i, hl.colour, hl.start_char.zip(hl.end_char)));
+                }
+            }
+        }
         let live_span = self
             .active_selection
             .filter(|s| s.chapter_index == page_chapter)
@@ -2665,9 +2671,13 @@ impl Shell {
                                 hs < line.end_char as usize && he > line.start_char as usize
                             })
                     };
-                    let has_pen = para_highlights
+                    let line_highlights = para_highlights
+                        .get(&line_para)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let has_pen = line_highlights
                         .iter()
-                        .any(|&(_, p, _, span)| intersects(p, span))
+                        .any(|&(_, _, span)| intersects(line_para, span))
                         || live_span.is_some_and(|(p, span)| intersects(p, Some(span)))
                         || search_span.is_some_and(|(p, span)| intersects(p, Some(span)));
                     let (metrics, draw_after_marks) = if has_pen {
@@ -2703,10 +2713,20 @@ impl Shell {
                     } else {
                         line.x
                     };
+                    // An inline image between two characters advances the cursor
+                    // before the following character. A word or span that ends
+                    // at that boundary stops before the image, not after it.
+                    let boundary_before_image = |abs_char: u32, x: f32| -> f32 {
+                        line_imgs
+                            .iter()
+                            .filter(|img| img.at_char == abs_char)
+                            .fold(x, |best, img| best.min(img.x))
+                    };
                     let span_rect = |span: Option<(usize, usize)>| -> Option<(f32, f32)> {
                         match span {
                             None => {
-                                let lw = line_x_end - line.x;
+                                let end = boundary_before_image(line.end_char, line_x_end);
+                                let lw = end - line.x;
                                 (lw > 0.0).then_some((line.x, lw))
                             }
                             Some((hs, he)) => {
@@ -2720,13 +2740,16 @@ impl Shell {
                                 let local_lo = (lo - ls).min(char_count);
                                 let local_hi = (hi - ls).min(char_count);
                                 let sx = char_x[local_lo];
-                                let ex = char_x[local_hi];
+                                let ex = boundary_before_image(
+                                    line.start_char + local_hi as u32,
+                                    char_x[local_hi],
+                                );
                                 Some((sx, (ex - sx).max(m.px(8.0))))
                             }
                         }
                     };
-                    for &(hl_idx, hl_para, pen, span) in &para_highlights {
-                        if intersects(hl_para, span) {
+                    for &(hl_idx, pen, span) in line_highlights {
+                        if intersects(line_para, span) {
                             if let Some((sx, sw)) = span_rect(span) {
                                 draw_pen_mark(
                                     pixmap,
@@ -2805,7 +2828,11 @@ impl Shell {
                                 if let Some(ws) = word_start.take() {
                                     if local_char < char_x.len() {
                                         let wx = char_x[ws];
-                                        let wx_end = char_x[local_char.min(char_count)];
+                                        let end_pos = local_char.min(char_count);
+                                        let wx_end = boundary_before_image(
+                                            line.start_char + end_pos as u32,
+                                            char_x[end_pos],
+                                        );
                                         let pad = m.px(4.0);
                                         self.word_boxes.push(crate::WordBox {
                                             rect: Rect {
@@ -2833,7 +2860,11 @@ impl Shell {
                         if let Some(ws) = word_start {
                             if local_char > ws && local_char <= char_x.len() {
                                 let wx = char_x[ws];
-                                let wx_end = char_x[local_char.min(char_count)];
+                                let end_pos = local_char.min(char_count);
+                                let wx_end = boundary_before_image(
+                                    line.start_char + end_pos as u32,
+                                    char_x[end_pos],
+                                );
                                 let pad = m.px(4.0);
                                 self.word_boxes.push(crate::WordBox {
                                     rect: Rect {
@@ -3157,12 +3188,16 @@ impl Shell {
         }
 
         if self.state.highlights_panel_open {
-            let count = self
+            let mut order: Vec<(usize, usize, usize)> = self
                 .state
                 .highlights
                 .iter()
-                .filter(|hl| hl.book_id == book.id)
-                .count();
+                .enumerate()
+                .filter(|(_, hl)| hl.book_id == book.id)
+                .map(|(i, hl)| (hl.chapter_index, hl.paragraph_index, i))
+                .collect();
+            order.sort_unstable();
+            let count = order.len();
             let row_h = m.px(140.0);
             let max_ph = (h * 0.66).round();
             let fits = ((max_ph - m.px(156.0)) / row_h).floor().max(1.0) as usize;
@@ -3223,30 +3258,18 @@ impl Shell {
             );
             y += m.px(10.0);
 
-            // In reading order, one page at a time.
-            let mut items: Vec<(usize, usize, usize, HighlightColour, String, String)> = self
-                .state
-                .highlights
+            // In reading order, one page at a time. Only the visible rows are
+            // copied out of the highlight list.
+            let items: Vec<(usize, HighlightColour, String, String)> = order
                 .iter()
-                .enumerate()
-                .filter(|(_, hl)| hl.book_id == book.id)
-                .map(|(i, hl)| {
-                    (
-                        hl.chapter_index,
-                        hl.paragraph_index,
-                        i,
-                        hl.colour,
-                        hl.selected_text.clone(),
-                        hl.note.clone(),
-                    )
-                })
-                .collect();
-            items.sort_by_key(|it| (it.0, it.1, it.2));
-            let items: Vec<(usize, HighlightColour, String, String)> = items
-                .into_iter()
                 .skip(page * per_page)
                 .take(per_page)
-                .map(|(_, _, i, pen, q, n)| (i, pen, q, n))
+                .filter_map(|&(_, _, i)| {
+                    self.state
+                        .highlights
+                        .get(i)
+                        .map(|hl| (i, hl.colour, hl.selected_text.clone(), hl.note.clone()))
+                })
                 .collect();
             if items.is_empty() {
                 let cy = panel_top + ph * 0.5;
@@ -5314,7 +5337,51 @@ impl Shell {
         let es = m.sp(40.0);
         let line_h = es * 1.45;
         let mut ly = y + m.px(28.0) + es;
-        let lines = wrap_text(&self.fonts.serif_italic, &self.state.note_draft, es, max_w);
+        let lines = {
+            let draft = self.state.note_draft.as_str();
+            let size_bits = es.to_bits();
+            let width_bits = max_w.to_bits();
+            let mut cache = self.note_wrap_cache.take();
+            let incremental = cache.as_ref().is_some_and(|c| {
+                c.size_bits == size_bits
+                    && c.width_bits == width_bits
+                    && draft.starts_with(&c.text)
+                    && draft[c.text.len()..].chars().count() == 1
+            });
+            let lines = if incremental {
+                let c = cache.as_mut().expect("checked");
+                let suffix = &draft[c.text.len()..];
+                let ch = suffix.chars().next().expect("one char");
+                if ch.is_whitespace() {
+                    c.text.push(ch);
+                } else {
+                    let mut tail = c.lines.pop().unwrap_or_default();
+                    if c.text.ends_with(char::is_whitespace) && !tail.is_empty() {
+                        tail.push(' ');
+                    }
+                    tail.push(ch);
+                    let wrapped = wrap_text(&self.fonts.serif_italic, &tail, es, max_w);
+                    c.lines.extend(wrapped);
+                    c.text.push(ch);
+                }
+                c.lines.clone()
+            } else if cache.as_ref().is_some_and(|c| {
+                c.size_bits == size_bits && c.width_bits == width_bits && c.text == draft
+            }) {
+                cache.as_ref().expect("checked").lines.clone()
+            } else {
+                let lines = wrap_text(&self.fonts.serif_italic, draft, es, max_w);
+                cache = Some(crate::NoteWrapCache {
+                    text: draft.to_string(),
+                    size_bits,
+                    width_bits,
+                    lines: lines.clone(),
+                });
+                lines
+            };
+            self.note_wrap_cache = cache;
+            lines
+        };
         let max_lines = (((kbd_top - strip_h - y - m.px(28.0)) / line_h).floor() as usize).max(1);
         let skip = lines.len().saturating_sub(max_lines);
         let mut caret = (margin, ly);
