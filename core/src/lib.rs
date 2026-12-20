@@ -84,6 +84,21 @@ pub enum WifiEditField {
     Password,
 }
 
+const BOOK_SEARCH_MAX_HITS: usize = 250;
+/// Above this much text a book search runs in the background so typing and
+/// taps never wait for the scan.
+const ASYNC_SEARCH_BYTES: usize = 200_000;
+
+struct SearchJob {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<SearchOutcome>,
+}
+
+struct SearchOutcome {
+    id: u64,
+    results: BookSearchResults,
+}
+
 /// Tab the reader's bottom Display sheet opens on; remembers the last used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DisplayTab {
@@ -1167,6 +1182,13 @@ pub struct AppState {
     pub book_search_results: BookSearchResults,
     pub book_search_page: usize,
     pub book_search_keyboard_open: bool,
+    pub book_search_pending: bool,
+    pub book_search_marker: Option<reader::SearchMarker>,
+    search_job: Option<SearchJob>,
+    search_generation: u64,
+    /// Pagination the stored search results were computed against, so
+    /// reopening search keeps results until typography actually changes.
+    search_pages: Option<Arc<Vec<RenderedPage>>>,
 
     // Topic picker & margin note composer buffers
     pub topic_search_query: String,
@@ -1439,6 +1461,11 @@ impl AppState {
             book_search_results: BookSearchResults::default(),
             book_search_page: 0,
             book_search_keyboard_open: true,
+            book_search_pending: false,
+            book_search_marker: None,
+            search_job: None,
+            search_generation: 0,
+            search_pages: None,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
             note_draft: String::new(),
@@ -1850,6 +1877,11 @@ impl AppState {
             book_search_results: BookSearchResults::default(),
             book_search_page: 0,
             book_search_keyboard_open: true,
+            book_search_pending: false,
+            book_search_marker: None,
+            search_job: None,
+            search_generation: 0,
+            search_pages: None,
             topic_search_query: String::new(),
             new_topic_kind_id: None,
             note_draft: String::new(),
@@ -2714,6 +2746,8 @@ impl AppState {
 
     pub fn open_book(&mut self, idx: usize) {
         if idx < self.books.len() {
+            self.cancel_book_search_job();
+            self.book_search_marker = None;
             let switched = idx != self.active_book_index;
             self.ensure_book_loaded(idx);
             self.active_book_index = idx;
@@ -2738,6 +2772,8 @@ impl AppState {
                 self.book_search_query.clear();
                 self.book_search_results = BookSearchResults::default();
                 self.book_search_page = 0;
+                self.book_search_pending = false;
+                self.search_pages = None;
             }
             if self.books[idx].is_pdf() && self.books[idx].pdf.is_some() {
                 if !self.books[idx].pdf_has_text() {
@@ -3023,10 +3059,10 @@ impl AppState {
         true
     }
 
-    /// Poll background PDF rendering and text extraction without blocking.
-    /// Returns true when the visible state changed.
+    /// Poll background PDF rendering/text extraction and book search without
+    /// blocking. Returns true when the visible state changed.
     pub fn poll_background(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_book_search();
         let mut results = Vec::new();
         for (i, book) in self.books.iter().enumerate() {
             if let Some(pdf) = book.pdf.as_ref() {
@@ -3052,6 +3088,7 @@ impl AppState {
         changed
     }
 
+    /// Open book search. Reopening keeps the previous query and result page.
     pub fn open_book_search(&mut self) {
         self.reader_overlay_open = false;
         self.toc_open = false;
@@ -3069,13 +3106,51 @@ impl AppState {
                 }
             }
         }
-        if !self.book_search_query.trim().is_empty() {
-            self.run_book_search();
+        let trimmed = self.book_search_query.trim().to_string();
+        if !trimmed.is_empty() {
+            let same_results = self.book_search_results.query == trimmed;
+            let same_pages = self.search_pages.as_ref().is_some_and(|pages| {
+                self.active_book()
+                    .is_some_and(|book| Arc::ptr_eq(pages, &book.pages))
+            });
+            if !(same_results
+                && same_pages
+                && self.search_job.is_none()
+                && !self.book_search_pending)
+            {
+                self.start_book_search(false);
+            }
+        } else {
+            self.cancel_book_search_job();
+            self.book_search_results = BookSearchResults::default();
+            self.book_search_page = 0;
+            self.book_search_marker = None;
+            self.search_pages = None;
         }
     }
 
     pub fn run_book_search(&mut self) {
-        let query = self.book_search_query.clone();
+        self.start_book_search(true);
+    }
+
+    fn start_book_search(&mut self, reset_page: bool) {
+        let trimmed = self.book_search_query.trim().to_string();
+        if trimmed.is_empty() {
+            self.cancel_book_search_job();
+            self.book_search_results = BookSearchResults::default();
+            self.book_search_page = 0;
+            self.book_search_marker = None;
+            self.search_pages = None;
+            return;
+        }
+        let query_changed = self.book_search_results.query != trimmed;
+        self.cancel_book_search_job();
+        if reset_page {
+            self.book_search_page = 0;
+        }
+        if query_changed || reset_page {
+            self.book_search_marker = None;
+        }
         let waiting_text = self
             .active_book()
             .is_some_and(|b| b.is_pdf() && !b.pdf_text_loaded);
@@ -3085,31 +3160,128 @@ impl AppState {
             }
             self.book_search_results = BookSearchResults::default();
             self.book_search_page = 0;
+            self.search_pages = None;
             return;
         }
-        self.book_search_results = self
-            .active_book()
-            .map(|b| b.search(&query, 250))
-            .unwrap_or_default();
-        self.book_search_page = 0;
+        let Some(book) = self.books.get(self.active_book_index) else {
+            self.book_search_results = BookSearchResults::default();
+            self.book_search_pending = false;
+            return;
+        };
+        let doc = book.document.clone();
+        let pages = book.pages.clone();
+        // While the same pages are searched, the last results stay on screen
+        // until the new ones arrive, so typing does not blank the list.
+        let same_pages = self
+            .search_pages
+            .replace(pages.clone())
+            .is_some_and(|old| Arc::ptr_eq(&old, &pages));
+        if !same_pages {
+            self.book_search_results = BookSearchResults::default();
+        }
+        let total_bytes: usize = doc
+            .chapters
+            .iter()
+            .flat_map(|c| c.paragraphs.iter())
+            .map(String::len)
+            .sum();
+        let id = self.search_generation;
+        if total_bytes > ASYNC_SEARCH_BYTES {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_cancel = cancel.clone();
+            let thread_doc = doc.clone();
+            let thread_pages = pages.clone();
+            let thread_query = trimmed.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("ruelle-search".into())
+                .spawn(move || {
+                    let should_cancel = || thread_cancel.load(std::sync::atomic::Ordering::Relaxed);
+                    if let Some(results) = reader::search_book_cancellable(
+                        &thread_doc,
+                        &thread_pages,
+                        &thread_query,
+                        BOOK_SEARCH_MAX_HITS,
+                        &should_cancel,
+                    ) {
+                        let _ = tx.send(SearchOutcome { id, results });
+                    }
+                });
+            if let Ok(_handle) = spawned {
+                self.search_job = Some(SearchJob { cancel, rx });
+                self.book_search_pending = true;
+                return;
+            }
+            // Thread creation failed: fall back to a foreground search.
+            self.book_search_pending = false;
+            self.book_search_results =
+                reader::search_book(&doc, &pages, &trimmed, BOOK_SEARCH_MAX_HITS);
+        } else {
+            self.book_search_pending = false;
+            self.book_search_results =
+                reader::search_book(&doc, &pages, &trimmed, BOOK_SEARCH_MAX_HITS);
+        }
+    }
+
+    fn cancel_book_search_job(&mut self) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        if let Some(job) = self.search_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.book_search_pending = false;
+    }
+
+    /// Cancel a running background search (used when leaving the screen).
+    pub fn cancel_book_search_job_now(&mut self) {
+        self.cancel_book_search_job();
+    }
+
+    fn poll_book_search(&mut self) -> bool {
+        if self.screen != Screen::BookSearch && self.search_job.is_some() {
+            self.cancel_book_search_job();
+            return true;
+        }
+        let Some(job) = self.search_job.as_ref() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(outcome) => {
+                self.search_job = None;
+                self.book_search_pending = false;
+                if outcome.id == self.search_generation && self.screen == Screen::BookSearch {
+                    self.book_search_results = outcome.results;
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.search_job = None;
+                self.book_search_pending = false;
+                true
+            }
+        }
+    }
+
+    /// True while a background book search still runs.
+    pub fn has_pending_search(&self) -> bool {
+        self.search_job.is_some()
     }
 
     pub fn clear_book_search(&mut self) {
+        self.cancel_book_search_job();
         self.book_search_query.clear();
         self.book_search_results = BookSearchResults::default();
         self.book_search_page = 0;
         self.book_search_keyboard_open = true;
+        self.book_search_marker = None;
+        self.search_pages = None;
     }
 
     pub fn select_book_search_hit(&mut self, hit_idx: usize) -> bool {
-        let Some(page_index) = self
-            .book_search_results
-            .hits
-            .get(hit_idx)
-            .map(|h| h.page_index)
-        else {
+        let Some(hit) = self.book_search_results.hits.get(hit_idx).cloned() else {
             return false;
         };
+        self.cancel_book_search_job();
         if let Some(book) = self.books.get_mut(self.active_book_index) {
             if book.is_pdf() && book.pdf.is_some() {
                 book.pdf_view_mode = PdfViewMode::Text;
@@ -3118,7 +3290,13 @@ impl AppState {
             }
         }
         self.screen = Screen::Reader;
-        self.jump_to_page(page_index);
+        self.jump_to_page(hit.page_index);
+        self.book_search_marker = Some(reader::SearchMarker {
+            chapter_index: hit.chapter_index,
+            paragraph_index: hit.paragraph_index,
+            start_char: hit.char_offset,
+            end_char: hit.char_end.max(hit.char_offset + 1),
+        });
         true
     }
 
@@ -3126,6 +3304,7 @@ impl AppState {
     /// clears after a few pages, and the remote-progress notice after a few
     /// more. The strips never cover text, so this only keeps the footer quiet.
     fn note_reader_page_turn(&mut self) {
+        self.book_search_marker = None;
         if let Some(book) = self.books.get_mut(self.active_book_index) {
             if let Some(back) = book.jump_back_page {
                 if book.current_page == back {

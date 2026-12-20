@@ -1498,6 +1498,7 @@ impl Shell {
             Action::OpenLibrary => {
                 let was_reader = self.state.screen == Screen::Reader;
                 self.clear_word_selection_state();
+                self.state.cancel_book_search_job_now();
                 self.state.screen = Screen::Library;
                 self.state.reader_overlay_open = false;
                 self.state.toc_open = false;
@@ -2517,6 +2518,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::CloseBookSearch => {
+                self.state.cancel_book_search_job_now();
                 self.state.screen = Screen::Reader;
                 self.render(display, RefreshMode::Full);
             }

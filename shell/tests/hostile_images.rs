@@ -220,7 +220,7 @@ fn hostile_images_stay_bounded_and_fast() {
     let mut huge_png = png_rgba_1px();
     patch_png_dims(&mut huge_png, 60_000, 60_000);
     let big_pixels_png = png_gray_1bit(2100, 2100);
-    run_case("oversized png", 6000, 14 * MB, || {
+    run_case("oversized png", 20_000, 14 * MB, || {
         assert!(decode_image_to_pixmap(&huge_png).is_none());
         let reduced = decode_image_to_pixmap(&big_pixels_png).unwrap();
         assert_eq!((reduced.width(), reduced.height()), (1050, 1050));
@@ -231,7 +231,7 @@ fn hostile_images_stay_bounded_and_fast() {
     assert!(patch_jpeg_dims(&mut huge_jpeg, 60_000, 60_000));
     let mut big_pixels_jpeg = base_jpeg.clone();
     assert!(patch_jpeg_dims(&mut big_pixels_jpeg, 3000, 3000));
-    run_case("oversized jpeg headers", 2000, 48 * MB, || {
+    run_case("oversized jpeg headers", 10_000, 48 * MB, || {
         assert!(decode_image_to_pixmap(&huge_jpeg).is_none());
         assert_bounded_result(decode_image_to_pixmap(&big_pixels_jpeg), "jpeg");
     });

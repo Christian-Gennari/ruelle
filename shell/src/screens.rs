@@ -531,12 +531,7 @@ impl Shell {
             );
         } else {
             // Keep the end of long values (and the caret) visible.
-            let mut shown = value.to_string();
-            while measure_text(&self.fonts.serif, &shown, size) > width - m.px(24.0)
-                && !shown.is_empty()
-            {
-                shown.remove(0);
-            }
+            let shown = tail_fitted_text(&self.fonts.serif, value, size, width - m.px(24.0));
             draw_text(pixmap, &self.fonts.serif, &shown, size, x, base, ink::ink());
             if active {
                 let cx = x + measure_text(&self.fonts.serif, &shown, size) + m.px(4.0);
@@ -668,14 +663,7 @@ impl Shell {
                     );
                 }
             } else {
-                let mut shown = query;
-                while measure_text(&self.fonts.serif, &shown, qs) > field_w - m.px(16.0)
-                    && !shown.is_empty()
-                {
-                    let mut chars = shown.chars();
-                    chars.next();
-                    shown = chars.as_str().to_string();
-                }
+                let shown = tail_fitted_text(&self.fonts.serif, &query, qs, field_w - m.px(16.0));
                 draw_text(
                     pixmap,
                     &self.fonts.serif,
@@ -2113,6 +2101,10 @@ impl Shell {
             .map(|p| p.paragraphs.clone())
             .unwrap_or_default();
         let page_chapter = book.active_page().map(|p| p.chapter_index).unwrap_or(0);
+        let search_marker = self
+            .state
+            .book_search_marker
+            .filter(|m| m.chapter_index == page_chapter && m.start_char < m.end_char);
 
         let rich_page = ruelle_core::layout::rich_pages_for(
             &book.document,
@@ -2174,6 +2166,9 @@ impl Shell {
                         s.chapter_index == page_chapter && s.paragraph_index == pp.paragraph_index
                     })
                     .map(|s| s.char_range());
+                let search_span = search_marker
+                    .filter(|m| m.paragraph_index == pp.paragraph_index)
+                    .map(|m| (m.start_char, m.end_char));
 
                 let mut line_char_start = pp.start_char;
                 for line in &lines {
@@ -2275,6 +2270,18 @@ impl Shell {
                             sw,
                             font_size,
                             self.state.active_pen,
+                            is_color,
+                            m.px(2.0),
+                        );
+                    }
+                    if let Some((sx, sw)) = search_span.and_then(|s| span_rect(Some(s))) {
+                        draw_pen_mark(
+                            pixmap,
+                            sx,
+                            y,
+                            sw,
+                            font_size,
+                            HighlightColour::Blue,
                             is_color,
                             m.px(2.0),
                         );
@@ -2590,6 +2597,11 @@ impl Shell {
             .active_selection
             .filter(|s| s.chapter_index == page_chapter)
             .map(|s| (s.paragraph_index, s.char_range()));
+        let search_span = self
+            .state
+            .book_search_marker
+            .filter(|m| m.chapter_index == page_chapter && m.start_char < m.end_char)
+            .map(|m| (m.paragraph_index, (m.start_char, m.end_char)));
         let body_font = match typo.typeface {
             Typeface::Serif => self.fonts.serif.clone(),
             Typeface::Sans => self.fonts.sans.clone(),
@@ -2656,7 +2668,8 @@ impl Shell {
                     let has_pen = para_highlights
                         .iter()
                         .any(|&(_, p, _, span)| intersects(p, span))
-                        || live_span.is_some_and(|(p, span)| intersects(p, Some(span)));
+                        || live_span.is_some_and(|(p, span)| intersects(p, Some(span)))
+                        || search_span.is_some_and(|(p, span)| intersects(p, Some(span)));
                     let (metrics, draw_after_marks) = if has_pen {
                         (
                             crate::draw::rich_line_positions_with_images(
@@ -2747,6 +2760,22 @@ impl Shell {
                                     sw,
                                     font_size,
                                     self.state.active_pen,
+                                    is_color,
+                                    m.px(2.0),
+                                );
+                            }
+                        }
+                    }
+                    if let Some((search_para, span)) = search_span {
+                        if intersects(search_para, Some(span)) {
+                            if let Some((sx, sw)) = span_rect(Some(span)) {
+                                draw_pen_mark(
+                                    pixmap,
+                                    sx,
+                                    y,
+                                    sw,
+                                    font_size,
+                                    HighlightColour::Blue,
                                     is_color,
                                     m.px(2.0),
                                 );
@@ -4748,13 +4777,7 @@ impl Shell {
         } else {
             format!("Search · {book_title}")
         };
-        let label_fit = truncate_to_width(
-            &self.fonts.sans_bold,
-            &label.to_uppercase(),
-            m.sp(18.0),
-            max_w,
-        );
-        self.caps(pixmap, &label_fit, m.sp(18.0), margin, y, ink::muted());
+        self.caps_fit(pixmap, &label, m.sp(18.0), margin, y, max_w, ink::muted());
         y += m.px(12.0);
 
         let query = self.state.book_search_query.clone();
@@ -4796,25 +4819,26 @@ impl Shell {
 
         let total_hits = self.state.book_search_results.total_hits;
         let shown_hits_total = self.state.book_search_results.hits.len();
+        let pending = self.state.book_search_pending;
         y += m.px(36.0);
         let summary = if query.trim().is_empty() {
             None
+        } else if pending {
+            Some("Searching…".to_string())
         } else if total_hits == 0 {
             Some(format!("No matches for “{}”", query.trim()))
         } else if total_hits == 1 {
             Some("1 match".to_string())
         } else if total_hits > shown_hits_total {
-            Some(format!(
-                "Showing first {shown_hits_total} of {total_hits} matches"
-            ))
+            Some(format!("{shown_hits_total} of {total_hits} matches"))
         } else {
             Some(format!("{total_hits} matches"))
         };
         if let Some(summary) = summary {
-            self.caps(pixmap, &summary, m.sp(18.0), margin, y, ink::muted());
+            self.caps_fit(pixmap, &summary, m.sp(18.0), margin, y, max_w, ink::muted());
             y += m.px(16.0);
+            draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(2.0));
         }
-        draw_hline(pixmap, margin, y, w - margin, ink::ink(), m.px(2.0));
         y += m.px(12.0);
 
         let bottom = if kbd_open {
@@ -4826,7 +4850,7 @@ impl Shell {
         let row_h = m.px(156.0);
         let pager_h = m.px(TAP_H);
 
-        if query.trim().is_empty() || shown_hits_total == 0 {
+        if query.trim().is_empty() || shown_hits_total == 0 || pending {
             // No filler text; the field and its result count carry the state.
         } else {
             let fits_no_pager = (avail_h / row_h).floor().max(1.0) as usize;
@@ -4846,9 +4870,14 @@ impl Shell {
                     .iter()
                     .enumerate()
                     .map(|(offset, hit)| {
+                        let chapter = if hit.chapter_title.trim().is_empty() {
+                            book_title.clone()
+                        } else {
+                            hit.chapter_title.clone()
+                        };
                         (
                             start + offset,
-                            hit.chapter_title.clone(),
+                            chapter,
                             hit.page_index,
                             hit.excerpt_before.clone(),
                             hit.excerpt_match.clone(),
@@ -7648,6 +7677,29 @@ fn roman(mut n: usize) -> String {
     }
     out.push('.');
     out
+}
+
+/// Keep the end of a long single-line value visible, measuring only a bounded
+/// tail instead of rescanning a megabyte-long query for every removed char.
+fn tail_fitted_text(font: &ab_glyph::FontArc, value: &str, size: f32, max_w: f32) -> String {
+    const TAIL_CHARS: usize = 256;
+    let mut shown = if value.chars().count() > TAIL_CHARS {
+        let start = value
+            .char_indices()
+            .rev()
+            .nth(TAIL_CHARS - 1)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        value[start..].to_string()
+    } else {
+        value.to_string()
+    };
+    while measure_text(font, &shown, size) > max_w && !shown.is_empty() {
+        let mut chars = shown.chars();
+        chars.next();
+        shown = chars.as_str().to_string();
+    }
+    shown
 }
 
 fn advance_line_char_offset(para_chars: &[char], from: usize, line: &str) -> usize {
