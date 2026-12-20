@@ -371,7 +371,9 @@ pub struct BookDocument {
     pub title: String,
     pub author: String,
     pub format: BookFormat,
-    pub file_sha256: String,
+    /// Path, size and change time of the file: names cached pictures without
+    /// reading a large book once more on each open.
+    pub file_key: String,
     pub file_size: u64,
     pub chapters: Vec<Chapter>,
     pub toc: Vec<TocEntry>,
@@ -414,7 +416,7 @@ impl BookDocument {
             title: title.into(),
             author: author.into(),
             format: BookFormat::Epub,
-            file_sha256: String::new(),
+            file_key: String::new(),
             file_size: 0,
             chapters: vec![Chapter {
                 index: 0,
@@ -438,8 +440,7 @@ impl BookDocument {
     }
 
     pub fn open_epub<P: AsRef<Path>>(path: P) -> Result<Self> {
-        check_book_file_size(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
-        let (file_sha256, file_size) = hash_file(&path)?;
+        let (file_key, file_size) = book_file_key(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
         let mut text_budget = MAX_EPUB_TEXT_BYTES;
@@ -606,7 +607,7 @@ impl BookDocument {
             title: opf.title,
             author: opf.author,
             format: BookFormat::Epub,
-            file_sha256,
+            file_key,
             file_size,
             chapters,
             toc,
@@ -618,8 +619,7 @@ impl BookDocument {
     /// Re-extract an EPUB with the pre-rich-layout paragraph rules. Only used
     /// once per book to recover the words an old saved page started with.
     pub fn open_epub_legacy_for_migration<P: AsRef<Path>>(path: P) -> Result<Self> {
-        check_book_file_size(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
-        let (file_sha256, file_size) = hash_file(&path)?;
+        let (file_key, file_size) = book_file_key(path.as_ref(), MAX_EPUB_FILE_BYTES)?;
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)?;
         let mut text_budget = MAX_EPUB_TEXT_BYTES;
@@ -684,7 +684,7 @@ impl BookDocument {
             title: opf.title,
             author: opf.author,
             format: BookFormat::Epub,
-            file_sha256,
+            file_key,
             file_size,
             chapters,
             toc,
@@ -694,8 +694,7 @@ impl BookDocument {
     }
 
     pub fn open_pdf<P: AsRef<Path>>(path: P) -> Result<Self> {
-        check_book_file_size(path.as_ref(), MAX_PDF_FILE_BYTES)?;
-        let (file_sha256, file_size) = hash_file(&path)?;
+        let (file_key, file_size) = book_file_key(path.as_ref(), MAX_PDF_FILE_BYTES)?;
         // Images are never shown (Ruelle reads a PDF's text) but would be
         // decoded into memory: a 4 MB scanned PDF needed ~180 MB, too much for
         // a 512 MB Kobo. Drop image streams while parsing.
@@ -902,7 +901,7 @@ impl BookDocument {
             title,
             author,
             format: BookFormat::Pdf,
-            file_sha256,
+            file_key,
             file_size,
             chapters,
             toc,
@@ -1977,14 +1976,20 @@ const MAX_EPUB_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest PDF file read whole for page rendering or text extraction.
 pub(crate) const MAX_PDF_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-fn check_book_file_size(path: &Path, max: u64) -> Result<()> {
-    let len = std::fs::metadata(path)?.len();
+fn book_file_key(path: &Path, max: u64) -> Result<(String, u64)> {
+    let meta = std::fs::metadata(path)?;
+    let len = meta.len();
     if len > max {
         return Err(ReaderError::Limit(format!(
             "file is {len} bytes, over the {max} byte limit"
         )));
     }
-    Ok(())
+    let changed = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Ok((format!("{}\0{len}\0{changed}", path.display()), len))
 }
 
 pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<(String, u64)> {
@@ -3524,7 +3529,7 @@ mod tests {
         assert_eq!(doc.title, "Meditations");
         assert_eq!(doc.author, "Marcus Aurelius");
         assert_eq!(doc.format, BookFormat::Epub);
-        assert_eq!(doc.file_sha256.len(), 64);
+        assert_eq!(hash_file(&epub_path).unwrap().0.len(), 64);
         assert_eq!(doc.chapters.len(), 2);
         assert_eq!(doc.toc[0].title, "Book IV");
         assert_eq!(doc.toc[1].title, "Book V");
@@ -3905,7 +3910,7 @@ mod pagination_fit_tests {
             title: "War and Peace".into(),
             author: "Leo Tolstoy".into(),
             format: BookFormat::Epub,
-            file_sha256: String::new(),
+            file_key: String::new(),
             file_size: total_bytes as u64,
             toc: Vec::new(),
             chapters,

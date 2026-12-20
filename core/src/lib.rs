@@ -1958,7 +1958,8 @@ impl AppState {
     /// Import an EPUB or PDF file from disk into the SQLite store & active library.
     pub fn import_book_file<P: AsRef<Path>>(&mut self, path: P) -> Result<usize, String> {
         let doc = BookDocument::open(&path).map_err(|e| e.to_string())?;
-        if let Ok(Some(existing)) = self.store.find_book_by_sha256(&doc.file_sha256) {
+        let (file_sha256, file_size) = reader::hash_file(&path).map_err(|e| e.to_string())?;
+        if let Ok(Some(existing)) = self.store.find_book_by_sha256(&file_sha256) {
             if let Some(pos) = self.books.iter().position(|b| b.id == existing.id) {
                 return Ok(pos);
             }
@@ -1972,8 +1973,8 @@ impl AppState {
             author: doc.author.clone(),
             format: doc.format.as_str().into(),
             file_path: Some(file_path.clone()),
-            file_sha256: doc.file_sha256.clone(),
-            file_size: doc.file_size,
+            file_sha256,
+            file_size,
             cover_sha256: None,
             shelf_tags: vec![],
             reading_status: "unread".into(),
@@ -1993,7 +1994,7 @@ impl AppState {
             author: doc.author.clone(),
             format,
             file_path: Some(file_path),
-            file_size: doc.file_size,
+            file_size,
             reading_status: "unread".into(),
             shelf_tags: vec![],
             percent: 0,
