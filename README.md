@@ -2,19 +2,47 @@
   <img src="brand/ruelle-mark-primary.svg" width="96" height="96" alt="Ruelle mark">
 </p>
 
-# Ruelle OS
+<h1 align="center">Ruelle OS</h1>
 
-**Your Kobo, just for reading — built for Nostos.**
+<p align="center">
+  <strong>Your Kobo. Just for reading.</strong>
+</p>
 
-Ruelle OS is a free, open-source e-reader environment for Kobo devices. It is a
-preview, and the Clara BW is the only model it has run on so far (see
-[Kobo models](#kobo-models)). It replaces the stock store-first Kobo interface
-with a calm, single-purpose
-reading shell that owns the entire screen, keeps Wi-Fi powered down until you
-sync, and connects natively to [Nostos](https://nostos.page) so your books,
-reading progress, highlights, margin notes, and topics flow seamlessly back and
-forth — and straight into [Carrel OS](https://carrel.nostos.page)'s `@` quote
-palette.
+<p align="center">
+  A free, open-source e-reader environment for Kobo devices. Ruelle OS replaces
+  the stock store-first Kobo interface with a calm, single-purpose reading
+  shell that owns the screen, keeps Wi-Fi off until you sync, and connects
+  natively to <a href="https://nostos.page">Nostos</a>.
+</p>
+
+## Why Ruelle
+
+- **One app owns the screen.** No Kobo store, Discover feed, recommendations,
+  browser, ads, or Kobo account login.
+- **Offline until you sync.** Wi-Fi powers down at boot and immediately after
+  every sync. Nothing runs in the background on the network.
+- **Calm reading typography.** Ships with **Libron** as the default reading
+  typeface (plus Newsreader, Hanken Grotesk, and JetBrains Mono for code),
+  light and dark themes, balanced margins, tappable EPUB note links, PDF
+  support, in-book search, and an optional quiet progress footer (`Off`,
+  `Book`, or `Chapter`).
+- **Nothing is lost.** Every highlight, margin note, bookmark, and reading
+  position is committed locally to SQLite (`WAL`, `synchronous = FULL`). A
+  sudden power loss, crash, or reboot keeps your place and annotations.
+- **Highlights, notes, and offline definitions.** Four Nostos highlight pens
+  (`sage`, `amber`, `blue`, `rose`), margin notes with `[[Topic]]` linking and
+  offline topic search, and long-press **Define** backed by a sideloaded local
+  dictionary with zero network use.
+- **Your books and notes stay yours.** Books stay ordinary EPUB and PDF files
+  on the Kobo drive, readable over USB from any computer. Export all highlights
+  and notes to `Ruelle-Highlights.md` with no account and no network.
+- **Reversible.** Leaves the bootloader, signed stock kernel, and partition
+  layout as they are. Return to stock Kobo Nickel in two taps (**Settings →
+  Return to Kobo Nickel**), by deleting `.adds/ruelle/enabled` over USB and
+  restarting, or automatically via the crash-loop guard (3 crashes or hangs
+  within 10 minutes).
+- **No AI reads or writes for you.** The device never summarizes books,
+  rewrites passages, or chats about the text.
 
 ## Kobo models
 
@@ -28,29 +56,7 @@ On a model that is not supported yet, the screen can stay blank. Every way back
 to the stock software except the crash guard needs a working Ruelle screen. See
 [spec/04-hardware.md](spec/04-hardware.md) for the reasons behind each group.
 
-## Core capabilities
-
-- **Single ARMv7 binary:** Runtime hardware detection, with display drivers for
-  NXP i.MX6 (`mxcfb`), Allwinner B300 (`sunxi`), and MediaTek MT8113T
-  (`hwtcon` + Kaleido 3 `GCC16` color). Only the `hwtcon` driver has run on a real
-  Kobo. The bootloader, kernel, and partition layout stay as they are.
-- **Native Nostos highlights & margin notes:** Four Nostos highlight pens
-  (`sage`, `amber`, `blue`, `rose`), EPUB CFI & PDF page anchors, offline SQLite
-  WAL durability (`synchronous = FULL`), lossless conflict merge, and immediate
-  availability in Nostos & Carrel's `@` quote palette.
-- **First-class Nostos Topics & TopicKinds:** Offline FTS5 search, inline topic
-  creation with Nostos `TopicKind` chips, `[[Topic]]` wikilink autocomplete, and
-  canonical Unicode NFC deduplication with UUID remapping on sync.
-- **Automatic two-way reading progress sync:** Syncs EPUB CFI / PDF page,
-  percent, and `reading_status` on book close and pre-sleep, with a calm,
-  non-blocking "Sync to X%?" banner when Nostos has newer web progress.
-- **Strict Wi-Fi radio gating & reversible revert:** Wi-Fi powers off at boot
-  and immediately after every sync. Return to stock Kobo Nickel with two taps in
-  **Settings → Return to Kobo Nickel**, by deleting `.adds/ruelle/enabled` over USB
-  and restarting, or automatically via the boot watchdog and crash-loop guard
-  (3 crashes or hangs within 10 minutes).
-
-## Quick start: install on a Kobo (3 steps)
+## Get Ruelle OS
 
 > **Back up your books and settings first.** Copy the whole Kobo drive to your
 > computer, including the hidden `.kobo` and `.adds` folders. Earlier previews
@@ -58,58 +64,119 @@ to the stock software except the crash guard needs a working Ruelle screen. See
 > setting on it was lost ([#84](https://github.com/Christian-Gennari/ruelle/issues/84),
 > [#90](https://github.com/Christian-Gennari/ruelle/issues/90)). The exact cause
 > was not proven. Fixes shipped in 0.2.13 and 0.3.2. If you update from a version
-> before 0.3.2, copy the file from the stock Kobo software, not from Ruelle's
-> USB mode.
+> before 0.3.2, copy `KoboRoot.tgz` from the stock Kobo software, not from
+> Ruelle's USB mode.
 
-1. Build the universal reversible installer package:
-   ```bash
-   make kobo-package
+**Already on Ruelle 0.3.2 or later?** Open **Settings → Check for update**, then
+install the newer release. Updates keep a rollback copy until the new version
+runs cleanly for 20 seconds, and restore the previous version if it crashes at
+start 3 times.
+
+**First install (or updating from before 0.3.2):**
+
+1. Download `KoboRoot.tgz` from [ruelle.nostos.page](https://ruelle.nostos.page)
+   or [GitHub Releases](https://github.com/Christian-Gennari/ruelle/releases).
+   Verify it with the release's `.sha256`, `.asc`, and `ruelle-release-key.asc`
+   files:
+   ```sh
+   sha256sum -c KoboRoot.tgz.sha256
+   gpg --import ruelle-release-key.asc && gpg --verify KoboRoot.tgz.asc KoboRoot.tgz
    ```
-   This produces `out/ruelle-os/KoboRoot.tgz` bundling the ARMv7 binaries
-   (`ruelle-shell`, `ruelled`, `ruelle-hil-tool`), the embedded Libron, Newsreader, Hanken Grotesk and JetBrains Mono fonts,
-   boot takeover shim, Wi-Fi gate, and USB handoff scripts.
-2. Connect your Kobo over USB and copy `out/ruelle-os/KoboRoot.tgz` to:
-   ```text
-   /mnt/onboard/.kobo/KoboRoot.tgz
-   ```
-3. Safely eject your Kobo. It installs cleanly, reboots into **Ruelle OS**, and
-   prompts you to pair with your Nostos server using a 6-character code at
-   `https://<your-nostos>/pair` (managed in **Settings → Devices**, supported by
-   `Christian-Gennari/Nostos#1865`).
+2. In the stock Kobo software, connect your Kobo over USB and copy
+   `KoboRoot.tgz` (without unpacking it) to `.kobo/KoboRoot.tgz`
+   (`/mnt/onboard/.kobo/KoboRoot.tgz`).
+3. Safely eject your Kobo. On a supported model it installs, reboots into
+   **Ruelle OS**, and offers to pair with Nostos or stay offline over USB. On
+   an unsupported or unrecognized model the hook is not installed and stock
+   Nickel starts.
 
-See [kobo/os-pkg/README.md](kobo/os-pkg/README.md) for revert & uninstall details
-and [scripts/kobo/README.md](scripts/kobo/README.md) for development on a real
-Kobo over SSH (`make kobo-deploy`, `make kobo-logs`, `make kobo-shot`).
+**Optional offline dictionary:** Copy `en.dict.sqlite` to
+`dictionaries/en.dict.sqlite` (`/mnt/onboard/dictionaries/en.dict.sqlite`) over
+USB to enable long-press **Define**. Build one from TSV or Kaikki/Wiktionary
+JSONL with [`scripts/build-en-dict.py`](scripts/build-en-dict.py).
 
-## Development & verification gate
+See [kobo/os-pkg/README.md](kobo/os-pkg/README.md) for revert, update rollback,
+and full uninstall details.
 
-All checks run reproducibly inside the pinned Docker toolchain (`dev/run.sh`):
+## Works best with Nostos
 
-```bash
-make gate
+[Nostos](https://nostos.page) is a library for the books you read. Pairing with
+Nostos (Cloud or self-hosted) syncs your books, reading progress, highlights,
+margin notes, and topics both ways — and sends your passages straight into
+[Carrel OS](https://carrel.nostos.page)'s `@` quote palette.
+
+When you tap **Sync**, Ruelle turns Wi-Fi on, syncs progress (with a quiet
+"Sync to X%?" prompt when Nostos has newer web progress), merges highlights and
+notes without losing edits, updates topics, and powers Wi-Fi back off. Pair once
+with a 6-character code at `https://<your-nostos>/pair` (managed in **Settings →
+Devices**).
+
+Ruelle works completely without any account or server: sideload books and export
+highlights over USB. The wire format is documented in
+[spec/02-sync-protocol.md](spec/02-sync-protocol.md).
+
+## Status
+
+Ruelle OS 0.3.8 is a preview release. The **Clara BW** is the only model it has
+run on so far; the binary detects hardware at runtime with drivers for `hwtcon`
+(tested), `mxcfb`, and `sunxi`.
+
+Known limits:
+
+- Tested on a Clara BW only (see [Kobo models](#kobo-models)).
+- No Chinese or Japanese font is bundled yet; those characters render as empty
+  boxes.
+
+## Build from source
+
+Docker is only the build environment (`dev/run.sh`): it holds the Rust
+toolchain, ARMv7 cross-compiler, and `qemu-arm`.
+
+```sh
+make kobo-package  # build out/ruelle-os/KoboRoot.tgz (ARMv7 release + boot shim)
+make gate          # fmt, clippy, workspace tests, sim screenshots, arm-smoke, packages
 ```
 
-This verifies:
-- `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets -- -D warnings`
-- Full unit, crash-durability (`SIGKILL`), sync E2E, POSIX boot-shim, and Nostos
-  wire-contract test suites (`cargo test --workspace`)
-- Simulated e-ink UI screenshots (`clara-bw` + `libra-colour`) in `out/screens/`
+`make gate` runs:
+
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+- Unit, crash-durability (`SIGKILL`), sync E2E, POSIX boot-shim, and Nostos
+  wire-contract tests (`cargo test --workspace`)
+- Simulated e-ink UI screenshots (`clara-bw` and `libra-colour`) in `out/screens/`
 - ARMv7 release cross-compilation (`ruelle-shell`, `ruelled`, `ruelle-hil-tool`)
   and `qemu-arm` smoke runs
-- Reversible Kobo package builds: `out/dev-agent/KoboRoot.tgz` & `out/ruelle-os/KoboRoot.tgz`
+- Reversible Kobo packages: `out/dev-agent/KoboRoot.tgz` and
+  `out/ruelle-os/KoboRoot.tgz`
 
-## Architecture & specifications
+For development on a real Kobo over SSH (`make kobo-deploy`, `make kobo-logs`,
+`make kobo-shot`, `make kobo-hil-smoke`), see
+[scripts/kobo/README.md](scripts/kobo/README.md) and
+[kobo/dev-agent/README.md](kobo/dev-agent/README.md).
 
-- [spec/00-rules.md](spec/00-rules.md) — The 10 product rules.
-- [spec/01-architecture.md](spec/01-architecture.md) — Process split (`ruelle-shell`
-  zero-network UI + `ruelled` sync/radio/USB daemon), `Platform` trait, and HIL.
-- [spec/02-sync-protocol.md](spec/02-sync-protocol.md) — `/ruelle/v1` Nostos sync protocol.
-- [spec/03-ui.md](spec/03-ui.md) — E-ink screen layouts, refresh budget, and gestures.
-- [spec/04-hardware.md](spec/04-hardware.md) — Kobo models, hardware detection, and drivers.
-- [spec/05-phases.md](spec/05-phases.md) — Work packages WP0–WP7 (all complete).
-- [brand/README.md](brand/README.md) — Brand mark geometry and palette.
+## Project layout
+
+| Path | What |
+|---|---|
+| `core/` | `ruelle-core`: EPUB/PDF engine, layout, offline dictionary, SQLite store. |
+| `platform/` | `ruelle-platform`: `Platform` trait with Kobo hardware (`mxcfb`, `sunxi`, `hwtcon`) and simulator backends. |
+| `shell/` | `ruelle-shell`: full-screen e-ink UI and embedded [fonts](shell/fonts/README.md). No network access. |
+| `daemon/` | `ruelled`: local IPC, Wi-Fi power control, Nostos sync, USB storage, and signed updates. |
+| [`protocol/`](protocol/) | `ruelle-protocol` (MIT): shared `/ruelle/v1` sync wire types. |
+| `sim/` | `ruelle-sim`: desktop/headless e-ink simulator and screenshot runner. |
+| [`kobo/`](kobo/os-pkg/README.md) | `KoboRoot.tgz` kiosk packager, [dev agent](kobo/dev-agent/README.md), `ruelle-hil-tool`, and OTA signing. |
+| [`scripts/`](scripts/kobo/README.md) | Real-Kobo SSH/USB scripts and `build-en-dict.py`. |
+| [`brand/`](brand/README.md) | The Ruelle mark geometry and palette. |
+| `spec/` | [Rules](spec/00-rules.md), [architecture](spec/01-architecture.md), [sync protocol](spec/02-sync-protocol.md), [UI](spec/03-ui.md), [hardware](spec/04-hardware.md), and [phases (WP1–WP7)](spec/05-phases.md). |
+| `dev/` | Docker build environment and screenshot runner. |
+
+To contribute, read [AGENTS.md](AGENTS.md) and the ten product rules in
+[spec/00-rules.md](spec/00-rules.md).
 
 ## License
 
-- GPL-3.0-or-later for the reader OS, shell, daemon, and Kobo tooling ([LICENSE](LICENSE)).
-- MIT for `protocol/` so third-party servers and tools can implement `/ruelle/v1`.
+- GPL-3.0-or-later for the reader OS, shell, daemon, simulator, and Kobo
+  tooling ([LICENSE](LICENSE)).
+- MIT for `protocol/` ([protocol/LICENSE](protocol/LICENSE)) so third-party
+  servers and tools can implement `/ruelle/v1`.
+- Bundled fonts are under SIL OFL 1.1 and Bitstream Vera licenses
+  ([shell/fonts/README.md](shell/fonts/README.md)).
