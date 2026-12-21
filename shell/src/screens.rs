@@ -11,7 +11,7 @@ use crate::ui::{
     CONTROL_COL, NAV_H, TAP_H,
 };
 use crate::{Action, FontPack, Metrics, NotesLayout, Shell, SliderKind, SliderZone};
-use ruelle_core::reader::{BookFormat, Typeface};
+use ruelle_core::reader::{BookFormat, FooterProgress, Typeface};
 use ruelle_core::{
     DisplayTab, DownloadPolicy, HighlightPlace, LibraryFilter, NotesFilter, PdfViewMode, PdfZoom,
     Screen, SettingsTab, SleepScreenMode, WifiEditField,
@@ -42,6 +42,34 @@ type SheetRows = Vec<Vec<SheetChip>>;
 /// Highlights grouped by paragraph (index, pen colour, character span).
 type ParaHighlightMarks =
     std::collections::HashMap<usize, Vec<(usize, HighlightColour, Option<(usize, usize)>)>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefinitionLineStyle {
+    Pos,
+    Sense,
+    Message,
+}
+
+#[derive(Debug, Clone)]
+struct DefinitionLine {
+    style: DefinitionLineStyle,
+    text: String,
+    prefix: String,
+    indent: f32,
+    size: f32,
+    line_h: f32,
+    gap_before: f32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DefinitionLayout {
+    lines: Vec<DefinitionLine>,
+    pub(crate) pages: Vec<(usize, usize)>,
+    sheet_h: f32,
+    body_offset: f32,
+    pager_offset: f32,
+    has_pager: bool,
+}
 
 /// Read-only display form of a margin note: `[[Topic]]` and
 /// `[[Topic|label]]` show the topic name or label without brackets. Unclosed
@@ -74,6 +102,33 @@ pub(crate) fn display_note(note: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn push_definition_message_lines(
+    font: &ab_glyph::FontArc,
+    m: Metrics,
+    message: &str,
+    body_w: f32,
+    lines: &mut Vec<DefinitionLine>,
+) {
+    let size = m.sp(28.0);
+    let wrapped = wrap_text(font, message, size, body_w);
+    let wrapped = if wrapped.is_empty() {
+        vec![message.to_string()]
+    } else {
+        wrapped
+    };
+    for text in wrapped {
+        lines.push(DefinitionLine {
+            style: DefinitionLineStyle::Message,
+            text,
+            prefix: String::new(),
+            indent: 0.0,
+            size,
+            line_h: size * 1.42,
+            gap_before: 0.0,
+        });
+    }
 }
 
 fn status_sheet_height(
@@ -2102,13 +2157,17 @@ impl Shell {
         let margin = scaled_typo.margin_px as f32;
         let max_w = w - margin * 2.0;
 
+        let definition_open = self.state.definition_sheet_open;
+        let definition_layout = definition_open.then(|| self.definition_layout(m, w, h));
         let active_hl = self
             .state
             .active_highlight_index
             .and_then(|i| self.state.highlights.get(i))
             .cloned();
 
-        let sheet_h = if self.state.annotation_sheet_open {
+        let sheet_h = if let Some(layout) = &definition_layout {
+            layout.sheet_h
+        } else if self.state.annotation_sheet_open {
             if let Some(hl) = &active_hl {
                 self.annotation_sheet_height(m, w, &book.id, hl)
             } else {
@@ -2121,8 +2180,10 @@ impl Shell {
         // Tap zones: left and right thirds turn pages; the centre third opens
         // and closes the reader menu. When the reader menu or annotation
         // sheet is open, page taps dismiss the modal rather than turning pages
-        // behind it.
-        if self.state.annotation_sheet_open {
+        // behind it. The Definition sheet's outside backdrop is registered
+        // after its header/body controls so it sits above page highlight hit
+        // zones only outside the sheet.
+        if self.state.annotation_sheet_open && !definition_open {
             self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
             self.register_hit(
                 0.0,
@@ -2131,7 +2192,7 @@ impl Shell {
                 (h - sheet_h - h * 0.10).max(m.px(80.0)),
                 Action::CloseAnnotationSheet,
             );
-        } else if !self.state.reader_overlay_open && !self.word_select_mode {
+        } else if !definition_open && !self.state.reader_overlay_open && !self.word_select_mode {
             let third = w / 3.0;
             self.register_hit(0.0, 0.0, third, h, Action::PrevPage);
             self.register_hit(third, 0.0, third, h, Action::ToggleReaderOverlay);
@@ -2156,6 +2217,7 @@ impl Shell {
         let font_size = scaled_typo.font_size_px;
         let line_h = font_size * scaled_typo.line_height;
         let remote_banner_pct = if !self.state.annotation_sheet_open
+            && !definition_open
             && !self.word_select_mode
             && !self.state.reader_overlay_open
             && !book.open_failed
@@ -2164,7 +2226,7 @@ impl Shell {
         } else {
             None
         };
-        let frame = reader_page_frame(m, h, font_size);
+        let frame = reader_page_frame(m, h, font_size, scaled_typo.footer_progress);
         let mut line_bands: Vec<(f32, f32)> = Vec::new();
 
         let mut y = frame.first_baseline;
@@ -2459,17 +2521,21 @@ impl Shell {
             }
         }
 
-        // Reader strips live in the bottom strip that is always reserved by
-        // `reader_page_frame`. The newest action (jump-back) has priority;
-        // the remote notice returns when that strip clears.
+        // Reader notices overlay the bottom of the page in a `TAP_H` strip.
+        // They paint paper over any overlapping text line first, so the page
+        // never reflows and no half-cut glyphs show. The newest action
+        // (jump-back) has priority; the remote notice returns when it clears.
         let strips_visible = !self.state.annotation_sheet_open
+            && !definition_open
             && !self.state.reader_overlay_open
             && !self.word_select_mode;
         if strips_visible {
             if let Some(back_page) = book.jump_back_page {
-                self.draw_jump_back_strip(pixmap, m, w, margin, back_page);
+                self.draw_jump_back_strip(pixmap, m, w, margin, back_page, &line_bands);
             } else if let Some(remote_pct) = remote_banner_pct {
-                self.draw_remote_progress_strip(pixmap, m, w, margin, remote_pct);
+                self.draw_remote_progress_strip(pixmap, m, w, margin, remote_pct, &line_bands);
+            } else if scaled_typo.footer_progress.is_visible() {
+                self.draw_progress_footer(pixmap, m, w, margin, &book, scaled_typo.footer_progress);
             }
         }
 
@@ -2477,7 +2543,14 @@ impl Shell {
             self.draw_reader_overlay(pixmap, m, &book, is_color, &line_bands);
         }
 
-        if self.state.annotation_sheet_open {
+        if let Some(layout) = &definition_layout {
+            let sy = (h - layout.sheet_h).max(0.0);
+            erase_lines_overlapping(pixmap, &line_bands, sy, h, 0.0, w);
+            self.draw_definition_sheet(pixmap, m, layout);
+            if sy > 0.0 {
+                self.register_hit(0.0, 0.0, w, sy, Action::CloseDefinition);
+            }
+        } else if self.state.annotation_sheet_open {
             if let Some(hl) = active_hl {
                 let sy = h - sheet_h;
                 erase_lines_overlapping(pixmap, &line_bands, sy, h, 0.0, w);
@@ -2486,8 +2559,11 @@ impl Shell {
         }
     }
 
-    /// Nostos remote-progress row in the reserved bottom strip: message left,
-    /// `Jump there` and `Dismiss` right, each touch area `TAP_H` high.
+    /// Nostos remote-progress row in the transient bottom notice strip:
+    /// message left, `Jump there` and `Dismiss` right, each touch area `TAP_H`
+    /// high. Overlapping book text is cleared to paper so pagination never
+    /// shifts and no half-cut line shows at the strip edge.
+    #[allow(clippy::too_many_arguments)]
     fn draw_remote_progress_strip(
         &mut self,
         pixmap: &mut Pixmap,
@@ -2495,9 +2571,13 @@ impl Shell {
         w: f32,
         margin: f32,
         remote_pct: u8,
+        line_bands: &[(f32, f32)],
     ) {
         let h = pixmap.height() as f32;
         let (strip_top, strip_h) = reader_banner_strip(m, h);
+        erase_lines_overlapping(pixmap, line_bands, strip_top, h, 0.0, w);
+        fill_rect(pixmap, 0.0, strip_top, w, strip_h, ink::paper());
+        self.register_hit(0.0, strip_top, w, strip_h, Action::Noop);
         draw_hline(
             pixmap,
             margin,
@@ -2558,7 +2638,8 @@ impl Shell {
         );
     }
 
-    /// Jump-back row (#74) in the same reserved strip.
+    /// Jump-back row (#74) in the same transient bottom notice strip.
+    #[allow(clippy::too_many_arguments)]
     fn draw_jump_back_strip(
         &mut self,
         pixmap: &mut Pixmap,
@@ -2566,9 +2647,13 @@ impl Shell {
         w: f32,
         margin: f32,
         back_page: usize,
+        line_bands: &[(f32, f32)],
     ) {
         let h = pixmap.height() as f32;
         let (strip_top, strip_h) = reader_banner_strip(m, h);
+        erase_lines_overlapping(pixmap, line_bands, strip_top, h, 0.0, w);
+        fill_rect(pixmap, 0.0, strip_top, w, strip_h, ink::paper());
+        self.register_hit(0.0, strip_top, w, strip_h, Action::Noop);
         draw_hline(
             pixmap,
             margin,
@@ -2632,6 +2717,73 @@ impl Shell {
             close_w,
             strip_h,
             Action::DismissJumpBack,
+        );
+    }
+
+    /// Quiet optional progress footer in the compact strip below the page:
+    /// a fine rule across the reading width and a small Hanken Grotesk
+    /// readout. `Book` shows page and book percent; `Chapter` shows pages
+    /// left in the chapter and chapter percent. No boxes, no touch target.
+    fn draw_progress_footer(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        w: f32,
+        margin: f32,
+        book: &ruelle_core::Book,
+        mode: FooterProgress,
+    ) {
+        let h = pixmap.height() as f32;
+        let (strip_top, _) = reader_progress_strip(m, h);
+        let (fraction, left, right) = match mode {
+            FooterProgress::Off => return,
+            FooterProgress::Book => {
+                let pct = book.percent.min(100);
+                (
+                    pct as f32 / 100.0,
+                    format!(
+                        "p. {} of {}",
+                        book.current_page + 1,
+                        book.total_pages.max(1)
+                    ),
+                    format!("{pct}%"),
+                )
+            }
+            FooterProgress::Chapter => {
+                let (pages_left, pct) = book.chapter_progress();
+                let left = match pages_left {
+                    0 => "End of chapter".to_string(),
+                    1 => "1 page left in chapter".to_string(),
+                    n => format!("{n} pages left in chapter"),
+                };
+                (pct as f32 / 100.0, left, format!("{pct}%"))
+            }
+        };
+        let feature_w = (w - margin * 2.0).max(0.0);
+        let rule_y = strip_top + m.px(12.0);
+        fill_rect(pixmap, margin, rule_y, feature_w, m.px(2.0), ink::wash());
+        let filled_w = feature_w * fraction.clamp(0.0, 1.0);
+        if filled_w > 0.0 {
+            fill_rect(
+                pixmap,
+                margin,
+                rule_y - m.px(1.0),
+                filled_w,
+                m.px(3.0),
+                ink::faint(),
+            );
+        }
+        let label_s = m.sp(18.0);
+        let label_base = strip_top + m.px(42.0);
+        self.caps(pixmap, &left, label_s, margin, label_base, ink::faint());
+        let right_w = self.caps_width(&right, label_s);
+        self.caps(
+            pixmap,
+            &right,
+            label_s,
+            w - margin - right_w,
+            label_base,
+            ink::faint(),
         );
     }
 
@@ -3877,8 +4029,29 @@ impl Shell {
             } else {
                 book.percent
             };
-            let preview_line =
-                format!("p. {} of {} · {}%", preview_page + 1, book.total_pages, pct);
+            let preview_line = {
+                let base = format!(
+                    "p. {} of {} · {}%",
+                    preview_page + 1,
+                    book.total_pages.max(1),
+                    pct
+                );
+                let chapter = if book.is_pdf_page_view() {
+                    None
+                } else {
+                    book.chapter_progress_at(preview_page).map(
+                        |(pages_left, _, _)| match pages_left {
+                            0 => "End of chapter".to_string(),
+                            1 => "1 p. left in ch.".to_string(),
+                            n => format!("{n} pp. left in ch."),
+                        },
+                    )
+                };
+                match chapter {
+                    Some(chapter) => format!("{base} · {chapter}"),
+                    None => base,
+                }
+            };
             self.text_fit(
                 pixmap,
                 &self.fonts.serif.clone(),
@@ -3918,14 +4091,14 @@ impl Shell {
         }
     }
 
-    /// The reader's Display sheet: at most 40% of the screen high, two tabs
-    /// (Text / Light) in the head, label-left rows with sliders and drawn
-    /// icon choices, and no boxes around choices.
+    /// The reader's Display sheet: at most 40% of the screen high, three tabs
+    /// (Text / Page / Light; Page / Light for PDF page view) in the head,
+    /// label-left rows with sliders and drawn icon choices, and no boxes around
+    /// choices.
     fn draw_display_sheet(&mut self, pixmap: &mut Pixmap, m: Metrics, line_bands: &[(f32, f32)]) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
-        let tab = self.state.display_tab;
         let row_h = m.px(TAP_H);
         let head_h = m.px(TAP_H);
         let top_rule = m.px(10.0);
@@ -3937,28 +4110,25 @@ impl Shell {
         let pdf_has_text = active_book.as_ref().is_some_and(|b| b.pdf_has_text());
         let pdf_page_view = active_book.as_ref().is_some_and(|b| b.is_pdf_page_view());
         let pdf_text_ready = active_book.as_ref().is_some_and(|b| b.pdf_text_ready());
-        let show_pdf_rows_on_text = is_pdf && (pdf_page_view || !pdf_text_ready);
-        let show_view_on_light = is_pdf && !pdf_page_view && pdf_text_ready && pdf_has_text;
-        let light_base = if self.has_warmth { 3 } else { 2 };
+        // A PDF page (or text extraction still in progress) has no typography
+        // controls, so the sheet offers Page and Light only.
+        let pdf_page_only = is_pdf && (pdf_page_view || !pdf_text_ready);
+        let show_pdf_view_row = is_pdf && pdf_has_text;
+        let tab = if pdf_page_only && self.state.display_tab == DisplayTab::Text {
+            DisplayTab::Page
+        } else {
+            self.state.display_tab
+        };
+        let light_rows = if self.has_warmth { 2 } else { 1 };
+        let page_rows = if pdf_page_only {
+            usize::from(show_pdf_view_row) + usize::from(pdf_page_view) + 1
+        } else {
+            usize::from(show_pdf_view_row) + 3
+        };
         let row_count = match tab {
-            DisplayTab::Text => {
-                if show_pdf_rows_on_text {
-                    let mut rows = 0;
-                    if pdf_page_view && pdf_has_text {
-                        rows += 1;
-                    }
-                    if !pdf_text_ready && pdf_has_text && !pdf_page_view {
-                        rows += 1;
-                    }
-                    if pdf_page_view {
-                        rows += 1;
-                    }
-                    rows.max(1)
-                } else {
-                    4
-                }
-            }
-            DisplayTab::Light => light_base + if show_view_on_light { 1 } else { 0 },
+            DisplayTab::Text => 3,
+            DisplayTab::Page => page_rows,
+            DisplayTab::Light => light_rows,
         };
         let desired = top_rule + head_h + row_h * row_count as f32 + bottom_pad;
         let max_sh = (h * 0.40).floor();
@@ -3975,36 +4145,20 @@ impl Shell {
         let head_base = sy + top_rule + head_h * 0.5 + ls * 0.36;
         let head_hit_y = sy + m.px(2.0);
         let head_hit_h = (top_rule + head_h - m.px(4.0)).max(m.px(TAP_H));
-        // A PDF page has no typography: its first tab holds the page view.
-        let first_tab = if show_pdf_rows_on_text {
-            "Page"
+        let tab_specs: &[(&str, DisplayTab)] = if pdf_page_only {
+            &[("Page", DisplayTab::Page), ("Light", DisplayTab::Light)]
         } else {
-            "Text"
+            &[
+                ("Text", DisplayTab::Text),
+                ("Page", DisplayTab::Page),
+                ("Light", DisplayTab::Light),
+            ]
         };
-        let tw_text = self.caps_width(first_tab, ls);
-        let tw_light = self.caps_width("Light", ls);
-        let slot0 = (tw_text + m.px(40.0)).max(m.px(TAP_H) + m.px(20.0));
-        let t0_x = margin;
-        let t1_x = margin + slot0;
-        let hit1_w = (tw_light + m.px(24.0)).max(m.px(TAP_H));
-        for (label, value, tw, tx, hit_x, hit_w) in [
-            (
-                first_tab,
-                DisplayTab::Text,
-                tw_text,
-                t0_x,
-                t0_x - m.px(10.0),
-                slot0,
-            ),
-            (
-                "Light",
-                DisplayTab::Light,
-                tw_light,
-                t1_x,
-                t1_x - m.px(10.0),
-                hit1_w,
-            ),
-        ] {
+        let mut tx = margin;
+        for &(label, value) in tab_specs {
+            let tw = self.caps_width(label, ls);
+            let slot_w = (tw + m.px(40.0)).max(m.px(TAP_H) + m.px(16.0));
+            let hit_w = (tw + m.px(28.0)).max(m.px(TAP_H));
             let active = tab == value;
             self.caps(
                 pixmap,
@@ -4025,12 +4179,13 @@ impl Shell {
                 );
             }
             self.register_hit(
-                hit_x,
+                tx - m.px(10.0),
                 head_hit_y,
                 hit_w,
                 head_hit_h,
                 Action::SetDisplayTab(value),
             );
+            tx += slot_w;
         }
         let done_s = m.sp(24.0);
         let done_w = measure_text(&self.fonts.sans_bold, "Done", done_s);
@@ -4046,21 +4201,6 @@ impl Shell {
             head_hit_h,
             Action::CloseReaderOverlay,
         );
-        if is_pdf && !pdf_page_view && pdf_text_ready && pdf_has_text {
-            let page_s = m.sp(24.0);
-            let page_w = measure_text(&self.fonts.sans_bold, "Page", page_s);
-            let hit_w = (page_w + m.px(32.0)).max(m.px(TAP_H));
-            let hit_x = done_hit_x - m.px(6.0) - hit_w;
-            let page_x = hit_x + hit_w - m.px(16.0) - page_w;
-            self.text_link(pixmap, m, "Page", page_x, head_base);
-            self.register_hit(
-                hit_x,
-                head_hit_y,
-                hit_w,
-                head_hit_h,
-                Action::SetPdfViewMode(PdfViewMode::Page),
-            );
-        }
 
         let rows_top = sy + top_rule + head_h;
         let label_s = m.sp(18.0);
@@ -4079,322 +4219,330 @@ impl Shell {
             );
         };
 
-        if tab == DisplayTab::Text && show_pdf_rows_on_text {
-            let mut row_y = rows_top;
-            if pdf_has_text {
-                self.draw_display_choice_row(
+        match tab {
+            DisplayTab::Text => {
+                // 1. Size: small A, fixed-stop slider, value, large A.
+                let row_y = rows_top;
+                let mid = row_y + row_h / 2.0;
+                self.caps(
                     pixmap,
-                    m,
-                    row_y,
-                    row_h,
-                    "View",
-                    &[
-                        (
-                            "Page",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Page),
-                            Action::SetPdfViewMode(PdfViewMode::Page),
-                        ),
-                        (
-                            "Text",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Text),
-                            Action::SetPdfViewMode(PdfViewMode::Text),
-                        ),
-                    ],
-                    margin,
+                    "Size",
                     label_s,
-                    control_x,
-                    control_w,
+                    margin,
+                    mid + label_s * 0.36,
+                    ink::faint(),
                 );
-                if pdf_page_view {
-                    separator(pixmap, row_y);
-                }
-                row_y += row_h;
-            }
-            if pdf_page_view {
-                self.draw_display_choice_row(
+                let btn_w = row_h;
+                let small_x = control_x;
+                let large_x = control_x + control_w - btn_w;
+                let small_s = m.sp(26.0);
+                draw_text_centered(
                     pixmap,
-                    m,
-                    row_y,
-                    row_h,
-                    "Zoom",
-                    &[
-                        (
-                            "Fit page",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_zoom == PdfZoom::FitPage),
-                            Action::SetPdfZoom(PdfZoom::FitPage),
-                        ),
-                        (
-                            "Fit width",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_zoom == PdfZoom::FitWidth),
-                            Action::SetPdfZoom(PdfZoom::FitWidth),
-                        ),
-                    ],
-                    margin,
-                    label_s,
-                    control_x,
-                    control_w,
+                    &self.fonts.serif,
+                    "A",
+                    small_s,
+                    small_x + btn_w / 2.0,
+                    mid + small_s * 0.34,
+                    ink::muted(),
                 );
-            }
-        } else if tab == DisplayTab::Text {
-            // 1. Size: small A, fixed-stop slider, value, large A.
-            let row_y = rows_top;
-            let mid = row_y + row_h / 2.0;
-            self.caps(
-                pixmap,
-                "Size",
-                label_s,
-                margin,
-                mid + label_s * 0.36,
-                ink::faint(),
-            );
-            let btn_w = row_h;
-            let small_x = control_x;
-            let large_x = control_x + control_w - btn_w;
-            let small_s = m.sp(26.0);
-            draw_text_centered(
-                pixmap,
-                &self.fonts.serif,
-                "A",
-                small_s,
-                small_x + btn_w / 2.0,
-                mid + small_s * 0.34,
-                ink::muted(),
-            );
-            let large_s = m.sp(42.0);
-            draw_text_centered(
-                pixmap,
-                &self.fonts.serif,
-                "A",
-                large_s,
-                large_x + btn_w / 2.0,
-                mid + large_s * 0.34,
-                ink::muted(),
-            );
-            self.register_hit(small_x, row_y, btn_w, row_h, Action::FontSmaller);
-            self.register_hit(large_x, row_y, btn_w, row_h, Action::FontLarger);
-            let value = self.slider_display_value(SliderKind::FontSize);
-            let value_w = m.px(64.0);
-            let vs = m.sp(24.0);
-            let value_str = format!("{}", value.round() as i32);
-            let vw = measure_text(&self.fonts.sans, &value_str, vs);
-            let value_x = large_x - m.px(8.0) - value_w;
-            draw_text(
-                pixmap,
-                &self.fonts.sans,
-                &value_str,
-                vs,
-                value_x + value_w - vw,
-                mid + vs * 0.34,
-                ink::ink(),
-            );
-            let track_x = control_x + btn_w + m.px(16.0);
-            let track_w = (value_x - m.px(16.0) - track_x).max(m.px(80.0));
-            let first = ruelle_core::reader::FONT_SIZE_STOPS[0];
-            let last = *ruelle_core::reader::FONT_SIZE_STOPS
-                .last()
-                .unwrap_or(&first);
-            let frac = ((value - first) / (last - first)).clamp(0.0, 1.0);
-            self.slider_track(pixmap, m, track_x, mid, track_w, frac);
-            self.slider_zones.push(SliderZone {
-                kind: SliderKind::FontSize,
-                track_x,
-                track_w,
-                touch: hit_rect(track_x - m.px(8.0), row_y, track_w + m.px(16.0), row_h),
-                row: hit_rect(control_x, row_y, control_w, row_h),
-            });
-            separator(pixmap, row_y);
-
-            // 2. Typeface: three names set in their own face, active has `r.`.
-            let row_y = rows_top + row_h;
-            let mid = row_y + row_h / 2.0;
-            self.caps(
-                pixmap,
-                "Typeface",
-                label_s,
-                margin,
-                mid + label_s * 0.36,
-                ink::faint(),
-            );
-            let face_s = m.sp(30.0);
-            let face_base = mid + face_s * 0.34;
-            let cell_w = control_w / 3.0;
-            let faces = [
-                (Typeface::Libron, "Libron", self.fonts.libron.clone()),
-                (Typeface::Serif, "Newsreader", self.fonts.serif.clone()),
-                (Typeface::Sans, "Hanken Grotesk", self.fonts.sans.clone()),
-            ];
-            for (i, (face, name, font)) in faces.into_iter().enumerate() {
-                let active = typo.typeface == face;
-                let tw = measure_text(&font, name, face_s);
-                let center_x = control_x + (i as f32 + 0.5) * cell_w;
-                let text_x = center_x - tw / 2.0;
+                let large_s = m.sp(42.0);
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.serif,
+                    "A",
+                    large_s,
+                    large_x + btn_w / 2.0,
+                    mid + large_s * 0.34,
+                    ink::muted(),
+                );
+                self.register_hit(small_x, row_y, btn_w, row_h, Action::FontSmaller);
+                self.register_hit(large_x, row_y, btn_w, row_h, Action::FontLarger);
+                let value = self.slider_display_value(SliderKind::FontSize);
+                let value_w = m.px(64.0);
+                let vs = m.sp(24.0);
+                let value_str = format!("{}", value.round() as i32);
+                let vw = measure_text(&self.fonts.sans, &value_str, vs);
+                let value_x = large_x - m.px(8.0) - value_w;
                 draw_text(
                     pixmap,
-                    &font,
-                    name,
-                    face_s,
-                    text_x,
-                    face_base,
-                    if active { ink::ink() } else { ink::muted() },
+                    &self.fonts.sans,
+                    &value_str,
+                    vs,
+                    value_x + value_w - vw,
+                    mid + vs * 0.34,
+                    ink::ink(),
                 );
-                if active {
-                    fill_circle(pixmap, center_x, mid + m.px(30.0), m.px(5.0), ink::ink());
-                }
-                let hit_x = control_x + i as f32 * cell_w;
-                let hit_w = if i == 2 {
-                    control_w - 2.0 * cell_w
-                } else {
-                    cell_w
-                };
-                self.register_hit(hit_x, row_y, hit_w, row_h, Action::SetTypeface(face));
-            }
-            separator(pixmap, row_y);
-
-            // 3. Line spacing: four drawn rows of lines, closer to wider.
-            let row_y = rows_top + row_h * 2.0;
-            let mid = row_y + row_h / 2.0;
-            self.caps(
-                pixmap,
-                "Line spacing",
-                label_s,
-                margin,
-                mid + label_s * 0.36,
-                ink::faint(),
-            );
-            let cell_w = control_w / 4.0;
-            for i in 0..4usize {
-                let cx = control_x + (i as f32 + 0.5) * cell_w;
-                let active = typo.line_height_stop_index() == Some(i);
-                let color = if active { ink::ink() } else { ink::faint() };
-                draw_spacing_icon(pixmap, m, cx, mid - m.px(2.0), i as f32 / 3.0, color);
-                if active {
-                    fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
-                }
-                self.register_hit(
-                    control_x + i as f32 * cell_w,
-                    row_y,
-                    cell_w,
-                    row_h,
-                    Action::SetLineHeightStop(i),
-                );
-            }
-            separator(pixmap, row_y);
-
-            // 4. Margins: four page outlines with narrower text blocks.
-            let row_y = rows_top + row_h * 3.0;
-            let mid = row_y + row_h / 2.0;
-            self.caps(
-                pixmap,
-                "Margins",
-                label_s,
-                margin,
-                mid + label_s * 0.36,
-                ink::faint(),
-            );
-            let cell_w = control_w / 4.0;
-            for i in 0..4usize {
-                let cx = control_x + (i as f32 + 0.5) * cell_w;
-                let active = typo.margin_stop_index() == Some(i);
-                let color = if active { ink::ink() } else { ink::faint() };
-                draw_margin_icon(pixmap, m, cx, mid - m.px(2.0), i, color);
-                if active {
-                    fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
-                }
-                self.register_hit(
-                    control_x + i as f32 * cell_w,
-                    row_y,
-                    cell_w,
-                    row_h,
-                    Action::SetMarginStop(i),
-                );
-            }
-        } else {
-            let mut row_y = rows_top;
-            let brightness = self.slider_display_value(SliderKind::Brightness);
-            self.draw_display_slider_row(
-                pixmap,
-                m,
-                row_y,
-                row_h,
-                "Brightness",
-                SliderKind::Brightness,
-                brightness,
-                Action::FrontlightDelta(-10),
-                Action::FrontlightDelta(10),
-                margin,
-                control_x,
-                control_w,
-            );
-            if row_count > 1 {
+                let track_x = control_x + btn_w + m.px(16.0);
+                let track_w = (value_x - m.px(16.0) - track_x).max(m.px(80.0));
+                let first = ruelle_core::reader::FONT_SIZE_STOPS[0];
+                let last = *ruelle_core::reader::FONT_SIZE_STOPS
+                    .last()
+                    .unwrap_or(&first);
+                let frac = ((value - first) / (last - first)).clamp(0.0, 1.0);
+                self.slider_track(pixmap, m, track_x, mid, track_w, frac);
+                self.slider_zones.push(SliderZone {
+                    kind: SliderKind::FontSize,
+                    track_x,
+                    track_w,
+                    touch: hit_rect(track_x - m.px(8.0), row_y, track_w + m.px(16.0), row_h),
+                    row: hit_rect(control_x, row_y, control_w, row_h),
+                });
                 separator(pixmap, row_y);
+
+                // 2. Typeface: three names set in their own face, active has `r.`.
+                let row_y = rows_top + row_h;
+                let mid = row_y + row_h / 2.0;
+                self.caps(
+                    pixmap,
+                    "Typeface",
+                    label_s,
+                    margin,
+                    mid + label_s * 0.36,
+                    ink::faint(),
+                );
+                let face_s = m.sp(30.0);
+                let face_base = mid + face_s * 0.34;
+                let cell_w = control_w / 3.0;
+                let faces = [
+                    (Typeface::Libron, "Libron", self.fonts.libron.clone()),
+                    (Typeface::Serif, "Newsreader", self.fonts.serif.clone()),
+                    (Typeface::Sans, "Hanken Grotesk", self.fonts.sans.clone()),
+                ];
+                for (i, (face, name, font)) in faces.into_iter().enumerate() {
+                    let active = typo.typeface == face;
+                    let tw = measure_text(&font, name, face_s);
+                    let center_x = control_x + (i as f32 + 0.5) * cell_w;
+                    let text_x = center_x - tw / 2.0;
+                    draw_text(
+                        pixmap,
+                        &font,
+                        name,
+                        face_s,
+                        text_x,
+                        face_base,
+                        if active { ink::ink() } else { ink::muted() },
+                    );
+                    if active {
+                        fill_circle(pixmap, center_x, mid + m.px(30.0), m.px(5.0), ink::ink());
+                    }
+                    let hit_x = control_x + i as f32 * cell_w;
+                    let hit_w = if i == 2 {
+                        control_w - 2.0 * cell_w
+                    } else {
+                        cell_w
+                    };
+                    self.register_hit(hit_x, row_y, hit_w, row_h, Action::SetTypeface(face));
+                }
+                separator(pixmap, row_y);
+
+                // 3. Line spacing: four drawn rows of lines, closer to wider.
+                let row_y = rows_top + row_h * 2.0;
+                let mid = row_y + row_h / 2.0;
+                self.caps(
+                    pixmap,
+                    "Line spacing",
+                    label_s,
+                    margin,
+                    mid + label_s * 0.36,
+                    ink::faint(),
+                );
+                let cell_w = control_w / 4.0;
+                for i in 0..4usize {
+                    let cx = control_x + (i as f32 + 0.5) * cell_w;
+                    let active = typo.line_height_stop_index() == Some(i);
+                    let color = if active { ink::ink() } else { ink::faint() };
+                    draw_spacing_icon(pixmap, m, cx, mid - m.px(2.0), i as f32 / 3.0, color);
+                    if active {
+                        fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
+                    }
+                    self.register_hit(
+                        control_x + i as f32 * cell_w,
+                        row_y,
+                        cell_w,
+                        row_h,
+                        Action::SetLineHeightStop(i),
+                    );
+                }
             }
-            row_y += row_h;
-            if self.has_warmth {
-                let warmth = self.slider_display_value(SliderKind::Warmth);
+            DisplayTab::Page => {
+                let mut row_y = rows_top;
+                if show_pdf_view_row {
+                    self.draw_display_choice_row(
+                        pixmap,
+                        m,
+                        row_y,
+                        row_h,
+                        "View",
+                        &[
+                            (
+                                "Page",
+                                active_book
+                                    .as_ref()
+                                    .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Page),
+                                Action::SetPdfViewMode(PdfViewMode::Page),
+                            ),
+                            (
+                                "Text",
+                                active_book
+                                    .as_ref()
+                                    .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Text),
+                                Action::SetPdfViewMode(PdfViewMode::Text),
+                            ),
+                        ],
+                        margin,
+                        label_s,
+                        control_x,
+                        control_w,
+                    );
+                    separator(pixmap, row_y);
+                    row_y += row_h;
+                }
+                if pdf_page_only {
+                    if pdf_page_view {
+                        self.draw_display_choice_row(
+                            pixmap,
+                            m,
+                            row_y,
+                            row_h,
+                            "Zoom",
+                            &[
+                                (
+                                    "Fit page",
+                                    active_book
+                                        .as_ref()
+                                        .is_some_and(|b| b.pdf_zoom == PdfZoom::FitPage),
+                                    Action::SetPdfZoom(PdfZoom::FitPage),
+                                ),
+                                (
+                                    "Fit width",
+                                    active_book
+                                        .as_ref()
+                                        .is_some_and(|b| b.pdf_zoom == PdfZoom::FitWidth),
+                                    Action::SetPdfZoom(PdfZoom::FitWidth),
+                                ),
+                            ],
+                            margin,
+                            label_s,
+                            control_x,
+                            control_w,
+                        );
+                        separator(pixmap, row_y);
+                        row_y += row_h;
+                    }
+                    self.draw_page_choice_row(
+                        pixmap, m, row_y, row_h, margin, control_x, control_w,
+                    );
+                } else {
+                    // Margins: four page outlines with narrower text blocks.
+                    let mid = row_y + row_h / 2.0;
+                    self.caps(
+                        pixmap,
+                        "Margins",
+                        label_s,
+                        margin,
+                        mid + label_s * 0.36,
+                        ink::faint(),
+                    );
+                    let cell_w = control_w / 4.0;
+                    for i in 0..4usize {
+                        let cx = control_x + (i as f32 + 0.5) * cell_w;
+                        let active = typo.margin_stop_index() == Some(i);
+                        let color = if active { ink::ink() } else { ink::faint() };
+                        draw_margin_icon(pixmap, m, cx, mid - m.px(2.0), i, color);
+                        if active {
+                            fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
+                        }
+                        self.register_hit(
+                            control_x + i as f32 * cell_w,
+                            row_y,
+                            cell_w,
+                            row_h,
+                            Action::SetMarginStop(i),
+                        );
+                    }
+                    separator(pixmap, row_y);
+                    row_y += row_h;
+
+                    // Theme: Light / Dark page swatches.
+                    self.draw_page_choice_row(
+                        pixmap, m, row_y, row_h, margin, control_x, control_w,
+                    );
+                    separator(pixmap, row_y);
+                    row_y += row_h;
+
+                    // Progress: Off / Book / Chapter.
+                    self.draw_display_choice_row(
+                        pixmap,
+                        m,
+                        row_y,
+                        row_h,
+                        "Progress",
+                        &[
+                            (
+                                "Off",
+                                typo.footer_progress == FooterProgress::Off,
+                                Action::SetFooterProgress(FooterProgress::Off),
+                            ),
+                            (
+                                "Book",
+                                typo.footer_progress == FooterProgress::Book,
+                                Action::SetFooterProgress(FooterProgress::Book),
+                            ),
+                            (
+                                "Chapter",
+                                typo.footer_progress == FooterProgress::Chapter,
+                                Action::SetFooterProgress(FooterProgress::Chapter),
+                            ),
+                        ],
+                        margin,
+                        label_s,
+                        control_x,
+                        control_w,
+                    );
+                }
+            }
+            DisplayTab::Light => {
+                let mut row_y = rows_top;
+                let brightness = self.slider_display_value(SliderKind::Brightness);
                 self.draw_display_slider_row(
                     pixmap,
                     m,
                     row_y,
                     row_h,
-                    "Warmth",
-                    SliderKind::Warmth,
-                    warmth,
-                    Action::WarmthDelta(-10),
-                    Action::WarmthDelta(10),
+                    "Brightness",
+                    SliderKind::Brightness,
+                    brightness,
+                    Action::FrontlightDelta(-10),
+                    Action::FrontlightDelta(10),
                     margin,
                     control_x,
                     control_w,
                 );
-                if row_count > 2 {
+                if self.has_warmth {
                     separator(pixmap, row_y);
+                    row_y += row_h;
+                    let warmth = self.slider_display_value(SliderKind::Warmth);
+                    self.draw_display_slider_row(
+                        pixmap,
+                        m,
+                        row_y,
+                        row_h,
+                        "Warmth",
+                        SliderKind::Warmth,
+                        warmth,
+                        Action::WarmthDelta(-10),
+                        Action::WarmthDelta(10),
+                        margin,
+                        control_x,
+                        control_w,
+                    );
                 }
-                row_y += row_h;
-            }
-            self.draw_page_choice_row(pixmap, m, row_y, row_h, margin, control_x, control_w);
-            if show_view_on_light {
-                separator(pixmap, row_y);
-                row_y += row_h;
-                self.draw_display_choice_row(
-                    pixmap,
-                    m,
-                    row_y,
-                    row_h,
-                    "View",
-                    &[
-                        (
-                            "Page",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Page),
-                            Action::SetPdfViewMode(PdfViewMode::Page),
-                        ),
-                        (
-                            "Text",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Text),
-                            Action::SetPdfViewMode(PdfViewMode::Text),
-                        ),
-                    ],
-                    margin,
-                    label_s,
-                    control_x,
-                    control_w,
-                );
             }
         }
     }
 
-    /// Page palette row with Light and Dark page swatches, shared by the
-    /// reader's Display sheet and the Settings Display tab.
+    /// Theme palette row with Light and Dark page swatches, shared by the
+    /// reader's Display sheet (Page tab) and the Settings Display tab.
     #[allow(clippy::too_many_arguments)]
     fn draw_page_choice_row(
         &mut self,
@@ -4410,7 +4558,7 @@ impl Shell {
         let mid = row_y + row_h / 2.0;
         self.caps(
             pixmap,
-            "Page",
+            "Theme",
             label_s,
             margin,
             mid + label_s * 0.36,
@@ -4718,6 +4866,27 @@ impl Shell {
             Action::StartWordSelection,
         );
 
+        // Quiet single-word dictionary lookup. Never shown for a multi-word
+        // paragraph or passage selection.
+        if ruelle_core::dictionary::is_lookup_word(&hl.selected_text) {
+            let def_label = "Define";
+            let def_w = measure_text(&self.fonts.sans_bold, def_label, m.sp(24.0));
+            let def_x = sw_x - m.px(52.0) - def_w;
+            let title_end = margin + self.caps_width("Highlight", m.sp(20.0));
+            if def_x > title_end + m.px(16.0) {
+                self.text_link(pixmap, m, def_label, def_x, sw_base);
+                let def_hit_w = (def_w + m.px(32.0)).max(m.px(TAP_H));
+                let def_hit_x = def_x - (def_hit_w - def_w) / 2.0;
+                self.register_hit(
+                    def_hit_x,
+                    header_top,
+                    def_hit_w,
+                    header_h,
+                    Action::DefineActiveWord,
+                );
+            }
+        }
+
         // Pens.
         let mut y = sy + top_rule + header_h;
         let gap_x = m.px(16.0);
@@ -4866,6 +5035,361 @@ impl Shell {
             bh,
             Action::DeleteActiveHighlight,
         );
+    }
+
+    // =====================================================================
+    // Offline word definition sheet (Issue #175)
+    // =====================================================================
+    pub(crate) fn definition_layout(&self, m: Metrics, w: f32, h: f32) -> DefinitionLayout {
+        use ruelle_core::dictionary::DictionaryLookup;
+        let margin = m.margin(w);
+        let body_w = (w - margin * 2.0).max(m.px(80.0));
+        let mut lines: Vec<DefinitionLine> = Vec::new();
+
+        match &self.state.definition_lookup {
+            Some(DictionaryLookup::Found(entry)) if !entry.senses.is_empty() => {
+                let def_size = m.sp(30.0);
+                let pos_size = m.sp(17.0);
+                let total = entry.senses.len();
+                let sense_indent = if total > 1 { m.px(42.0) } else { 0.0 };
+                let mut previous_pos: Option<String> = None;
+                for (index, sense) in entry.senses.iter().enumerate() {
+                    let pos_key = sense.pos.trim().to_lowercase();
+                    if previous_pos.as_deref() != Some(pos_key.as_str()) {
+                        let label = if sense.pos.trim().is_empty() {
+                            "UNKNOWN".to_string()
+                        } else {
+                            sense.pos.trim().to_uppercase()
+                        };
+                        lines.push(DefinitionLine {
+                            style: DefinitionLineStyle::Pos,
+                            text: label,
+                            prefix: String::new(),
+                            indent: 0.0,
+                            size: pos_size,
+                            line_h: pos_size * 1.5,
+                            gap_before: if lines.is_empty() { 0.0 } else { m.px(16.0) },
+                        });
+                        previous_pos = Some(pos_key);
+                    }
+                    let prefix = if total > 1 {
+                        format!("{}.", index + 1)
+                    } else {
+                        String::new()
+                    };
+                    let wrap_w = (body_w - sense_indent).max(m.px(80.0));
+                    let wrapped = wrap_text(&self.fonts.serif, &sense.definition, def_size, wrap_w);
+                    let wrapped = if wrapped.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        wrapped
+                    };
+                    for (line_index, text) in wrapped.into_iter().enumerate() {
+                        lines.push(DefinitionLine {
+                            style: DefinitionLineStyle::Sense,
+                            text,
+                            prefix: if line_index == 0 {
+                                prefix.clone()
+                            } else {
+                                String::new()
+                            },
+                            indent: sense_indent,
+                            size: def_size,
+                            line_h: def_size * 1.36,
+                            gap_before: if line_index == 0 { m.px(10.0) } else { 0.0 },
+                        });
+                    }
+                }
+            }
+            Some(DictionaryLookup::NotFound { queried, .. }) => {
+                let queried = queried.trim();
+                let message = if queried.is_empty() {
+                    "No definition found.".to_string()
+                } else {
+                    format!("No definition found for \"{queried}\".")
+                };
+                push_definition_message_lines(
+                    &self.fonts.serif_italic,
+                    m,
+                    &message,
+                    body_w,
+                    &mut lines,
+                );
+            }
+            _ => {
+                let message = "No offline English dictionary is installed. Add /mnt/onboard/dictionaries/en.dict.sqlite over USB.";
+                push_definition_message_lines(
+                    &self.fonts.serif_italic,
+                    m,
+                    message,
+                    body_w,
+                    &mut lines,
+                );
+            }
+        }
+
+        if lines.is_empty() {
+            lines.push(DefinitionLine {
+                style: DefinitionLineStyle::Message,
+                text: "No definition found.".to_string(),
+                prefix: String::new(),
+                indent: 0.0,
+                size: m.sp(28.0),
+                line_h: m.sp(28.0) * 1.42,
+                gap_before: 0.0,
+            });
+        }
+
+        let total_content: f32 = lines.iter().map(|l| l.gap_before + l.line_h).sum();
+        let top_rule = m.px(10.0);
+        let header_h = m.px(TAP_H);
+        let body_offset = top_rule + header_h + m.px(10.0);
+        let bottom_pad = m.px(18.0);
+        let pager_h = m.px(TAP_H);
+        let max_sheet_h = (h * 0.46).max(m.px(320.0)).min(h);
+
+        let (sheet_h, has_pager, body_h, pager_offset) =
+            if body_offset + total_content + bottom_pad <= max_sheet_h {
+                let sh = (body_offset + total_content + bottom_pad).min(max_sheet_h);
+                (sh, false, total_content, 0.0)
+            } else {
+                let body_h = (max_sheet_h - body_offset - pager_h - bottom_pad).max(m.px(80.0));
+                (
+                    max_sheet_h,
+                    true,
+                    body_h,
+                    max_sheet_h - bottom_pad - pager_h,
+                )
+            };
+
+        let mut pages: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        let mut used = 0.0f32;
+        for (index, line) in lines.iter().enumerate() {
+            let need = if index == start {
+                line.line_h
+            } else {
+                line.gap_before + line.line_h
+            };
+            if index > start && used + need > body_h + 0.01 {
+                pages.push((start, index));
+                start = index;
+                used = line.line_h;
+            } else {
+                used += need;
+            }
+        }
+        if start < lines.len() {
+            pages.push((start, lines.len()));
+        }
+        if pages.is_empty() {
+            pages.push((0, lines.len()));
+        }
+        let has_pager = has_pager && pages.len() > 1;
+
+        DefinitionLayout {
+            lines,
+            pages,
+            sheet_h,
+            body_offset,
+            pager_offset,
+            has_pager,
+        }
+    }
+
+    fn draw_definition_sheet(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        layout: &DefinitionLayout,
+    ) {
+        use ruelle_core::dictionary::DictionaryLookup;
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let sy = h - layout.sheet_h;
+        let top_rule = m.px(10.0);
+        let header_h = m.px(TAP_H);
+
+        fill_rect(pixmap, 0.0, sy, w, layout.sheet_h, ink::paper());
+        draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+        draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+
+        // Header: headword (and quiet inflected form) on the left; Highlight
+        // (only when this word is not already saved) and Done on the right.
+        let header_top = sy + top_rule;
+        let header_mid = header_top + header_h / 2.0;
+        let link_size = m.sp(24.0);
+        let link_base = header_mid + link_size * 0.36;
+        let right_edge = w - margin;
+
+        let done_label = "Done";
+        let done_w = measure_text(&self.fonts.sans_bold, done_label, link_size);
+        let done_hit_w = (done_w + m.px(32.0)).max(m.px(TAP_H));
+        let done_hit_x = right_edge - done_hit_w;
+        self.text_link(pixmap, m, done_label, right_edge - done_w, link_base);
+        self.register_hit(
+            done_hit_x,
+            header_top,
+            done_hit_w,
+            header_h,
+            Action::CloseDefinition,
+        );
+
+        let target = self.state.definition_target.clone();
+        let show_highlight = target
+            .as_ref()
+            .is_some_and(|t| !self.word_target_is_highlighted(t));
+        let mut title_right = done_hit_x - m.px(16.0);
+        if show_highlight {
+            let label = "Highlight";
+            let label_w = measure_text(&self.fonts.sans_bold, label, link_size);
+            let hit_w = (label_w + m.px(32.0)).max(m.px(TAP_H));
+            let hit_right = done_hit_x - m.px(8.0);
+            let hit_x = hit_right - hit_w;
+            self.text_link(pixmap, m, label, hit_right - m.px(8.0) - label_w, link_base);
+            self.register_hit(
+                hit_x,
+                header_top,
+                hit_w,
+                header_h,
+                Action::HighlightDefinitionWord,
+            );
+            title_right = hit_x - m.px(16.0);
+        }
+
+        let (headword, inflected_from) = match &self.state.definition_lookup {
+            Some(DictionaryLookup::Found(entry)) => {
+                (entry.headword.clone(), entry.inflected_from.clone())
+            }
+            Some(DictionaryLookup::NotFound {
+                queried,
+                normalized,
+            }) => {
+                let queried = queried.trim();
+                (
+                    if queried.is_empty() {
+                        normalized.clone()
+                    } else {
+                        queried.to_string()
+                    },
+                    None,
+                )
+            }
+            _ => (self.state.definition_word.trim().to_string(), None),
+        };
+        let head_size = m.sp(36.0);
+        let head_base = header_mid + head_size * 0.34;
+        let avail_w = (title_right - margin).max(m.px(80.0));
+        let extra = inflected_from
+            .as_ref()
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| format!("· {f}"));
+        let extra_size = m.sp(26.0);
+        let extra_reserve = extra
+            .as_ref()
+            .map(|e| measure_text(&self.fonts.serif_italic, e, extra_size) + m.px(14.0))
+            .unwrap_or(0.0);
+        let head_max = (avail_w - extra_reserve).max(m.px(60.0));
+        let fitted_head = truncate_to_width(&self.fonts.display, &headword, head_size, head_max);
+        let head_w = measure_text(&self.fonts.display, &fitted_head, head_size);
+        draw_text(
+            pixmap,
+            &self.fonts.display,
+            &fitted_head,
+            head_size,
+            margin,
+            head_base,
+            ink::ink(),
+        );
+        if let Some(extra) = extra {
+            let ex = margin + head_w + m.px(14.0);
+            let remaining = (title_right - ex).max(0.0);
+            if remaining > m.px(24.0) {
+                let fitted_extra =
+                    truncate_to_width(&self.fonts.serif_italic, &extra, extra_size, remaining);
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    &fitted_extra,
+                    extra_size,
+                    ex,
+                    header_mid + extra_size * 0.34,
+                    ink::muted(),
+                );
+            }
+        }
+
+        // Body page.
+        let page = self
+            .state
+            .definition_page
+            .min(layout.pages.len().saturating_sub(1));
+        let (start, end) = layout.pages.get(page).copied().unwrap_or((0, 0));
+        let mut y = sy + layout.body_offset;
+        for line in &layout.lines[start..end] {
+            let top = y + line.gap_before;
+            let baseline = top + line.size * 1.02;
+            match line.style {
+                DefinitionLineStyle::Pos => {
+                    let _ = self.caps(
+                        pixmap,
+                        &line.text,
+                        line.size,
+                        margin,
+                        baseline - line.size * 0.04,
+                        ink::muted(),
+                    );
+                }
+                DefinitionLineStyle::Sense => {
+                    if !line.prefix.is_empty() {
+                        let prefix_size = m.sp(21.0);
+                        draw_text(
+                            pixmap,
+                            &self.fonts.sans_bold,
+                            &line.prefix,
+                            prefix_size,
+                            margin,
+                            baseline,
+                            ink::muted(),
+                        );
+                    }
+                    draw_text(
+                        pixmap,
+                        &self.fonts.serif,
+                        &line.text,
+                        line.size,
+                        margin + line.indent,
+                        baseline,
+                        ink::ink(),
+                    );
+                }
+                DefinitionLineStyle::Message => {
+                    draw_text(
+                        pixmap,
+                        &self.fonts.serif_italic,
+                        &line.text,
+                        line.size,
+                        margin,
+                        baseline,
+                        ink::muted(),
+                    );
+                }
+            }
+            y = top + line.line_h;
+        }
+
+        if layout.has_pager {
+            self.pager(
+                pixmap,
+                m,
+                sy + layout.pager_offset,
+                page,
+                layout.pages.len(),
+                Action::DefinitionPrevPage,
+                Action::DefinitionNextPage,
+            );
+        }
     }
 
     // =====================================================================
@@ -5854,7 +6378,7 @@ impl Shell {
 
         match self.state.settings_tab {
             SettingsTab::Display => {
-                let total = if self.has_warmth { 5 } else { 4 };
+                let total = if self.has_warmth { 6 } else { 5 };
                 let mut idx = 0usize;
                 let mut row_y = rows_top;
                 let brightness = self.slider_display_value(SliderKind::Brightness);
@@ -5902,6 +6426,35 @@ impl Shell {
                 self.draw_page_choice_row(pixmap, m, row_y, row_h, margin, control_x, control_w);
                 // Tapping the row label keeps the old row-wide toggle reachable.
                 self.register_hit(margin, row_y, label_col, row_h, Action::ToggleNightMode);
+                if idx + 1 < total {
+                    sep(pixmap, row_y);
+                }
+                idx += 1;
+                row_y += row_h;
+                let footer_progress = self.state.typography.footer_progress;
+                let progress_options = [
+                    (FooterProgress::Off, "Off"),
+                    (FooterProgress::Book, "Book"),
+                    (FooterProgress::Chapter, "Chapter"),
+                ]
+                .map(|(mode, label)| {
+                    (
+                        label,
+                        footer_progress == mode,
+                        Some(Action::SetFooterProgress(mode)),
+                    )
+                });
+                self.draw_text_choice_row(
+                    pixmap,
+                    m,
+                    row_y,
+                    row_h,
+                    margin,
+                    "Progress",
+                    control_x,
+                    control_w,
+                    &progress_options,
+                );
                 if idx + 1 < total {
                     sep(pixmap, row_y);
                 }
@@ -6115,11 +6668,31 @@ impl Shell {
             }
             SettingsTab::Books => {
                 let mut row_y = rows_top;
-                let total = 3;
+                let total = 4;
                 self.draw_storage_summary_row(
                     pixmap, m, row_y, row_h, margin, control_x, control_w,
                 );
                 if 1 < total {
+                    sep(pixmap, row_y);
+                }
+                row_y += row_h;
+
+                let dictionary_status = if self.state.dictionary.english_info().is_some() {
+                    "English"
+                } else {
+                    "None"
+                };
+                self.draw_dictionary_status_row(
+                    pixmap,
+                    m,
+                    row_y,
+                    row_h,
+                    margin,
+                    control_x,
+                    control_w,
+                    dictionary_status,
+                );
+                if 2 < total {
                     sep(pixmap, row_y);
                 }
                 row_y += row_h;
@@ -6139,7 +6712,7 @@ impl Shell {
                 self.draw_text_choice_row(
                     pixmap, m, row_y, row_h, margin, "Download", control_x, control_w, &options,
                 );
-                if 2 < total {
+                if 3 < total {
                     sep(pixmap, row_y);
                 }
                 row_y += row_h;
@@ -6590,6 +7163,43 @@ impl Shell {
             );
         }
         self.register_hit(control_x, row_y, control_w, row_h, Action::OpenStorage);
+    }
+
+    /// Quiet read-only row in Settings -> Books (Storage & USB): names the
+    /// installed offline dictionary language, or `None`. Never touches Wi-Fi.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dictionary_status_row(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        row_y: f32,
+        row_h: f32,
+        margin: f32,
+        control_x: f32,
+        control_w: f32,
+        value: &str,
+    ) {
+        let label_s = m.sp(18.0);
+        let mid = row_y + row_h / 2.0;
+        self.caps(
+            pixmap,
+            "Dictionary",
+            label_s,
+            margin,
+            mid + label_s * 0.36,
+            ink::faint(),
+        );
+        let size = m.sp(28.0);
+        self.text_fit(
+            pixmap,
+            &self.fonts.serif,
+            value,
+            size,
+            control_x,
+            mid + size * 0.34,
+            control_w,
+            ink::muted(),
+        );
     }
 
     // =====================================================================
@@ -8014,28 +8624,47 @@ fn draw_page_swatch(pixmap: &mut Pixmap, m: Metrics, x: f32, y: f32, size: f32, 
     }
 }
 
-/// The reserved one-line reader strip at the bottom of every page (remote
-/// progress notice or jump-back chip). Reserving it in the page frame keeps
-/// pagination, positions and page numbers identical whether a strip is shown
-/// or not, and no text line is ever covered or cut.
+/// Transient reader notice strip at the bottom of the page (remote progress
+/// notice or jump-back chip). It is `TAP_H` tall so every notice control keeps
+/// a comfortable touch target. Pagination does not depend on it: when a notice
+/// appears, the strip clears overlapping text lines to paper instead of
+/// shifting the page.
 pub(crate) fn reader_banner_strip(m: Metrics, screen_h: f32) -> (f32, f32) {
     let height = m.px(TAP_H);
     (screen_h - height, height)
 }
 
+/// Compact bottom progress strip reserved when a reading footer is shown:
+/// a fine rule and a small readout, much shorter than the `TAP_H` notice
+/// strip so the page keeps nearly all its text space.
+pub(crate) fn reader_progress_strip(m: Metrics, screen_h: f32) -> (f32, f32) {
+    let height = m.px(56.0);
+    (screen_h - height, height)
+}
+
 /// Body text frame of the reader page; shared with the paginator so a page
-/// never holds more lines than the reader draws. Reading is full-screen, with
-/// only narrow paper margins above the text and the reserved strip below it.
+/// never holds more lines than the reader draws. With `FooterProgress::Off`
+/// reading is full-screen with balanced narrow paper margins above the first
+/// line and below the last line's descender. `Book` and `Chapter` share the
+/// exact same compact progress-strip frame, so switching between them never
+/// reflows text.
 pub(crate) fn reader_page_frame(
     m: Metrics,
     screen_h: f32,
     font_px: f32,
+    footer_progress: FooterProgress,
 ) -> ruelle_core::reader::PageFrame {
-    let (strip_top, _) = reader_banner_strip(m, screen_h);
+    let last_baseline = if footer_progress.is_visible() {
+        let (strip_top, _) = reader_progress_strip(m, screen_h);
+        strip_top - font_px * 0.32 - m.px(10.0)
+    } else {
+        screen_h - m.px(36.0) - font_px * 0.32
+    };
     ruelle_core::reader::PageFrame {
         first_baseline: m.px(36.0) + font_px,
-        // Line boxes reach 0.32 em below the baseline (see line bands).
-        last_baseline: strip_top - font_px * 0.32 - m.px(6.0),
+        // Line boxes reach 0.32 em below the baseline (see line bands), so
+        // the bottom paper clearance matches the 36 px top clearance.
+        last_baseline,
         paragraph_gap: font_px * 0.52,
     }
 }
@@ -8067,15 +8696,99 @@ fn erase_lines_overlapping(
 
 #[cfg(test)]
 mod tests {
-    use super::{display_note, notes_content_hash, passage_height_for, roman};
+    use super::{
+        display_note, erase_lines_overlapping, notes_content_hash, passage_height_for,
+        reader_banner_strip, reader_page_frame, reader_progress_strip, roman,
+    };
+    use crate::draw::{fill_rect, ink};
     use crate::{FontPack, Metrics};
+    use ruelle_core::reader::FooterProgress;
     use ruelle_core::AppState;
+    use tiny_skia::Pixmap;
 
     #[test]
     fn roman_numerals_for_contents() {
         assert_eq!(roman(1), "i.");
         assert_eq!(roman(4), "iv.");
         assert_eq!(roman(14), "xiv.");
+    }
+
+    #[test]
+    fn reader_page_frame_balances_margins_and_fits_more_lines() {
+        for (dpi, screen_h) in [(300u16, 1448.0f32), (227, 1872.0)] {
+            let m = Metrics::for_dpi(dpi);
+            let (strip_top, strip_h) = reader_banner_strip(m, screen_h);
+            assert!((strip_h - m.px(crate::ui::TAP_H)).abs() < 0.01);
+            for base_font in [36.0f32, 48.0, 84.0] {
+                let font = base_font * dpi as f32 / 300.0;
+                let frame = reader_page_frame(m, screen_h, font, FooterProgress::Off);
+                let expected_first = m.px(36.0) + font;
+                let expected_last = screen_h - m.px(36.0) - font * 0.32;
+                assert!((frame.first_baseline - expected_first).abs() < 0.01);
+                assert!((frame.last_baseline - expected_last).abs() < 0.01);
+                let top_clearance = frame.first_baseline - font;
+                let bottom_clearance = screen_h - (frame.last_baseline + font * 0.32);
+                assert!((top_clearance - m.px(36.0)).abs() < 0.01);
+                assert!((bottom_clearance - top_clearance).abs() < 0.01);
+                assert!(
+                    frame.last_baseline + font * 0.32 > strip_top,
+                    "dpi={dpi} font={font}: bottom strip is still reserved"
+                );
+                let line_h = font * 1.48;
+                let old_last = strip_top - font * 0.32 - m.px(6.0);
+                let old_lines = ((old_last - frame.first_baseline) / line_h).floor() as usize + 1;
+                let new_lines =
+                    ((frame.last_baseline - frame.first_baseline) / line_h).floor() as usize + 1;
+                assert!(
+                    new_lines > old_lines,
+                    "dpi={dpi} font={font}: {new_lines} lines vs old {old_lines}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reader_page_frame_reserves_compact_strip_for_book_and_chapter_only() {
+        for (dpi, screen_h) in [(300u16, 1448.0f32), (227, 1872.0)] {
+            let m = Metrics::for_dpi(dpi);
+            let (strip_top, strip_h) = reader_progress_strip(m, screen_h);
+            assert!((strip_h - m.px(56.0)).abs() < 0.01);
+            assert!(strip_h < m.px(crate::ui::TAP_H));
+            assert!((strip_top - (screen_h - strip_h)).abs() < 0.01);
+            for base_font in [36.0f32, 48.0, 84.0] {
+                let font = base_font * dpi as f32 / 300.0;
+                let off = reader_page_frame(m, screen_h, font, FooterProgress::Off);
+                let book = reader_page_frame(m, screen_h, font, FooterProgress::Book);
+                let chapter = reader_page_frame(m, screen_h, font, FooterProgress::Chapter);
+                assert_eq!(book, chapter, "Book and Chapter share one frame");
+                assert!(book.last_baseline < off.last_baseline);
+                assert_eq!(book.first_baseline, off.first_baseline);
+                let expected = strip_top - font * 0.32 - m.px(10.0);
+                assert!((book.last_baseline - expected).abs() < 0.01);
+                assert!(book.last_baseline + font * 0.32 <= strip_top - m.px(10.0) + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn erase_lines_overlapping_clears_the_whole_line_above_the_strip() {
+        let mut pixmap = Pixmap::new(200, 200).unwrap();
+        pixmap.fill(ink::paper());
+        fill_rect(&mut pixmap, 10.0, 40.0, 180.0, 30.0, ink::ink());
+        fill_rect(&mut pixmap, 10.0, 95.0, 180.0, 20.0, ink::ink());
+        let paper = pixmap.pixel(0, 0).unwrap();
+        let ink_colour = pixmap.pixel(20, 50).unwrap();
+        erase_lines_overlapping(
+            &mut pixmap,
+            &[(40.0, 70.0), (90.0, 110.0)],
+            100.0,
+            200.0,
+            0.0,
+            200.0,
+        );
+        assert_eq!(pixmap.pixel(20, 50), Some(ink_colour));
+        assert_eq!(pixmap.pixel(20, 95), Some(paper));
+        assert_eq!(pixmap.pixel(20, 105), Some(paper));
     }
 
     #[test]

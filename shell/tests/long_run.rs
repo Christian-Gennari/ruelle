@@ -376,6 +376,7 @@ fn book_cycle(shell: &mut Shell, display: &mut SoakDisplay, topic_id: &str, cycl
             shell.apply_action(Action::ToggleHighlightsPanel, display);
             shell.apply_action(Action::ToggleTypography, display);
             shell.apply_action(Action::SetDisplayTab(DisplayTab::Text), display);
+            shell.apply_action(Action::SetDisplayTab(DisplayTab::Page), display);
             shell.apply_action(Action::SetDisplayTab(DisplayTab::Light), display);
             shell.apply_action(Action::ToggleTypography, display);
             shell.apply_action(Action::CloseReaderOverlay, display);

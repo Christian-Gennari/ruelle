@@ -510,6 +510,10 @@ enum Scenario {
     AnnotationManyTopics,
     AnnotationEmptyNote,
     AnnotationExtreme,
+    DefinitionFound,
+    DefinitionNotFound,
+    DefinitionNoDictionary,
+    DefinitionManySenses,
     TopicPicker,
     TopicPickerCreate,
     NoteComposer,
@@ -517,10 +521,12 @@ enum Scenario {
     NoteComposerAuto,
     NoteAccent,
     DisplayText,
+    DisplayPage,
     DisplayLight,
     DisplayNoWarmth,
     PdfPageText,
     PdfPageLight,
+    PdfTextPage,
     PdfTextLight,
     ErrorPage,
     ErrorPageLong,
@@ -604,6 +610,10 @@ impl Scenario {
             Self::AnnotationManyTopics => "annotation-many-topics",
             Self::AnnotationEmptyNote => "annotation-empty-note",
             Self::AnnotationExtreme => "annotation-extreme",
+            Self::DefinitionFound => "definition-found",
+            Self::DefinitionNotFound => "definition-not-found",
+            Self::DefinitionNoDictionary => "definition-no-dictionary",
+            Self::DefinitionManySenses => "definition-many-senses",
             Self::TopicPicker => "topic-picker",
             Self::TopicPickerCreate => "topic-picker-create",
             Self::NoteComposer => "note-composer",
@@ -611,10 +621,12 @@ impl Scenario {
             Self::NoteComposerAuto => "note-composer-autocomplete",
             Self::NoteAccent => "note-composer-accents",
             Self::DisplayText => "display-text",
+            Self::DisplayPage => "display-page",
             Self::DisplayLight => "display-light",
             Self::DisplayNoWarmth => "display-no-warmth",
-            Self::PdfPageText => "pdf-page-display-text",
+            Self::PdfPageText => "pdf-page-display-page",
             Self::PdfPageLight => "pdf-page-display-light",
+            Self::PdfTextPage => "pdf-text-display-page",
             Self::PdfTextLight => "pdf-text-display-light",
             Self::ErrorPage => "error-page",
             Self::ErrorPageLong => "error-page-long",
@@ -698,6 +710,10 @@ const ALL_SCENARIOS: &[Scenario] = &[
     Scenario::AnnotationManyTopics,
     Scenario::AnnotationEmptyNote,
     Scenario::AnnotationExtreme,
+    Scenario::DefinitionFound,
+    Scenario::DefinitionNotFound,
+    Scenario::DefinitionNoDictionary,
+    Scenario::DefinitionManySenses,
     Scenario::TopicPicker,
     Scenario::TopicPickerCreate,
     Scenario::NoteComposer,
@@ -705,10 +721,12 @@ const ALL_SCENARIOS: &[Scenario] = &[
     Scenario::NoteComposerAuto,
     Scenario::NoteAccent,
     Scenario::DisplayText,
+    Scenario::DisplayPage,
     Scenario::DisplayLight,
     Scenario::DisplayNoWarmth,
     Scenario::PdfPageText,
     Scenario::PdfPageLight,
+    Scenario::PdfTextPage,
     Scenario::PdfTextLight,
     Scenario::ErrorPage,
     Scenario::ErrorPageLong,
@@ -1090,6 +1108,75 @@ fn build_scenario(
             state.active_highlight_index = Some(0);
             state.annotation_sheet_open = true;
         }
+        Scenario::DefinitionFound
+        | Scenario::DefinitionNotFound
+        | Scenario::DefinitionNoDictionary
+        | Scenario::DefinitionManySenses => {
+            open_reader(&mut state, 0);
+            state.definition_sheet_open = true;
+            state.annotation_sheet_open = false;
+            state.definition_word = "retreats".into();
+            state.definition_target = Some(ruelle_core::DefinitionTarget {
+                book_id: "b-meditations".into(),
+                chapter_index: 0,
+                paragraph_index: 0,
+                start_char: Some(9),
+                end_char: Some(17),
+                raw_word: "retreats".into(),
+                selected_text: "retreats".into(),
+            });
+            state.definition_lookup = Some(match scenario {
+                Scenario::DefinitionFound => {
+                    ruelle_core::dictionary::DictionaryLookup::Found(
+                        ruelle_core::dictionary::DictionaryEntry {
+                            queried: "retreats".into(),
+                            headword: "retreat".into(),
+                            inflected_from: Some("retreats".into()),
+                            senses: vec![
+                                ruelle_core::dictionary::DictionarySense {
+                                    pos: "noun".into(),
+                                    definition: "An act of moving back or withdrawing, especially to a quiet or sheltered place.".into(),
+                                },
+                                ruelle_core::dictionary::DictionarySense {
+                                    pos: "verb".into(),
+                                    definition: "Withdraw from a difficult or dangerous situation.".into(),
+                                },
+                            ],
+                            source_name: Some("English Dictionary".into()),
+                        },
+                    )
+                }
+                Scenario::DefinitionNotFound => {
+                    ruelle_core::dictionary::DictionaryLookup::NotFound {
+                        queried: "flibbertigibbet".into(),
+                        normalized: "flibbertigibbet".into(),
+                    }
+                }
+                Scenario::DefinitionNoDictionary => {
+                    ruelle_core::dictionary::DictionaryLookup::NoDictionary
+                }
+                Scenario::DefinitionManySenses => {
+                    let senses = (0..24)
+                        .map(|i| ruelle_core::dictionary::DictionarySense {
+                            pos: if i % 2 == 0 { "noun".into() } else { "verb".into() },
+                            definition: format!(
+                                "Sense {i}: a deliberately long offline definition that wraps across several lines of the calm e-ink page and keeps enough text to exercise multi-page definition pagination cleanly."
+                            ),
+                        })
+                        .collect();
+                    ruelle_core::dictionary::DictionaryLookup::Found(
+                        ruelle_core::dictionary::DictionaryEntry {
+                            queried: "retreats".into(),
+                            headword: "retreat".into(),
+                            inflected_from: Some("retreats".into()),
+                            senses,
+                            source_name: Some("English Dictionary".into()),
+                        },
+                    )
+                }
+                _ => unreachable!("definition scenario"),
+            });
+        }
         Scenario::TopicPicker => {
             open_reader(&mut state, 0);
             state.active_highlight_index = Some(0);
@@ -1136,6 +1223,12 @@ fn build_scenario(
             state.typography_sheet_open = true;
             state.display_tab = DisplayTab::Text;
         }
+        Scenario::DisplayPage => {
+            open_reader(&mut state, 0);
+            state.reader_overlay_open = true;
+            state.typography_sheet_open = true;
+            state.display_tab = DisplayTab::Page;
+        }
         Scenario::DisplayLight => {
             open_reader(&mut state, 0);
             state.reader_overlay_open = true;
@@ -1154,7 +1247,7 @@ fn build_scenario(
             open_reader(&mut state, idx);
             state.reader_overlay_open = true;
             state.typography_sheet_open = true;
-            state.display_tab = DisplayTab::Text;
+            state.display_tab = DisplayTab::Page;
         }
         Scenario::PdfPageLight => {
             let idx = add_pdf_book(&mut state, false);
@@ -1162,6 +1255,13 @@ fn build_scenario(
             state.reader_overlay_open = true;
             state.typography_sheet_open = true;
             state.display_tab = DisplayTab::Light;
+        }
+        Scenario::PdfTextPage => {
+            let idx = add_pdf_book(&mut state, true);
+            open_reader(&mut state, idx);
+            state.reader_overlay_open = true;
+            state.typography_sheet_open = true;
+            state.display_tab = DisplayTab::Page;
         }
         Scenario::PdfTextLight => {
             let idx = add_pdf_book(&mut state, true);
@@ -1434,7 +1534,7 @@ fn build_scenario(
     }
 
     let mut shell = Shell::new(state, clone_fonts(fonts));
-    if scenario == Scenario::PdfTextLight {
+    if matches!(scenario, Scenario::PdfTextPage | Scenario::PdfTextLight) {
         // Wait for the background PDF text extraction before the final frame.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !shell
@@ -1521,6 +1621,7 @@ fn is_backdrop(rect: Rect, action: &Action, spec: DisplaySpec) -> bool {
         Action::CloseReaderOverlay
         | Action::CloseStatusMenu
         | Action::CloseAnnotationSheet
+        | Action::CloseDefinition
         | Action::DismissAccents
         | Action::ToggleReaderOverlay
         | Action::PrevPage

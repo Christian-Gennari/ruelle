@@ -11,10 +11,12 @@ use pdf_page::PdfBook;
 pub use pdf_page::{PdfViewMode, PdfZoom};
 
 use chrono::Utc;
+pub use reader::FooterProgress;
 use reader::{
     BookDocument, BookFormat, BookSearchResults, Layout, LineMeasure, PageFrame, Paginator,
     RenderedPage, TypographySettings,
 };
+pub mod dictionary;
 pub mod hyphenation;
 pub mod layout;
 
@@ -105,6 +107,7 @@ struct SearchOutcome {
 pub enum DisplayTab {
     #[default]
     Text,
+    Page,
     Light,
 }
 
@@ -112,12 +115,14 @@ impl DisplayTab {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
+            Self::Page => "page",
             Self::Light => "light",
         }
     }
 
     pub fn from_name(name: &str) -> Self {
         match name {
+            "page" => Self::Page,
             "light" => Self::Light,
             _ => Self::Text,
         }
@@ -811,7 +816,12 @@ impl Book {
     }
 
     /// Returns `(pages_left, chapter_percent)` for the current chapter.
+    /// A single-page chapter (or a book with no rendered pages) reports 0 pages
+    /// left and 100 percent; the last page of any chapter does too.
     pub fn chapter_progress(&self) -> (usize, u8) {
+        if let Some((pages_left, _, pct)) = self.chapter_progress_at(self.current_page) {
+            return (pages_left, pct);
+        }
         let (first, last) = self.current_chapter_bounds();
         let cur = self.current_page.clamp(first, last);
         let pages_left = last.saturating_sub(cur);
@@ -820,6 +830,38 @@ impl Book {
             .checked_div(span)
             .map_or(100, |p| p.min(100) as u8);
         (pages_left, pct)
+    }
+
+    /// Chapter progress for an arbitrary rendered page: `(pages_left,
+    /// chapter_pages, chapter_percent)`. `None` when the page does not exist
+    /// (for example a PDF in Page view before text extraction).
+    pub fn chapter_progress_at(&self, page_index: usize) -> Option<(usize, usize, u8)> {
+        let page = self.pages.get(page_index)?;
+        let (first, last) = self
+            .chapter_page_ranges
+            .get(page.chapter_index)
+            .copied()
+            .or_else(|| {
+                let first = self
+                    .pages
+                    .iter()
+                    .position(|p| p.chapter_index == page.chapter_index)?;
+                let last = self
+                    .pages
+                    .iter()
+                    .rposition(|p| p.chapter_index == page.chapter_index)?;
+                Some((first, last))
+            })?;
+        if first > last || page_index < first || page_index > last {
+            return None;
+        }
+        let chapter_pages = last - first + 1;
+        let pages_left = last - page_index;
+        let span = last - first;
+        let pct = ((page_index - first) * 100)
+            .checked_div(span)
+            .map_or(100, |p| p.min(100) as u8);
+        Some((pages_left, chapter_pages, pct))
     }
 
     /// Full-text in-memory search across the loaded book (#75).
@@ -919,6 +961,11 @@ impl Book {
             prog.page_index
         } else if let Some(i) = self.pages.iter().position(|p| p.locator == prog.locator) {
             i
+        } else if let Some(i) = self.page_for_saved_locator(&prog.locator) {
+            // The page frame changed (for example when the bottom notice
+            // strip was reclaimed for text), so the old page start is now in
+            // the middle of a page. Land on the page holding those words.
+            i
         } else if prog.total_pages == self.total_pages && prog.total_pages > 1 {
             prog.page_index
         } else if let Some(chapter) = reader::cfi_spine_index(&prog.locator).and_then(|spine| {
@@ -946,6 +993,24 @@ impl Book {
         if let Some(p) = self.pages.get(self.current_page) {
             self.chapter_title = p.chapter_title.clone();
         }
+    }
+
+    /// Page holding the first words named by a version-2 page locator
+    /// (`.../1:offset`). The page frame can change between releases, so the
+    /// saved page locator may no longer start a page; the character offset
+    /// still names the same text.
+    fn page_for_saved_locator(&self, locator: &str) -> Option<usize> {
+        let after = locator.split("/1:").nth(1)?;
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let char_offset: usize = digits.parse().ok()?;
+        let spine = reader::cfi_spine_index(locator)?;
+        let chapter = self
+            .document
+            .chapters
+            .iter()
+            .find(|c| c.spine_index == spine)?;
+        let paragraph = reader::cfi_paragraph_index(locator).unwrap_or(0);
+        self.page_for_position(chapter.index, paragraph, char_offset)
     }
 
     /// Restore an old saved position after the page frame changed (the
@@ -1319,6 +1384,19 @@ impl Highlight {
     }
 }
 
+/// Text target remembered by the open Definition sheet so the reader can
+/// still save a highlight after a transient long-press highlight was removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionTarget {
+    pub book_id: String,
+    pub chapter_index: usize,
+    pub paragraph_index: usize,
+    pub start_char: Option<usize>,
+    pub end_char: Option<usize>,
+    pub raw_word: String,
+    pub selected_text: String,
+}
+
 /// `sync_kv` key holding the remembered edition choice per work (JSON map).
 const EDITION_CHOICES_KEY: &str = "edition_choices";
 
@@ -1359,6 +1437,16 @@ pub struct AppState {
     pub typography_sheet_open: bool,
     pub highlights_panel_open: bool,
     pub annotation_sheet_open: bool,
+    /// Highlight freshly auto-created by the current long-press, if any.
+    /// Cleared as soon as the reader modifies it or closes the sheet.
+    pub transient_highlight_id: Option<String>,
+    /// Offline word definition sheet state (zero network I/O).
+    pub dictionary: dictionary::DictionaryStore,
+    pub definition_sheet_open: bool,
+    pub definition_page: usize,
+    pub definition_word: String,
+    pub definition_lookup: Option<dictionary::DictionaryLookup>,
+    pub definition_target: Option<DefinitionTarget>,
     /// Preview page chosen on the reader overlay progress bar before confirming (#73).
     pub scrubber_preview_page: Option<usize>,
     /// True while the "Go to page" number keypad is open inside the reader overlay (#73).
@@ -1473,19 +1561,25 @@ impl AppState {
 
     pub fn from_store(store: RuelleStore, viewport_w: u32, viewport_h: u32) -> store::Result<Self> {
         let typography_raw = store.get_kv("typography")?;
-        let legacy_page_chrome = typography_raw.as_deref().is_some_and(|raw| {
-            serde_json::from_str::<serde_json::Value>(raw)
-                .ok()
-                .and_then(|v| v.get("page_chrome").and_then(|b| b.as_bool()))
-                == Some(true)
-        });
-        let typography = typography_raw
+        let legacy_json = typography_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let legacy_page_chrome = legacy_json
+            .as_ref()
+            .and_then(|v| v.get("page_chrome").and_then(|b| b.as_bool()))
+            == Some(true);
+        // Pre-full-screen settings stored an explicit `page_chrome` switch and
+        // the old footer choice. That chrome is retired; the reintroduced
+        // Progress footer starts Off (pure page) for upgraded positions.
+        let legacy_chrome_settings = legacy_json
+            .as_ref()
+            .is_some_and(|v| v.get("page_chrome").is_some());
+        let mut typography = typography_raw
             .as_deref()
             .and_then(|json| serde_json::from_str::<TypographySettings>(json).ok())
             .unwrap_or_default();
-        if legacy_page_chrome {
-            // Rewrite the saved settings in the new shape so the migration
-            // runs only once.
+        if legacy_chrome_settings {
+            typography.footer_progress = FooterProgress::Off;
             if let Ok(json) = serde_json::to_string(&typography) {
                 let _ = store.set_kv("typography", &json);
             }
@@ -1626,6 +1720,13 @@ impl AppState {
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: false,
+            transient_highlight_id: None,
+            dictionary: dictionary::DictionaryStore::new(),
+            definition_sheet_open: false,
+            definition_page: 0,
+            definition_word: String::new(),
+            definition_lookup: None,
+            definition_target: None,
             scrubber_preview_page: None,
             goto_page_open: false,
             goto_page_draft: String::new(),
@@ -2056,6 +2157,13 @@ impl AppState {
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: true,
+            transient_highlight_id: None,
+            dictionary: dictionary::DictionaryStore::new(),
+            definition_sheet_open: false,
+            definition_page: 0,
+            definition_word: String::new(),
+            definition_lookup: None,
+            definition_target: None,
             scrubber_preview_page: None,
             goto_page_open: false,
             goto_page_draft: String::new(),
@@ -2278,6 +2386,16 @@ impl AppState {
 
     pub fn clear_status(&mut self) {
         self.status_banner = None;
+    }
+
+    /// Close and clear the offline definition sheet without touching reading
+    /// position, pagination, or network state.
+    pub fn clear_definition(&mut self) {
+        self.definition_sheet_open = false;
+        self.definition_page = 0;
+        self.definition_word.clear();
+        self.definition_lookup = None;
+        self.definition_target = None;
     }
 
     pub fn sync_state(&self) -> SyncState {
@@ -4859,6 +4977,17 @@ impl AppState {
         self.persist_typography();
     }
 
+    /// Persist the quiet footer preference without repaginating. `Book` and
+    /// `Chapter` share one page frame; switching between `Off` and a visible
+    /// footer changes the frame, so the shell calls `adjust_typography` for
+    /// that transition to keep the first visible words on screen.
+    pub fn set_footer_progress(&mut self, mode: FooterProgress) {
+        if self.typography.footer_progress != mode {
+            self.typography.footer_progress = mode;
+            self.persist_typography();
+        }
+    }
+
     pub fn toggle_sleep_screen_mode(&mut self) {
         self.sleep_screen_mode = self.sleep_screen_mode.toggle();
         let _ = self
@@ -6929,11 +7058,58 @@ mod tests {
         assert_eq!(state.typography.margin_px, 88);
         assert_eq!(state.typography.full_refresh_interval, 12);
         assert!(state.typography.night_mode);
+        assert_eq!(
+            state.typography.footer_progress,
+            FooterProgress::Off,
+            "old page chrome migrates to the pure-page default"
+        );
         assert!(state.legacy_page_chrome);
         let store = RuelleStore::open(&db).unwrap();
         let saved = store.get_kv("typography").unwrap().unwrap();
         assert!(!saved.contains("page_chrome"));
-        assert!(!saved.contains("footer_progress"));
+        assert!(saved.contains(r#""footer_progress":"off""#), "{saved}");
+    }
+
+    #[test]
+    fn chapter_progress_handles_single_page_chapters_last_pages_and_empty_books() {
+        let page = |i: usize, chapter: usize| RenderedPage {
+            global_page_index: i,
+            chapter_index: chapter,
+            chapter_title: format!("Chapter {chapter}"),
+            locator: format!("epubcfi(/6/{}!/4/2/1:0)", chapter * 2 + 2),
+            paragraphs: Vec::new(),
+        };
+        let mut book = AppState::sample().books[0].clone();
+
+        // Single-page chapter: 0 pages left, 100%.
+        book.pages = Arc::new(vec![page(0, 0), page(1, 1)]);
+        book.chapter_page_ranges = Arc::new(vec![(0, 0), (1, 1)]);
+        book.total_pages = 2;
+        book.current_page = 0;
+        assert_eq!(book.chapter_progress(), (0, 100));
+        assert_eq!(book.chapter_progress_at(1), Some((0, 1, 100)));
+
+        // Three-page chapter: start, middle, and last page.
+        book.pages = Arc::new(vec![page(0, 0), page(1, 0), page(2, 0)]);
+        book.chapter_page_ranges = Arc::new(vec![(0, 2)]);
+        book.total_pages = 3;
+        book.current_page = 0;
+        assert_eq!(book.chapter_progress(), (2, 0));
+        assert_eq!(book.chapter_progress_at(1), Some((1, 3, 50)));
+        book.current_page = 2;
+        assert_eq!(book.chapter_progress(), (0, 100));
+        assert_eq!(book.chapter_progress_at(2), Some((0, 3, 100)));
+        assert_eq!(book.chapter_progress_at(5), None);
+
+        // Empty or unchaptered PDF book (no rendered pages): safe fallback.
+        book.pages = Arc::new(Vec::new());
+        book.chapter_page_ranges = Arc::new(Vec::new());
+        book.total_pages = 0;
+        book.current_page = 0;
+        assert_eq!(book.chapter_progress(), (0, 100));
+        assert_eq!(book.chapter_progress_at(0), None);
+        book.total_pages = 1;
+        assert_eq!(book.chapter_progress(), (0, 100));
     }
 
     struct HalfWidthMeasure;
@@ -7072,6 +7248,63 @@ mod tests {
             shown.map(|p| &p.text)
         );
         let _ = old_first;
+    }
+
+    #[test]
+    fn saved_page_locator_lands_on_the_same_text_after_the_page_frame_changes() {
+        let mut book = AppState::sample().books[0].clone();
+        book.document = Arc::new(BookDocument::from_paragraphs(
+            "T",
+            "A",
+            "One",
+            vec!["a".repeat(400)],
+        ));
+        book.pages = Arc::new(vec![
+            RenderedPage {
+                global_page_index: 0,
+                chapter_index: 0,
+                chapter_title: "One".into(),
+                locator: "epubcfi(/6/2!/4/2/1:0)".into(),
+                paragraphs: vec![crate::reader::PageParagraph {
+                    paragraph_index: 0,
+                    start_char: 0,
+                    text: "a".repeat(200),
+                }],
+            },
+            RenderedPage {
+                global_page_index: 1,
+                chapter_index: 0,
+                chapter_title: "One".into(),
+                locator: "epubcfi(/6/2!/4/2/1:200)".into(),
+                paragraphs: vec![crate::reader::PageParagraph {
+                    paragraph_index: 0,
+                    start_char: 200,
+                    text: "a".repeat(200),
+                }],
+            },
+        ]);
+        book.total_pages = 2;
+        book.current_page = 0;
+        // Saved before the page frame grew: page 1 started at char 150.
+        let saved = StoredProgress {
+            book_id: book.id.clone(),
+            locator: "epubcfi(/6/2!/4/2/1:150)".into(),
+            chapter_index: 0,
+            page_index: 1,
+            total_pages: 3,
+            percent: 50,
+            updated_at: "2026-12-21T10:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+        };
+        book.place_at_saved_progress(Some(&saved));
+        assert_eq!(book.current_page, 0, "char 150 now lives on the first page");
+        assert!(book.pages[0]
+            .paragraphs
+            .iter()
+            .any(|p| { p.start_char <= 150 && 150 < p.start_char + p.text.chars().count() }));
     }
 
     #[test]

@@ -125,6 +125,39 @@ fn next_stop_down(stops: &[f32], value: f32) -> f32 {
         .unwrap_or_else(|| *stops.first().unwrap_or(&value))
 }
 
+/// Quiet bottom progress footer shown during reading. `Book` and `Chapter`
+/// share one compact page frame; `Off` keeps the pure full-screen page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FooterProgress {
+    #[default]
+    Off,
+    Book,
+    Chapter,
+}
+
+impl FooterProgress {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Book => "Book",
+            Self::Chapter => "Chapter",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::Book,
+            Self::Book => Self::Chapter,
+            Self::Chapter => Self::Off,
+        }
+    }
+
+    pub fn is_visible(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TypographySettings {
@@ -135,6 +168,10 @@ pub struct TypographySettings {
     /// Pages between full e-ink flashes. `0` means only on chapter boundaries.
     pub full_refresh_interval: u32,
     pub night_mode: bool,
+    /// Optional quiet progress footer during reading. Missing in saved
+    /// settings from older releases, which defaults to `Off` (pure page).
+    #[serde(default)]
+    pub footer_progress: FooterProgress,
 }
 
 impl Default for TypographySettings {
@@ -147,6 +184,7 @@ impl Default for TypographySettings {
             typeface: Typeface::Libron,
             full_refresh_interval: 6,
             night_mode: false,
+            footer_progress: FooterProgress::Off,
         }
     }
 }
@@ -164,6 +202,7 @@ impl TypographySettings {
             typeface: self.typeface,
             full_refresh_interval: self.full_refresh_interval,
             night_mode: self.night_mode,
+            footer_progress: self.footer_progress,
         }
     }
 
@@ -3679,6 +3718,36 @@ mod tests {
         let pts_212 = at_212.font_size_px * 72.0 / 212.0;
         assert!((pts_300 - pts_212).abs() < 0.05);
         assert_eq!(at_212.margin_px, 45);
+    }
+
+    #[test]
+    fn footer_progress_defaults_to_off_and_round_trips_all_modes() {
+        // Saved typography from #177 and earlier releases has no field.
+        let old: TypographySettings =
+            serde_json::from_str(r#"{"font_size_px":52.0,"line_height":1.6}"#)
+                .expect("old settings load");
+        assert_eq!(old.footer_progress, FooterProgress::Off);
+
+        for (mode, wire) in [
+            (FooterProgress::Off, "off"),
+            (FooterProgress::Book, "book"),
+            (FooterProgress::Chapter, "chapter"),
+        ] {
+            let settings = TypographySettings {
+                footer_progress: mode,
+                ..TypographySettings::default()
+            };
+            let json = serde_json::to_string(&settings).expect("serialize");
+            assert!(json.contains(&format!(r#""footer_progress":"{wire}""#)));
+            let back: TypographySettings = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back.footer_progress, mode);
+            assert_eq!(settings.scaled_for_dpi(227).footer_progress, mode);
+        }
+        assert_eq!(FooterProgress::default(), FooterProgress::Off);
+        assert_eq!(FooterProgress::Off.cycle(), FooterProgress::Book);
+        assert_eq!(FooterProgress::Book.cycle(), FooterProgress::Chapter);
+        assert_eq!(FooterProgress::Chapter.cycle(), FooterProgress::Off);
+        assert_eq!(FooterProgress::Book.label(), "Book");
     }
 }
 

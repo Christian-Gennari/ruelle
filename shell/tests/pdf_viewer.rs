@@ -1,7 +1,7 @@
 use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Document, Object, Stream};
 use ruelle_core::reader::Typeface;
-use ruelle_core::{AppState, PdfViewMode, PdfZoom, Screen};
+use ruelle_core::{AppState, FooterProgress, PdfViewMode, PdfZoom, Screen};
 use ruelle_platform::{
     DeviceProfile, Display, DisplaySpec, HardwareButton, InputEvent, Rect, RefreshMode,
 };
@@ -171,14 +171,14 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
     });
 
     // Centre tap opens the reader menu; Display sheet in Page view hides
-    // typography controls and offers View + Zoom.
+    // typography controls and offers Page (View, Zoom, Theme) + Light.
     let (cx, cy) = shell.hit_center(&Action::ToggleReaderOverlay).unwrap();
     shell.handle_input(InputEvent::TouchUp { x: cx, y: cy }, &mut display);
     assert!(shell.state.reader_overlay_open);
     shell.apply_action(Action::ToggleTypography, &mut display);
     assert!(shell.state.typography_sheet_open);
     shell.apply_action(
-        Action::SetDisplayTab(ruelle_core::DisplayTab::Text),
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Page),
         &mut display,
     );
     assert!(shell.state.books[0].pdf_has_text());
@@ -194,6 +194,8 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
     assert!(shell
         .hit_center(&Action::SetPdfZoom(PdfZoom::FitWidth))
         .is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(false)).is_some());
     assert!(shell.hit_center(&Action::FontLarger).is_none());
     assert!(shell
         .hit_center(&Action::SetTypeface(Typeface::Sans))
@@ -204,8 +206,8 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
         Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
         &mut display,
     );
-    assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
-    assert!(shell.hit_center(&Action::SetNightMode(false)).is_some());
+    assert!(shell.hit_center(&Action::FrontlightDelta(10)).is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(true)).is_none());
 
     // Fit width splits the tall page into overlapping parts; a page turn
     // advances the part before the page.
@@ -227,7 +229,7 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
 }
 
 #[test]
-fn pdf_text_view_keeps_the_banner_strip_and_page_view_stays_clean() {
+fn pdf_text_view_overlays_the_notice_and_page_view_stays_clean() {
     let dir = tempfile::tempdir().unwrap();
     let pdf = dir.path().join("strip.pdf");
     text_pdf(&pdf);
@@ -247,8 +249,13 @@ fn pdf_text_view_keeps_the_banner_strip_and_page_view_stays_clean() {
     assert_eq!(shell.state.books[0].pdf_view_mode, PdfViewMode::Text);
     let (w, h) = (1072u32, 1448u32);
     let strip_top = h - 108;
-    let top = |d: &TestDisplay| d.pixels[..strip_top as usize * w as usize * 4].to_vec();
-    let before = top(&display);
+    let pages_before: Vec<String> = shell.state.books[0]
+        .pages
+        .iter()
+        .map(|p| p.locator.clone())
+        .collect();
+    let total_before = shell.state.books[0].total_pages;
+    let with_notice = display.pixels.clone();
     for action in [Action::JumpToRemoteProgress, Action::DismissRemoteProgress] {
         let rect = shell
             .hit_areas()
@@ -263,12 +270,97 @@ fn pdf_text_view_keeps_the_banner_strip_and_page_view_stays_clean() {
         );
     }
     shell.apply_action(Action::DismissRemoteProgress, &mut display);
-    assert_eq!(before, top(&display), "PDF text pixels stayed put");
+    let without_notice = display.pixels.clone();
+    let mut cleared_rows = 0;
+    for y in 0..strip_top as usize {
+        let row = y * w as usize * 4;
+        let row_end = row + w as usize * 4;
+        if with_notice[row..row_end] != without_notice[row..row_end] {
+            cleared_rows += 1;
+            let paper = &with_notice[row..row + 4];
+            assert!(
+                with_notice[row..row_end]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px.as_slice() == paper),
+                "PDF text line above the strip left a half-cut glyph on row {y}"
+            );
+        }
+    }
+    assert!(
+        cleared_rows > 0,
+        "the notice overlay must clear the overlapping PDF text line"
+    );
+    assert_eq!(
+        shell.state.books[0]
+            .pages
+            .iter()
+            .map(|p| p.locator.clone())
+            .collect::<Vec<_>>(),
+        pages_before,
+        "the notice must not change PDF text pagination"
+    );
+    assert_eq!(shell.state.books[0].total_pages, total_before);
 
     shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Page), &mut display);
     assert!(shell.state.books[0].is_pdf_page_view());
     assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
     assert!(shell.hit_center(&Action::JumpToRemoteProgress).is_none());
+}
+
+#[test]
+fn pdf_text_view_draws_the_optional_progress_footer_without_book_chapter_reflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("progress.pdf");
+    text_pdf(&pdf);
+    let mut state = state_with_pdf(dir.path(), &pdf);
+    state.typography.footer_progress = FooterProgress::Book;
+    let mut shell = Shell::new(state, FontPack::load_default().unwrap());
+    let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Text), &mut display);
+    wait_for(&mut shell, &mut display, |shell, _| {
+        shell.state.books[0].pdf_text_loaded
+    });
+    let spec = display.spec();
+    let pixel_has_ink = |pixels: &[u8]| {
+        // 300 PPI: the compact progress strip is the last 56 px.
+        let strip_top = spec.height as usize - 56;
+        let row_bytes = spec.width as usize * 4;
+        pixels[strip_top * row_bytes..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
+    };
+    assert!(
+        pixel_has_ink(&display.pixels),
+        "PDF Text view draws the Book progress footer"
+    );
+    let book = &shell.state.books[0];
+    let locators: Vec<String> = book.pages.iter().map(|p| p.locator.clone()).collect();
+    let (page, total) = (book.current_page, book.total_pages);
+    display.flushes.clear();
+    shell.apply_action(
+        Action::SetFooterProgress(FooterProgress::Chapter),
+        &mut display,
+    );
+    assert_eq!(display.flushes.last().copied(), Some(RefreshMode::Partial));
+    let book = &shell.state.books[0];
+    assert_eq!(
+        book.pages
+            .iter()
+            .map(|p| p.locator.clone())
+            .collect::<Vec<_>>(),
+        locators
+    );
+    assert_eq!(book.current_page, page);
+    assert_eq!(book.total_pages, total);
+    assert!(
+        pixel_has_ink(&display.pixels),
+        "PDF Text view draws the Chapter progress footer"
+    );
 }
 
 #[test]
@@ -305,14 +397,21 @@ fn switching_pdf_to_text_loads_background_and_keeps_text_controls() {
     assert!(shell.hit_center(&Action::FontLarger).is_some());
     assert!(shell
         .hit_center(&Action::SetPdfViewMode(PdfViewMode::Page))
-        .is_some());
-    // The Light tab also has the View row in Text view.
+        .is_none());
+    // The Page tab holds the View row alongside Margins, Theme, and Progress.
     shell.apply_action(
-        Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Page),
         &mut display,
     );
     assert!(shell
         .hit_center(&Action::SetPdfViewMode(PdfViewMode::Page))
+        .is_some());
+    assert!(shell.hit_center(&Action::SetMarginStop(0)).is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
+    assert!(shell
+        .hit_center(&Action::SetFooterProgress(
+            ruelle_core::FooterProgress::Book
+        ))
         .is_some());
     // Switching back keeps the place and restores page view.
     shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Page), &mut display);

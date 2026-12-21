@@ -12,8 +12,8 @@ pub use draw::{draw_ruelle_mark, FontPack};
 
 use ruelle_core::reader::Typeface;
 use ruelle_core::{
-    AppState, DisplayTab, LibraryFilter, LibrarySort, NotesFilter, PdfViewMode, PdfZoom, Screen,
-    SettingsTab, WifiEditField,
+    AppState, DisplayTab, FooterProgress, LibraryFilter, LibrarySort, NotesFilter, PdfViewMode,
+    PdfZoom, Screen, SettingsTab, WifiEditField,
 };
 use ruelle_platform::{Display, DisplaySpec, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
@@ -86,6 +86,7 @@ pub enum Action {
     SetTypeface(Typeface),
     SetFullRefreshInterval(u32),
     CycleFullRefreshInterval,
+    SetFooterProgress(FooterProgress),
     SetNightMode(bool),
     ToggleNightMode,
     SetDisplayTab(DisplayTab),
@@ -107,6 +108,13 @@ pub enum Action {
     OpenHighlight(usize),
     HighlightParagraph(usize),
     CloseAnnotationSheet,
+    /// Look up the active single-word highlight offline and open the Definition sheet.
+    DefineActiveWord,
+    /// Save the pending word highlight shown in the open Definition sheet.
+    HighlightDefinitionWord,
+    CloseDefinition,
+    DefinitionPrevPage,
+    DefinitionNextPage,
     SelectPen(HighlightColour),
     DeleteActiveHighlight,
     OpenTopicPicker,
@@ -671,7 +679,12 @@ impl Shell {
         self.state
             .adjust_typography_with_page_frame(f, move |typo| {
                 let scaled = typo.scaled_for_dpi(dpi);
-                screens::reader_page_frame(m, spec.height as f32, scaled.font_size_px)
+                screens::reader_page_frame(
+                    m,
+                    spec.height as f32,
+                    scaled.font_size_px,
+                    typo.footer_progress,
+                )
             });
     }
 
@@ -734,6 +747,7 @@ impl Shell {
             m,
             spec.height as f32,
             typo.font_size_px,
+            self.state.typography.footer_progress,
         ));
         self.state.poll_background();
 
@@ -1122,6 +1136,7 @@ impl Shell {
                         sel.focus_end = word.end_char;
                     }
                     let (start_char, end_char) = sel.char_range();
+                    let highlights_before = self.state.highlights.len();
                     self.apply_action(
                         Action::HighlightSpan {
                             chapter_index: sel.chapter_index,
@@ -1131,6 +1146,13 @@ impl Shell {
                         },
                         display,
                     );
+                    if self.state.highlights.len() > highlights_before {
+                        self.state.transient_highlight_id = self
+                            .state
+                            .active_highlight_index
+                            .and_then(|idx| self.state.highlights.get(idx))
+                            .map(|hl| hl.id.clone());
+                    }
                     return true;
                 }
                 // Tap-start -> tap-end word selection mode (#76).
@@ -1209,6 +1231,7 @@ impl Shell {
                             ) {
                                 let start_char = start_word.start_char.min(end_word.start_char);
                                 let end_char = start_word.end_char.max(end_word.end_char);
+                                let highlights_before = self.state.highlights.len();
                                 self.apply_action(
                                     Action::HighlightSpan {
                                         chapter_index: start_word.chapter_index,
@@ -1218,6 +1241,13 @@ impl Shell {
                                     },
                                     display,
                                 );
+                                if self.state.highlights.len() > highlights_before {
+                                    self.state.transient_highlight_id = self
+                                        .state
+                                        .active_highlight_index
+                                        .and_then(|idx| self.state.highlights.get(idx))
+                                        .map(|hl| hl.id.clone());
+                                }
                                 return true;
                             }
                         }
@@ -1262,7 +1292,15 @@ impl Shell {
                             return true;
                         }
                         if let Some(para_idx) = self.paragraph_at(x, y) {
+                            let highlights_before = self.state.highlights.len();
                             self.apply_action(Action::HighlightParagraph(para_idx), display);
+                            if self.state.highlights.len() > highlights_before {
+                                self.state.transient_highlight_id = self
+                                    .state
+                                    .active_highlight_index
+                                    .and_then(|idx| self.state.highlights.get(idx))
+                                    .map(|hl| hl.id.clone());
+                            }
                             return true;
                         }
                     }
@@ -1447,6 +1485,7 @@ impl Shell {
             || self.state.typography_sheet_open
             || self.state.highlights_panel_open
             || self.state.annotation_sheet_open
+            || self.state.definition_sheet_open
             || self.word_select_mode
     }
 
@@ -1454,6 +1493,18 @@ impl Shell {
         self.word_select_mode = false;
         self.word_select_editing_active = false;
         self.active_selection = None;
+        self.state.transient_highlight_id = None;
+        self.state.clear_definition();
+    }
+
+    fn word_target_is_highlighted(&self, target: &ruelle_core::DefinitionTarget) -> bool {
+        self.state.highlights.iter().any(|hl| {
+            hl.book_id == target.book_id
+                && hl.chapter_index == target.chapter_index
+                && hl.paragraph_index == target.paragraph_index
+                && hl.start_char == target.start_char
+                && hl.end_char == target.end_char
+        })
     }
 
     fn swipe_action(&self, swipe_left: bool) -> Option<Action> {
@@ -1935,6 +1986,8 @@ impl Shell {
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
                 self.state.annotation_sheet_open = false;
+                self.state.clear_definition();
+                self.state.transient_highlight_id = None;
                 self.state.scrubber_preview_page = None;
                 self.state.goto_page_open = false;
                 self.state.goto_page_draft.clear();
@@ -2196,6 +2249,26 @@ impl Shell {
                 self.partial_count = 0;
                 self.render_typing(display);
             }
+            Action::SetFooterProgress(mode) => {
+                let current = self.state.typography.footer_progress;
+                if current != mode {
+                    // Book and Chapter share one compact strip frame, so only
+                    // showing/hiding the footer reflows; keep the first visible
+                    // words anchored when it does.
+                    if current.is_visible() != mode.is_visible() {
+                        // Anchor on the words currently at the top of the page
+                        // rather than an older pre-reflow anchor, so toggling
+                        // back also keeps the visible words on screen.
+                        if let Some(book) = self.state.books.get_mut(self.state.active_book_index) {
+                            book.reflow_anchor = None;
+                        }
+                        self.adjust_typography(display, |t| t.footer_progress = mode);
+                    } else {
+                        self.state.set_footer_progress(mode);
+                    }
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
             Action::SetNightMode(dark) => {
                 self.state.set_night_mode(dark);
                 self.render(display, RefreshMode::Full);
@@ -2223,6 +2296,7 @@ impl Shell {
                 if self.state.active_book().is_some_and(|b| b.open_failed) {
                     return;
                 }
+                self.state.transient_highlight_id = None;
                 let Some(book) = self.state.active_book().cloned() else {
                     return;
                 };
@@ -2269,14 +2343,110 @@ impl Shell {
             }
             Action::CloseAnnotationSheet => {
                 self.state.annotation_sheet_open = false;
+                self.state.transient_highlight_id = None;
                 self.render(display, RefreshMode::Partial);
             }
+            Action::DefineActiveWord => {
+                let Some(hl_idx) = self.state.active_highlight_index else {
+                    return;
+                };
+                let Some(hl) = self.state.highlights.get(hl_idx).cloned() else {
+                    return;
+                };
+                let raw_word = hl.selected_text.trim().to_string();
+                if !ruelle_core::dictionary::is_lookup_word(&raw_word) {
+                    return;
+                }
+                let target = ruelle_core::DefinitionTarget {
+                    book_id: hl.book_id.clone(),
+                    chapter_index: hl.chapter_index,
+                    paragraph_index: hl.paragraph_index,
+                    start_char: hl.start_char,
+                    end_char: hl.end_char,
+                    raw_word: raw_word.clone(),
+                    selected_text: hl.selected_text.clone(),
+                };
+                let transient =
+                    self.state.transient_highlight_id.as_deref() == Some(hl.id.as_str());
+                if transient {
+                    // Looking up a freshly long-pressed word must not leave an
+                    // unwanted highlight behind. The target still lets the
+                    // Definition sheet save it again with Highlight.
+                    self.state.delete_active_highlight();
+                } else {
+                    self.state.annotation_sheet_open = false;
+                }
+                self.state.transient_highlight_id = None;
+                self.word_select_mode = false;
+                self.word_select_editing_active = false;
+                self.active_selection = None;
+                self.state.definition_sheet_open = true;
+                self.state.definition_page = 0;
+                self.state.definition_word = raw_word.clone();
+                self.state.definition_lookup = Some(self.state.dictionary.lookup(&raw_word));
+                self.state.definition_target = Some(target);
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::HighlightDefinitionWord => {
+                let Some(target) = self.state.definition_target.clone() else {
+                    return;
+                };
+                if self.word_target_is_highlighted(&target) {
+                    return;
+                }
+                let span = match (target.start_char, target.end_char) {
+                    (Some(start), Some(end)) if start < end => Some((start, end)),
+                    _ => None,
+                };
+                let selected_text = if target.selected_text.trim().is_empty() {
+                    target.raw_word.clone()
+                } else {
+                    target.selected_text.clone()
+                };
+                self.state.add_highlight_span(
+                    target.book_id.clone(),
+                    (target.chapter_index, target.paragraph_index),
+                    span,
+                    selected_text,
+                    String::new(),
+                    self.state.active_pen,
+                    Vec::new(),
+                );
+                self.state.annotation_sheet_open = false;
+                self.state.definition_sheet_open = true;
+                self.state.transient_highlight_id = None;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseDefinition => {
+                self.state.clear_definition();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::DefinitionPrevPage => {
+                if self.state.definition_page > 0 {
+                    self.state.definition_page -= 1;
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::DefinitionNextPage => {
+                if !self.state.definition_sheet_open {
+                    return;
+                }
+                let spec = display.spec();
+                let m = Metrics::for_dpi(spec.dpi);
+                let layout = self.definition_layout(m, spec.width as f32, spec.height as f32);
+                if self.state.definition_page + 1 < layout.pages.len() {
+                    self.state.definition_page += 1;
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
             Action::SelectPen(pen) => {
+                self.state.transient_highlight_id = None;
                 self.state.set_active_highlight_colour(pen);
                 self.render(display, RefreshMode::Partial);
             }
             Action::DeleteActiveHighlight => {
                 self.note_draft_target = None;
+                self.state.transient_highlight_id = None;
                 self.state.delete_active_highlight();
                 self.render(display, RefreshMode::Partial);
             }
@@ -2289,12 +2459,14 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleTopicOnActive(tid) => {
+                self.state.transient_highlight_id = None;
                 self.state.toggle_topic_on_active_highlight(&tid);
                 self.render(display, RefreshMode::Partial);
             }
             Action::CreateSearchedTopic(kind_id) => {
                 let name = self.state.topic_search_query.trim().to_string();
                 if !name.is_empty() {
+                    self.state.transient_highlight_id = None;
                     let tid = self.state.ensure_topic(&name, kind_id);
                     if let Some(idx) = self.state.active_highlight_index {
                         if let Some(hl) = self.state.highlights.get(idx) {
@@ -2445,11 +2617,13 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::CommitNote => {
+                self.state.transient_highlight_id = None;
                 self.state.commit_note_draft();
                 self.note_draft_target = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::CancelNote => {
+                self.state.transient_highlight_id = None;
                 let existing = self
                     .state
                     .active_highlight_index
@@ -2712,6 +2886,7 @@ impl Shell {
                 };
                 self.word_select_mode = false;
                 self.active_selection = None;
+                self.state.transient_highlight_id = None;
                 let para_len = book
                     .document
                     .chapters
@@ -2749,6 +2924,8 @@ impl Shell {
             }
             Action::StartWordSelection => {
                 self.state.annotation_sheet_open = false;
+                self.state.transient_highlight_id = None;
+                self.state.clear_definition();
                 self.word_select_mode = true;
                 self.word_select_editing_active = self.state.active_highlight_index.is_some();
                 self.active_selection = None;
@@ -3214,11 +3391,12 @@ mod tests {
         let h = 1448i32;
 
         // Pure page: no running head or footer, the text frame uses the
-        // whole screen and no footer toggle exists.
+        // whole screen with balanced top and bottom margins and no footer
+        // toggle exists.
         let frame = shell.state.page_frame.expect("frame set by render");
-        assert!(frame.first_baseline < 120.0);
-        assert!(frame.last_baseline > 1250.0);
-        assert!(frame.last_baseline + 48.0 * 0.32 < h as f32 - 108.0);
+        assert!((frame.first_baseline - (36.0 + 48.0)).abs() < 0.01);
+        assert!((frame.last_baseline + 48.0 * 0.32 - (h as f32 - 36.0)).abs() < 0.01);
+        assert!(frame.last_baseline + 48.0 * 0.32 > h as f32 - 108.0);
         assert!(shell.hit_center(&Action::ToggleTypography).is_none());
 
         let before_total = shell.state.active_book().unwrap().total_pages;
@@ -3305,13 +3483,59 @@ mod tests {
         state
     }
 
-    fn pixels_above(pixels: &[u8], width: u32, strip_top: f32) -> Vec<u8> {
+    fn active_page_text(book: &ruelle_core::Book) -> String {
+        book.active_page()
+            .map(|page| {
+                page.paragraphs
+                    .iter()
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+    }
+
+    fn first_words(book: &ruelle_core::Book, n: usize) -> String {
+        active_page_text(book)
+            .split_whitespace()
+            .take(n)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Rows above the notice strip that changed must be wholly paper: the
+    /// notice overlay clears the full line box, never leaving half-cut glyphs.
+    fn changed_rows_above_are_paper(
+        with_notice: &[u8],
+        without_notice: &[u8],
+        width: u32,
+        strip_top: f32,
+    ) -> usize {
+        let row_bytes = width as usize * 4;
         let rows = strip_top.floor().max(0.0) as usize;
-        pixels[..rows * width as usize * 4].to_vec()
+        let mut changed = 0;
+        for y in 0..rows {
+            let start = y * row_bytes;
+            let end = start + row_bytes;
+            if with_notice[start..end] != without_notice[start..end] {
+                changed += 1;
+                let paper = &with_notice[start..start + 4];
+                assert!(
+                    with_notice[start..end]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|px| px.as_slice() == paper),
+                    "row {y} above the notice strip kept a half-cut glyph"
+                );
+            }
+        }
+        changed
     }
 
     #[test]
-    fn reader_strips_never_cover_text_or_change_pagination() {
+    fn reader_strips_overlay_without_changing_pagination_or_cutting_lines() {
+        let mut cleared_a_line = false;
         for profile in [DeviceProfile::ClaraBw, DeviceProfile::Elipsa2e] {
             let spec = profile.spec();
             for (font, margin, dark) in [
@@ -3334,8 +3558,18 @@ mod tests {
                 let scaled_font = shell.state.typography.scaled_for_dpi(spec.dpi).font_size_px;
                 let frame = shell.state.page_frame.expect("frame");
                 assert!(
-                    frame.last_baseline + scaled_font * 0.32 <= strip_top + 0.01,
-                    "{profile:?} font={font} margin={margin}: line box reaches strip {frame:?} vs {strip_top}"
+                    (frame.first_baseline - (m.px(36.0) + scaled_font)).abs() < 0.01,
+                    "{profile:?} font={font}: unbalanced top margin {frame:?}"
+                );
+                assert!(
+                    (frame.last_baseline - (spec.height as f32 - m.px(36.0) - scaled_font * 0.32))
+                        .abs()
+                        < 0.01,
+                    "{profile:?} font={font}: unbalanced bottom margin {frame:?}"
+                );
+                assert!(
+                    frame.last_baseline + scaled_font * 0.32 > strip_top + 0.01,
+                    "{profile:?} font={font} margin={margin}: bottom strip still reserved {frame:?} vs {strip_top}"
                 );
 
                 let locators = |shell: &Shell| -> Vec<String> {
@@ -3350,9 +3584,10 @@ mod tests {
                 };
                 let before_pages = locators(&shell);
                 let before_page = shell.state.active_book().unwrap().current_page;
-                let before_pixels = pixels_above(&display.pixels, spec.width, strip_top);
                 let min_tap = m.px(TAP_H) - 1.0;
                 let strip_top_i = strip_top.floor() as u32;
+                let mid_y = (strip_top + strip_h / 2.0) as i32;
+                let with_notice = display.pixels.clone();
                 for action in [Action::JumpToRemoteProgress, Action::DismissRemoteProgress] {
                     let rect = shell
                         .hit_areas()
@@ -3369,24 +3604,46 @@ mod tests {
                     );
                     assert!(rect.height as f32 <= strip_h + 1.0);
                 }
+                // The strip has a full-width backdrop so taps on its empty
+                // parts never fall through to the page-turn zones beneath.
+                let backdrop = shell
+                    .hit_areas()
+                    .into_iter()
+                    .find(|(_, a)| *a == Action::Noop)
+                    .map(|(r, _)| r)
+                    .expect("strip backdrop");
+                assert_eq!(backdrop.x, 0);
+                assert_eq!(backdrop.width, spec.width);
+                assert!(backdrop.y <= strip_top_i);
+                assert!(backdrop.y + backdrop.height >= spec.height - 1);
+                shell.handle_input(InputEvent::TouchUp { x: 2, y: mid_y }, &mut display);
+                assert_eq!(
+                    shell.state.active_book().unwrap().current_page,
+                    before_page,
+                    "{profile:?} font={font}: tap on strip margin turned the page"
+                );
 
-                // Dismissing the notice touches only the reserved strip.
+                // Dismissing the notice keeps pagination and clears the
+                // overlapping line cleanly.
                 shell.apply_action(Action::DismissRemoteProgress, &mut display);
                 assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
-                assert_eq!(
-                    before_pixels,
-                    pixels_above(&display.pixels, spec.width, strip_top),
-                    "{profile:?} font={font}: banner changed page pixels"
-                );
+                let without_notice = display.pixels.clone();
+                cleared_a_line |= changed_rows_above_are_paper(
+                    &with_notice,
+                    &without_notice,
+                    spec.width,
+                    strip_top,
+                ) > 0;
                 assert_eq!(locators(&shell), before_pages);
                 assert_eq!(shell.state.active_book().unwrap().current_page, before_page);
 
-                // Jump-back chip sits in the same reserved strip.
+                // Jump-back chip sits in the same transient overlay.
                 let target = (shell.state.active_book().unwrap().total_pages - 1).min(4);
                 assert!(target >= 3, "fixture spans enough pages");
                 assert!(shell.state.jump_to_page(target));
                 shell.render(&mut display, RefreshMode::Full);
-                let chip_pixels = pixels_above(&display.pixels, spec.width, strip_top);
+                assert_eq!(shell.state.active_book().unwrap().current_page, target);
+                let with_chip = display.pixels.clone();
                 for action in [Action::JumpBack, Action::DismissJumpBack] {
                     let rect = shell
                         .hit_areas()
@@ -3399,16 +3656,267 @@ mod tests {
                     assert!(rect.y >= strip_top_i, "{action:?} above strip {rect:?}");
                     assert!(rect.y + rect.height <= spec.height);
                 }
+                shell.handle_input(InputEvent::TouchUp { x: 2, y: mid_y }, &mut display);
+                assert_eq!(
+                    shell.state.active_book().unwrap().current_page,
+                    target,
+                    "{profile:?} font={font}: tap on chip strip margin turned the page"
+                );
                 let pages_with_chip = locators(&shell);
                 shell.apply_action(Action::DismissJumpBack, &mut display);
                 assert!(shell.hit_center(&Action::JumpBack).is_none());
-                assert_eq!(
-                    chip_pixels,
-                    pixels_above(&display.pixels, spec.width, strip_top),
-                    "{profile:?} font={font}: jump-back chip changed page pixels"
-                );
+                let without_chip = display.pixels.clone();
+                cleared_a_line |=
+                    changed_rows_above_are_paper(&with_chip, &without_chip, spec.width, strip_top)
+                        > 0;
                 assert_eq!(locators(&shell), pages_with_chip);
+                assert_eq!(locators(&shell), before_pages);
             }
+        }
+        assert!(
+            cleared_a_line,
+            "an overlapping text line must be cleared to paper by a notice"
+        );
+    }
+
+    #[test]
+    fn book_chapter_switch_never_reflows_and_off_switch_keeps_first_words() {
+        let state = long_reader_state(None);
+        assert_eq!(
+            state.typography.footer_progress,
+            FooterProgress::Off,
+            "pure page is the default"
+        );
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+
+        let off_frame = shell.state.page_frame.expect("frame");
+        let off_first_words = first_words(shell.state.active_book().unwrap(), 3);
+        assert!(!off_first_words.is_empty());
+
+        // Moving off the pure page starts the footer strip and preserves the
+        // first visible words through re-anchored pagination.
+        display.log.clear();
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Book),
+            &mut display,
+        );
+        assert_eq!(shell.state.typography.footer_progress, FooterProgress::Book);
+        assert_eq!(
+            display.log.last().map(|(_, mode)| *mode),
+            Some(RefreshMode::Partial)
+        );
+        let book_frame = shell.state.page_frame.expect("frame");
+        assert_ne!(book_frame, off_frame);
+        let on_first_words = first_words(shell.state.active_book().unwrap(), 3);
+        assert!(
+            active_page_text(shell.state.active_book().unwrap()).contains(&off_first_words),
+            "off -> Book kept the page containing {off_first_words:?}, now {on_first_words:?}"
+        );
+
+        // Book <-> Chapter share the exact frame and pagination: zero reflow.
+        let locators = |shell: &Shell| -> Vec<String> {
+            shell
+                .state
+                .active_book()
+                .unwrap()
+                .pages
+                .iter()
+                .map(|p| p.locator.clone())
+                .collect()
+        };
+        let book_pages = locators(&shell);
+        let book_page = shell.state.active_book().unwrap().current_page;
+        let book_total = shell.state.active_book().unwrap().total_pages;
+        let book_first_words = first_words(shell.state.active_book().unwrap(), 3);
+        display.log.clear();
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Chapter),
+            &mut display,
+        );
+        assert_eq!(
+            shell.state.typography.footer_progress,
+            FooterProgress::Chapter
+        );
+        assert_eq!(shell.state.page_frame.expect("frame"), book_frame);
+        assert_eq!(locators(&shell), book_pages);
+        assert_eq!(shell.state.active_book().unwrap().current_page, book_page);
+        assert_eq!(shell.state.active_book().unwrap().total_pages, book_total);
+        assert_eq!(
+            first_words(shell.state.active_book().unwrap(), 3),
+            book_first_words
+        );
+        assert_eq!(
+            display.log.last().map(|(_, mode)| *mode),
+            Some(RefreshMode::Partial)
+        );
+
+        // Back to Off restores the full-height frame and keeps the visible words.
+        shell.apply_action(Action::SetFooterProgress(FooterProgress::Off), &mut display);
+        assert_eq!(shell.state.typography.footer_progress, FooterProgress::Off);
+        assert_eq!(shell.state.page_frame.expect("frame"), off_frame);
+        assert!(
+            active_page_text(shell.state.active_book().unwrap()).contains(&book_first_words),
+            "Chapter -> Off kept the page containing {book_first_words:?}"
+        );
+    }
+
+    #[test]
+    fn progress_footer_draws_in_its_compact_strip_only_when_enabled() {
+        let mut state = AppState::sample();
+        state.books[0].document =
+            std::sync::Arc::new(ruelle_core::reader::BookDocument::from_paragraphs(
+                "T",
+                "A",
+                "One",
+                vec!["Short page.".into()],
+            ));
+        state.books[0].loaded = true;
+        state.books[0].needs_download = false;
+        state.books[0].remote_percent = None;
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let spec = display.spec();
+        let m = Metrics::for_dpi(spec.dpi);
+        let (strip_top, _) = screens::reader_progress_strip(m, spec.height as f32);
+        let strip_top = strip_top.floor() as usize;
+        let has_ink_in_strip = |pixels: &[u8]| -> bool {
+            let row_bytes = spec.width as usize * 4;
+            pixels[strip_top * row_bytes..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
+        };
+
+        assert!(!has_ink_in_strip(&display.pixels), "Off has no footer");
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Book),
+            &mut display,
+        );
+        assert!(
+            has_ink_in_strip(&display.pixels),
+            "Book draws the progress rule and readout"
+        );
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Chapter),
+            &mut display,
+        );
+        assert!(
+            has_ink_in_strip(&display.pixels),
+            "Chapter draws the chapter progress rule and readout"
+        );
+        shell.apply_action(Action::SetFooterProgress(FooterProgress::Off), &mut display);
+        assert!(!has_ink_in_strip(&display.pixels), "Off leaves no footer");
+    }
+
+    #[test]
+    fn transient_notices_override_the_progress_strip_without_reflow() {
+        let mut state = long_reader_state(Some(44));
+        state.typography.footer_progress = FooterProgress::Book;
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert!(shell.hit_center(&Action::DismissRemoteProgress).is_some());
+        let spec = display.spec();
+        let m = Metrics::for_dpi(spec.dpi);
+        let (strip_top, _) = screens::reader_progress_strip(m, spec.height as f32);
+        let strip_top = strip_top.floor() as usize;
+        let locators = |shell: &Shell| -> Vec<String> {
+            shell
+                .state
+                .active_book()
+                .unwrap()
+                .pages
+                .iter()
+                .map(|p| p.locator.clone())
+                .collect()
+        };
+        let pages = locators(&shell);
+        let page = shell.state.active_book().unwrap().current_page;
+        let row_bytes = spec.width as usize * 4;
+        let strip_changed = |a: &[u8], b: &[u8]| -> bool {
+            a[strip_top * row_bytes..] != b[strip_top * row_bytes..]
+        };
+
+        let with_remote = display.pixels.clone();
+        shell.apply_action(Action::DismissRemoteProgress, &mut display);
+        assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
+        let with_footer = display.pixels.clone();
+        assert!(
+            strip_changed(&with_remote, &with_footer),
+            "clearing the notice brings the progress footer back"
+        );
+        assert_eq!(locators(&shell), pages, "remote notice did not repaginate");
+        assert_eq!(shell.state.active_book().unwrap().current_page, page);
+
+        // Jump-back chip takes the same strip over, then yields to the footer.
+        let target = (shell.state.active_book().unwrap().total_pages - 1).min(4);
+        assert!(shell.state.jump_to_page(target));
+        shell.render(&mut display, RefreshMode::Full);
+        assert!(shell.hit_center(&Action::JumpBack).is_some());
+        let with_chip = display.pixels.clone();
+        shell.apply_action(Action::DismissJumpBack, &mut display);
+        let with_footer = display.pixels.clone();
+        assert!(
+            strip_changed(&with_chip, &with_footer),
+            "clearing the chip brings the progress footer back"
+        );
+        assert_eq!(locators(&shell), pages, "jump-back chip did not repaginate");
+        assert_eq!(shell.state.active_book().unwrap().current_page, target);
+    }
+
+    #[test]
+    fn footer_progress_choice_persists_across_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        state.books.push(AppState::sample().books.remove(0));
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Book),
+            &mut display,
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgress::Book);
+        let mut shell = Shell::new(reopened, FontPack::load_default().expect("fonts embedded"));
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Chapter),
+            &mut display,
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgress::Chapter);
+    }
+
+    #[test]
+    fn reader_overlay_shows_chapter_progress_with_footer_off() {
+        let state = long_reader_state(None);
+        assert_eq!(state.typography.footer_progress, FooterProgress::Off);
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        assert!(shell.state.reader_overlay_open);
+        #[cfg(debug_assertions)]
+        {
+            let texts: Vec<&str> = shell
+                .recorded_text_boxes()
+                .iter()
+                .map(|tb| tb.text.as_str())
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.starts_with("p. 1 of ")
+                    && (t.contains("pp. left in ch.") || t.contains("p. left in ch."))),
+                "reader overlay must show chapter progress with footer Off: {texts:?}"
+            );
         }
     }
 
@@ -4953,7 +5461,7 @@ mod tests {
             assert!(shell.state.typography_sheet_open);
             let h = display.spec().height as f32;
             let m = Metrics::for_dpi(display.spec().dpi);
-            for tab in [DisplayTab::Text, DisplayTab::Light] {
+            for tab in [DisplayTab::Text, DisplayTab::Page, DisplayTab::Light] {
                 shell.apply_action(Action::SetDisplayTab(tab), &mut display);
                 let sheet = shell
                     .hit_zones
@@ -4992,6 +5500,124 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn display_sheet_groups_text_page_and_light_accurately_at_both_dpis() {
+        for profile in [DeviceProfile::ClaraBw, DeviceProfile::Elipsa2e] {
+            for warmth in [true, false] {
+                let mut state = AppState::sample();
+                state.display_tab = DisplayTab::Page;
+                let mut shell = Shell::new(state, fonts_for());
+                let mut display = TestDisplay::new(profile);
+                display.spec.has_warmth = warmth;
+                shell.apply_action(Action::OpenBook(0), &mut display);
+                shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+                shell.apply_action(Action::ToggleTypography, &mut display);
+                assert_eq!(shell.state.display_tab, DisplayTab::Page);
+                let h = display.spec().height as f32;
+                let sheet = shell
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.action == Action::Noop && z.rect.y as f32 > h * 0.5)
+                    .expect("sheet hit zone")
+                    .rect;
+                assert_eq!(sheet.y + sheet.height, display.spec().height);
+                assert!(
+                    (sheet.height as f32) <= (h * 0.40).floor() + 1.0,
+                    "{profile:?} Page sheet height {} > 40% of {h}",
+                    sheet.height
+                );
+                // Page tab holds Margins, Theme (Light/Dark), and Progress.
+                assert!(shell.hit_center(&Action::SetMarginStop(0)).is_some());
+                assert!(shell.hit_center(&Action::SetNightMode(false)).is_some());
+                assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
+                for mode in [
+                    FooterProgress::Off,
+                    FooterProgress::Book,
+                    FooterProgress::Chapter,
+                ] {
+                    let (_, y) = shell
+                        .hit_center(&Action::SetFooterProgress(mode))
+                        .unwrap_or_else(|| panic!("missing {mode:?} choice on Page tab"));
+                    assert!((y as f32) >= sheet.y as f32);
+                    assert!((y as f32) < (sheet.y + sheet.height) as f32);
+                }
+                assert!(shell.slider_zones.is_empty());
+
+                // Light tab holds only frontlight controls (Brightness and optional Warmth).
+                shell.apply_action(Action::SetDisplayTab(DisplayTab::Light), &mut display);
+                let light_sheet = shell
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.action == Action::Noop && z.rect.y as f32 > h * 0.5)
+                    .expect("light sheet hit zone")
+                    .rect;
+                assert!((light_sheet.height as f32) <= (h * 0.40).floor() + 1.0);
+                assert!(shell
+                    .slider_zones
+                    .iter()
+                    .any(|z| z.kind == SliderKind::Brightness));
+                let has_warmth_row = shell
+                    .slider_zones
+                    .iter()
+                    .any(|z| z.kind == SliderKind::Warmth);
+                assert_eq!(has_warmth_row, warmth);
+                assert!(shell.hit_center(&Action::SetNightMode(true)).is_none());
+                assert!(shell
+                    .hit_center(&Action::SetFooterProgress(FooterProgress::Book))
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn settings_display_progress_row_updates_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        state.books.push(AppState::sample().books.remove(0));
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        assert_eq!(shell.state.typography.footer_progress, FooterProgress::Off);
+        for mode in [
+            FooterProgress::Off,
+            FooterProgress::Book,
+            FooterProgress::Chapter,
+        ] {
+            assert!(
+                shell.hit_center(&Action::SetFooterProgress(mode)).is_some(),
+                "Settings Display offers {mode:?}"
+            );
+        }
+        let (x, y) = shell
+            .hit_center(&Action::SetFooterProgress(FooterProgress::Chapter))
+            .expect("Chapter choice");
+        display.log.clear();
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(
+            shell.state.typography.footer_progress,
+            FooterProgress::Chapter
+        );
+        assert_eq!(
+            display.log.last().map(|(_, mode)| *mode),
+            Some(RefreshMode::Partial)
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgress::Chapter);
+
+        let mut shell = Shell::new(reopened, fonts_for());
+        shell.apply_action(Action::OpenSettings, &mut display);
+        let (x, y) = shell
+            .hit_center(&Action::SetFooterProgress(FooterProgress::Book))
+            .expect("Book choice");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.typography.footer_progress, FooterProgress::Book);
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgress::Book);
     }
 
     fn fonts_for() -> FontPack {
@@ -5252,6 +5878,7 @@ mod tests {
             .expect("spacing icon");
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.typography.line_height, 1.30);
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Page), &mut display);
         let (x, y) = shell
             .hit_center(&Action::SetMarginStop(2))
             .expect("margin icon");
@@ -5634,7 +6261,6 @@ mod tests {
         for action in [
             Action::SetTypeface(Typeface::Libron),
             Action::SetLineHeightStop(0),
-            Action::SetMarginStop(0),
         ] {
             let r = rect_of(&shell, &action);
             assert_eq!(r.x, left, "{action:?} left edge");
@@ -5647,9 +6273,30 @@ mod tests {
         assert!((sans_r.x as i32 - (serif_r.x + serif_r.width) as i32).abs() <= 1);
         assert!((sans_r.x + sans_r.width).abs_diff(right) <= 1);
         assert_eq!(sans_r.height, row_h);
-        for action in [Action::SetLineHeightStop(3), Action::SetMarginStop(3)] {
+        let spacing_last = rect_of(&shell, &Action::SetLineHeightStop(3));
+        assert_eq!(spacing_last.x + spacing_last.width, right);
+        assert_eq!(spacing_last.height, row_h);
+
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Page), &mut display);
+        for action in [
+            Action::SetMarginStop(0),
+            Action::SetNightMode(false),
+            Action::SetFooterProgress(FooterProgress::Off),
+        ] {
             let r = rect_of(&shell, &action);
-            assert_eq!(r.x + r.width, right, "{action:?} right edge");
+            assert_eq!(r.x, left, "{action:?} left edge");
+            assert_eq!(r.height, row_h, "{action:?} height");
+        }
+        for action in [
+            Action::SetMarginStop(3),
+            Action::SetNightMode(true),
+            Action::SetFooterProgress(FooterProgress::Chapter),
+        ] {
+            let r = rect_of(&shell, &action);
+            assert!(
+                (r.x + r.width).abs_diff(right) <= 1,
+                "{action:?} right edge"
+            );
             assert_eq!(r.height, row_h, "{action:?} height");
         }
 
@@ -5660,16 +6307,12 @@ mod tests {
             r.x + r.width
         };
         let row_h = rect_of(&shell, &Action::FrontlightDelta(-10)).height;
-        for action in [Action::WarmthDelta(-10), Action::SetNightMode(false)] {
-            let r = rect_of(&shell, &action);
-            assert_eq!(r.x, left, "{action:?} left edge");
-            assert_eq!(r.height, row_h, "{action:?} height");
-        }
-        for action in [Action::WarmthDelta(10), Action::SetNightMode(true)] {
-            let r = rect_of(&shell, &action);
-            assert_eq!(r.x + r.width, right, "{action:?} right edge");
-            assert_eq!(r.height, row_h, "{action:?} height");
-        }
+        let r = rect_of(&shell, &Action::WarmthDelta(-10));
+        assert_eq!(r.x, left, "WarmthDelta(-10) left edge");
+        assert_eq!(r.height, row_h, "WarmthDelta(-10) height");
+        let r = rect_of(&shell, &Action::WarmthDelta(10));
+        assert_eq!(r.x + r.width, right, "WarmthDelta(10) right edge");
+        assert_eq!(r.height, row_h, "WarmthDelta(10) height");
     }
 
     #[test]
@@ -6151,6 +6794,431 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn make_dictionary_shell(
+        entries: Vec<ruelle_core::dictionary::NewDictionaryEntry>,
+    ) -> (tempfile::TempDir, Shell, TestDisplay) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("en.dict.sqlite");
+        ruelle_core::dictionary::create_dictionary_db(
+            &path,
+            ruelle_core::dictionary::DictionaryMeta::english("Test English", "CC0"),
+            entries,
+        )
+        .expect("create test dictionary");
+        let mut state = AppState::sample();
+        state.dictionary =
+            ruelle_core::dictionary::DictionaryStore::from_search_paths([dir.path()]);
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        (dir, shell, display)
+    }
+
+    fn sample_retreat_entries() -> Vec<ruelle_core::dictionary::NewDictionaryEntry> {
+        vec![
+            ruelle_core::dictionary::NewDictionaryEntry::new(
+                "retreat",
+                "noun",
+                0,
+                "An act of moving back or withdrawing to a quiet place.",
+            ),
+            ruelle_core::dictionary::NewDictionaryEntry::new(
+                "retreat",
+                "verb",
+                1,
+                "Withdraw from a difficult or dangerous situation.",
+            ),
+        ]
+    }
+
+    fn word_center(shell: &Shell, paragraph: usize, needle: &str) -> (i32, i32) {
+        let book = shell.state.active_book().expect("book open");
+        let text = book.document.chapters[0].paragraphs[paragraph].clone();
+        let byte_start = text.find(needle).expect("needle in paragraph");
+        let start = text[..byte_start].chars().count();
+        let end = start + needle.chars().count();
+        let word = shell
+            .word_boxes
+            .iter()
+            .find(|w| {
+                w.chapter_index == 0
+                    && w.paragraph_index == paragraph
+                    && w.start_char == start
+                    && w.end_char == end
+            })
+            .unwrap_or_else(|| panic!("word box for {needle}"));
+        (
+            (word.rect.x + word.rect.width / 2) as i32,
+            (word.rect.y + word.rect.height / 2) as i32,
+        )
+    }
+
+    fn long_press_word(shell: &mut Shell, display: &mut TestDisplay, x: i32, y: i32) {
+        shell.handle_input_at(InputEvent::TouchDown { x, y }, 1_000, display);
+        let _ = shell.handle_input_at(
+            InputEvent::TouchMove { x, y },
+            1_000 + Shell::LONG_PRESS_MS + 20,
+            display,
+        );
+        assert!(shell.handle_input_at(
+            InputEvent::TouchUp { x, y },
+            1_000 + Shell::LONG_PRESS_MS + 40,
+            display
+        ));
+    }
+
+    fn tap_hit(shell: &mut Shell, display: &mut TestDisplay, action: &Action) {
+        let (x, y) = shell
+            .hit_center(action)
+            .unwrap_or_else(|| panic!("missing hit target {action:?}"));
+        assert!(
+            shell.handle_input(InputEvent::TouchUp { x, y }, display),
+            "tap {action:?} should be handled"
+        );
+    }
+
+    #[test]
+    fn define_transient_long_press_word_removes_highlight_and_can_save_it_back() {
+        let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        assert!(shell.state.annotation_sheet_open);
+        let hl_idx = shell
+            .state
+            .active_highlight_index
+            .expect("fresh highlight active");
+        let original = shell.state.highlights[hl_idx].clone();
+        assert_eq!(original.selected_text, "retreats");
+        assert_eq!(original.start_char, Some(9));
+        assert_eq!(original.end_char, Some(17));
+        assert_eq!(
+            shell.state.transient_highlight_id.as_deref(),
+            Some(original.id.as_str())
+        );
+        assert!(shell.hit_center(&Action::DefineActiveWord).is_some());
+        let before = shell.state.highlights.len();
+
+        display.log.clear();
+        tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+        assert!(shell.state.definition_sheet_open);
+        assert!(!shell.state.annotation_sheet_open);
+        assert_eq!(shell.state.transient_highlight_id, None);
+        assert_eq!(shell.state.highlights.len(), before - 1);
+        assert!(!shell.state.highlights.iter().any(|h| h.id == original.id));
+        let target = shell.state.definition_target.clone().expect("target kept");
+        assert_eq!(target.raw_word, "retreats");
+        assert_eq!(target.start_char, original.start_char);
+        assert_eq!(target.end_char, original.end_char);
+        match shell.state.definition_lookup.clone().expect("lookup done") {
+            ruelle_core::dictionary::DictionaryLookup::Found(entry) => {
+                assert_eq!(entry.headword, "retreat");
+                assert_eq!(entry.inflected_from.as_deref(), Some("retreats"));
+                assert_eq!(entry.senses.len(), 2);
+                assert_eq!(entry.senses[0].pos, "noun");
+                assert_eq!(entry.senses[1].pos, "verb");
+            }
+            other => panic!("expected Found definition, got {other:?}"),
+        }
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+        let highlight_btn = shell
+            .hit_center(&Action::HighlightDefinitionWord)
+            .expect("word is not highlighted now, Highlight offered");
+
+        display.log.clear();
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: highlight_btn.0,
+                y: highlight_btn.1,
+            },
+            &mut display
+        ));
+        assert!(shell.state.definition_sheet_open);
+        assert!(!shell.state.annotation_sheet_open);
+        assert_eq!(shell.state.highlights.len(), before);
+        let saved = shell
+            .state
+            .highlights
+            .iter()
+            .find(|h| h.selected_text == "retreats")
+            .expect("saved highlight");
+        assert_eq!(saved.book_id, original.book_id);
+        assert_eq!(saved.start_char, original.start_char);
+        assert_eq!(saved.end_char, original.end_char);
+        assert!(shell.hit_center(&Action::HighlightDefinitionWord).is_none());
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+
+        // Tapping outside the Definition sheet closes it without turning the page.
+        let width = display.spec.width;
+        let backdrop = shell
+            .hit_zones
+            .iter()
+            .find(|z| {
+                z.action == Action::CloseDefinition && z.rect.width == width && z.rect.height > 100
+            })
+            .map(|z| z.rect)
+            .expect("outside backdrop");
+        assert!(backdrop.contains(20, 20));
+        let page_before = shell.state.active_book().unwrap().current_page;
+        display.log.clear();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: 20, y: 20 }, &mut display));
+        assert!(!shell.state.definition_sheet_open);
+        assert!(!shell.state.annotation_sheet_open);
+        assert!(shell.state.definition_lookup.is_none());
+        assert_eq!(shell.state.active_book().unwrap().current_page, page_before);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+    }
+
+    #[test]
+    fn modified_long_press_highlight_is_preserved_when_defining() {
+        fn assert_preserved(mutate: impl FnOnce(&mut Shell, &mut TestDisplay)) {
+            let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+            let (x, y) = word_center(&shell, 0, "retreats");
+            long_press_word(&mut shell, &mut display, x, y);
+            let hl_idx = shell.state.active_highlight_index.expect("active");
+            let id = shell.state.highlights[hl_idx].id.clone();
+            assert_eq!(
+                shell.state.transient_highlight_id.as_deref(),
+                Some(id.as_str())
+            );
+            mutate(&mut shell, &mut display);
+            assert_eq!(shell.state.transient_highlight_id, None);
+            assert!(shell.state.annotation_sheet_open);
+            assert!(shell.hit_center(&Action::DefineActiveWord).is_some());
+            let before = shell.state.highlights.len();
+            tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+            assert!(shell.state.definition_sheet_open);
+            assert_eq!(
+                shell.state.highlights.len(),
+                before,
+                "modified highlight kept"
+            );
+            assert!(shell.state.highlights.iter().any(|h| h.id == id));
+            assert!(
+                shell.hit_center(&Action::HighlightDefinitionWord).is_none(),
+                "already-highlighted word does not offer Highlight again"
+            );
+        }
+
+        // Changing the pen protects the highlight.
+        assert_preserved(|shell, display| {
+            shell.apply_action(Action::SelectPen(HighlightColour::Amber), display);
+        });
+        // Attaching a topic protects the highlight.
+        assert_preserved(|shell, display| {
+            shell.apply_action(Action::ToggleTopicOnActive("t-stoicism".into()), display);
+        });
+        // Typing/committing a margin note protects the highlight.
+        assert_preserved(|shell, display| {
+            shell.apply_action(Action::OpenNoteComposer, display);
+            shell.apply_action(Action::KeyChar('n'), display);
+            shell.apply_action(Action::CommitNote, display);
+        });
+        // Expanding word selection protects the highlight.
+        assert_preserved(|shell, display| {
+            shell.apply_action(Action::StartWordSelection, display);
+            shell.apply_action(Action::CancelWordSelection, display);
+        });
+
+        // Closing the sheet normally also clears the transient marker.
+        let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        assert!(shell.state.transient_highlight_id.is_some());
+        let count = shell.state.highlights.len();
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        assert_eq!(shell.state.transient_highlight_id, None);
+        assert_eq!(shell.state.highlights.len(), count);
+    }
+
+    #[test]
+    fn define_is_hidden_for_multiword_highlights() {
+        let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+        shell.apply_action(Action::HighlightParagraph(0), &mut display);
+        assert!(shell.state.annotation_sheet_open);
+        assert!(shell.hit_center(&Action::DefineActiveWord).is_none());
+    }
+
+    #[test]
+    fn missing_dictionary_definition_sheet_is_quiet_and_closes_with_page_button() {
+        let mut state = AppState::sample();
+        state.dictionary = ruelle_core::dictionary::DictionaryStore::from_search_paths(Vec::<
+            std::path::PathBuf,
+        >::new(
+        ));
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        assert!(shell.hit_center(&Action::DefineActiveWord).is_some());
+        tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+        assert!(shell.state.definition_sheet_open);
+        assert_eq!(
+            shell.state.definition_lookup,
+            Some(ruelle_core::dictionary::DictionaryLookup::NoDictionary)
+        );
+        assert!(shell.state.status_banner.is_none());
+        assert!(!shell.state.wifi_active);
+        #[cfg(debug_assertions)]
+        {
+            let joined: String = shell
+                .recorded_text_boxes()
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                joined.contains("No offline English dictionary is installed."),
+                "missing dictionary message: {joined}"
+            );
+            assert!(
+                joined.contains("/mnt/onboard/dictionaries/en.dict.sqlite"),
+                "USB sideload path: {joined}"
+            );
+        }
+
+        let page_before = shell.state.active_book().unwrap().current_page;
+        display.log.clear();
+        assert!(shell.handle_input(
+            InputEvent::ButtonPress(HardwareButton::PageNext),
+            &mut display
+        ));
+        assert!(!shell.state.definition_sheet_open);
+        assert!(!shell.state.annotation_sheet_open);
+        assert!(shell.state.definition_lookup.is_none());
+        assert_eq!(shell.state.active_book().unwrap().current_page, page_before);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+
+        // Reopen and close with the physical Prev button too.
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+        assert!(shell.state.definition_sheet_open);
+        assert!(shell.handle_input(
+            InputEvent::ButtonPress(HardwareButton::PagePrev),
+            &mut display
+        ));
+        assert!(!shell.state.definition_sheet_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, page_before);
+    }
+
+    #[test]
+    fn definition_sheet_pages_many_senses_and_stays_within_46_percent() {
+        let entries: Vec<_> = (0..36)
+            .map(|i| {
+                ruelle_core::dictionary::NewDictionaryEntry::new(
+                    "retreat",
+                    if i % 2 == 0 { "noun" } else { "verb" },
+                    i,
+                    format!(
+                        "Sense {i}: a deliberately long offline definition that wraps across several lines of the calm e-ink page and keeps enough text to test multi-page navigation cleanly."
+                    ),
+                )
+            })
+            .collect();
+        let (_dir, mut shell, mut display) = make_dictionary_shell(entries);
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+        assert!(shell.state.definition_sheet_open);
+        assert_eq!(shell.state.definition_page, 0);
+        assert!(shell.hit_center(&Action::DefinitionNextPage).is_some());
+        assert!(shell.hit_center(&Action::DefinitionPrevPage).is_none());
+
+        let width = display.spec.width;
+        let height = display.spec.height;
+        let backdrop = shell
+            .hit_zones
+            .iter()
+            .find(|z| {
+                z.action == Action::CloseDefinition && z.rect.width == width && z.rect.height > 100
+            })
+            .map(|z| z.rect)
+            .expect("outside backdrop");
+        let sheet_h = height.saturating_sub(backdrop.height);
+        assert!(
+            sheet_h as f32 <= height as f32 * 0.46 + 1.0,
+            "definition sheet {sheet_h}px exceeds 46% of {height}px"
+        );
+
+        display.log.clear();
+        let mut pages = 1usize;
+        while shell.hit_center(&Action::DefinitionNextPage).is_some() {
+            tap_hit(&mut shell, &mut display, &Action::DefinitionNextPage);
+            pages += 1;
+            assert!(pages < 64, "pagination should terminate");
+            assert_eq!(
+                display.log.last().map(|(_, m)| *m),
+                Some(RefreshMode::Partial)
+            );
+        }
+        assert!(pages > 1, "many senses should span multiple pages");
+        assert_eq!(shell.state.definition_page, pages - 1);
+        assert!(shell.hit_center(&Action::DefinitionNextPage).is_none());
+        assert!(shell.hit_center(&Action::DefinitionPrevPage).is_some());
+        tap_hit(&mut shell, &mut display, &Action::DefinitionPrevPage);
+        assert_eq!(shell.state.definition_page, pages - 2);
+
+        let page_before = shell.state.active_book().unwrap().current_page;
+        assert!(shell.handle_input(
+            InputEvent::ButtonPress(HardwareButton::PageNext),
+            &mut display
+        ));
+        assert!(!shell.state.definition_sheet_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, page_before);
+    }
+
+    #[test]
+    fn settings_books_shows_read_only_dictionary_status() {
+        let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+        shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Books), &mut display);
+        assert!(!shell.state.wifi_active);
+        #[cfg(debug_assertions)]
+        {
+            let texts: Vec<&str> = shell
+                .recorded_text_boxes()
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect();
+            assert!(texts.iter().any(|t| t.eq_ignore_ascii_case("DICTIONARY")));
+            assert!(texts.contains(&"English"));
+        }
+
+        let mut state = AppState::sample();
+        state.dictionary = ruelle_core::dictionary::DictionaryStore::from_search_paths(Vec::<
+            std::path::PathBuf,
+        >::new(
+        ));
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Books), &mut display);
+        assert!(!shell.state.wifi_active);
+        #[cfg(debug_assertions)]
+        {
+            let texts: Vec<&str> = shell
+                .recorded_text_boxes()
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect();
+            assert!(texts.iter().any(|t| t.eq_ignore_ascii_case("DICTIONARY")));
+            assert!(texts.contains(&"None"));
         }
     }
 }
