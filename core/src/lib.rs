@@ -919,6 +919,11 @@ impl Book {
             prog.page_index
         } else if let Some(i) = self.pages.iter().position(|p| p.locator == prog.locator) {
             i
+        } else if let Some(i) = self.page_for_saved_locator(&prog.locator) {
+            // The page frame changed (for example when the bottom notice
+            // strip was reclaimed for text), so the old page start is now in
+            // the middle of a page. Land on the page holding those words.
+            i
         } else if prog.total_pages == self.total_pages && prog.total_pages > 1 {
             prog.page_index
         } else if let Some(chapter) = reader::cfi_spine_index(&prog.locator).and_then(|spine| {
@@ -946,6 +951,24 @@ impl Book {
         if let Some(p) = self.pages.get(self.current_page) {
             self.chapter_title = p.chapter_title.clone();
         }
+    }
+
+    /// Page holding the first words named by a version-2 page locator
+    /// (`.../1:offset`). The page frame can change between releases, so the
+    /// saved page locator may no longer start a page; the character offset
+    /// still names the same text.
+    fn page_for_saved_locator(&self, locator: &str) -> Option<usize> {
+        let after = locator.split("/1:").nth(1)?;
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let char_offset: usize = digits.parse().ok()?;
+        let spine = reader::cfi_spine_index(locator)?;
+        let chapter = self
+            .document
+            .chapters
+            .iter()
+            .find(|c| c.spine_index == spine)?;
+        let paragraph = reader::cfi_paragraph_index(locator).unwrap_or(0);
+        self.page_for_position(chapter.index, paragraph, char_offset)
     }
 
     /// Restore an old saved position after the page frame changed (the
@@ -7072,6 +7095,63 @@ mod tests {
             shown.map(|p| &p.text)
         );
         let _ = old_first;
+    }
+
+    #[test]
+    fn saved_page_locator_lands_on_the_same_text_after_the_page_frame_changes() {
+        let mut book = AppState::sample().books[0].clone();
+        book.document = Arc::new(BookDocument::from_paragraphs(
+            "T",
+            "A",
+            "One",
+            vec!["a".repeat(400)],
+        ));
+        book.pages = Arc::new(vec![
+            RenderedPage {
+                global_page_index: 0,
+                chapter_index: 0,
+                chapter_title: "One".into(),
+                locator: "epubcfi(/6/2!/4/2/1:0)".into(),
+                paragraphs: vec![crate::reader::PageParagraph {
+                    paragraph_index: 0,
+                    start_char: 0,
+                    text: "a".repeat(200),
+                }],
+            },
+            RenderedPage {
+                global_page_index: 1,
+                chapter_index: 0,
+                chapter_title: "One".into(),
+                locator: "epubcfi(/6/2!/4/2/1:200)".into(),
+                paragraphs: vec![crate::reader::PageParagraph {
+                    paragraph_index: 0,
+                    start_char: 200,
+                    text: "a".repeat(200),
+                }],
+            },
+        ]);
+        book.total_pages = 2;
+        book.current_page = 0;
+        // Saved before the page frame grew: page 1 started at char 150.
+        let saved = StoredProgress {
+            book_id: book.id.clone(),
+            locator: "epubcfi(/6/2!/4/2/1:150)".into(),
+            chapter_index: 0,
+            page_index: 1,
+            total_pages: 3,
+            percent: 50,
+            updated_at: "2026-12-21T10:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+        };
+        book.place_at_saved_progress(Some(&saved));
+        assert_eq!(book.current_page, 0, "char 150 now lives on the first page");
+        assert!(book.pages[0]
+            .paragraphs
+            .iter()
+            .any(|p| { p.start_char <= 150 && 150 < p.start_char + p.text.chars().count() }));
     }
 
     #[test]

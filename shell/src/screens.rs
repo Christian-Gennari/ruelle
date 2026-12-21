@@ -2459,17 +2459,18 @@ impl Shell {
             }
         }
 
-        // Reader strips live in the bottom strip that is always reserved by
-        // `reader_page_frame`. The newest action (jump-back) has priority;
-        // the remote notice returns when that strip clears.
+        // Reader notices overlay the bottom of the page in a `TAP_H` strip.
+        // They paint paper over any overlapping text line first, so the page
+        // never reflows and no half-cut glyphs show. The newest action
+        // (jump-back) has priority; the remote notice returns when it clears.
         let strips_visible = !self.state.annotation_sheet_open
             && !self.state.reader_overlay_open
             && !self.word_select_mode;
         if strips_visible {
             if let Some(back_page) = book.jump_back_page {
-                self.draw_jump_back_strip(pixmap, m, w, margin, back_page);
+                self.draw_jump_back_strip(pixmap, m, w, margin, back_page, &line_bands);
             } else if let Some(remote_pct) = remote_banner_pct {
-                self.draw_remote_progress_strip(pixmap, m, w, margin, remote_pct);
+                self.draw_remote_progress_strip(pixmap, m, w, margin, remote_pct, &line_bands);
             }
         }
 
@@ -2486,8 +2487,11 @@ impl Shell {
         }
     }
 
-    /// Nostos remote-progress row in the reserved bottom strip: message left,
-    /// `Jump there` and `Dismiss` right, each touch area `TAP_H` high.
+    /// Nostos remote-progress row in the transient bottom notice strip:
+    /// message left, `Jump there` and `Dismiss` right, each touch area `TAP_H`
+    /// high. Overlapping book text is cleared to paper so pagination never
+    /// shifts and no half-cut line shows at the strip edge.
+    #[allow(clippy::too_many_arguments)]
     fn draw_remote_progress_strip(
         &mut self,
         pixmap: &mut Pixmap,
@@ -2495,9 +2499,13 @@ impl Shell {
         w: f32,
         margin: f32,
         remote_pct: u8,
+        line_bands: &[(f32, f32)],
     ) {
         let h = pixmap.height() as f32;
         let (strip_top, strip_h) = reader_banner_strip(m, h);
+        erase_lines_overlapping(pixmap, line_bands, strip_top, h, 0.0, w);
+        fill_rect(pixmap, 0.0, strip_top, w, strip_h, ink::paper());
+        self.register_hit(0.0, strip_top, w, strip_h, Action::Noop);
         draw_hline(
             pixmap,
             margin,
@@ -2558,7 +2566,8 @@ impl Shell {
         );
     }
 
-    /// Jump-back row (#74) in the same reserved strip.
+    /// Jump-back row (#74) in the same transient bottom notice strip.
+    #[allow(clippy::too_many_arguments)]
     fn draw_jump_back_strip(
         &mut self,
         pixmap: &mut Pixmap,
@@ -2566,9 +2575,13 @@ impl Shell {
         w: f32,
         margin: f32,
         back_page: usize,
+        line_bands: &[(f32, f32)],
     ) {
         let h = pixmap.height() as f32;
         let (strip_top, strip_h) = reader_banner_strip(m, h);
+        erase_lines_overlapping(pixmap, line_bands, strip_top, h, 0.0, w);
+        fill_rect(pixmap, 0.0, strip_top, w, strip_h, ink::paper());
+        self.register_hit(0.0, strip_top, w, strip_h, Action::Noop);
         draw_hline(
             pixmap,
             margin,
@@ -8014,10 +8027,11 @@ fn draw_page_swatch(pixmap: &mut Pixmap, m: Metrics, x: f32, y: f32, size: f32, 
     }
 }
 
-/// The reserved one-line reader strip at the bottom of every page (remote
-/// progress notice or jump-back chip). Reserving it in the page frame keeps
-/// pagination, positions and page numbers identical whether a strip is shown
-/// or not, and no text line is ever covered or cut.
+/// Transient reader notice strip at the bottom of the page (remote progress
+/// notice or jump-back chip). It is `TAP_H` tall so every notice control keeps
+/// a comfortable touch target. Pagination does not depend on it: when a notice
+/// appears, the strip clears overlapping text lines to paper instead of
+/// shifting the page.
 pub(crate) fn reader_banner_strip(m: Metrics, screen_h: f32) -> (f32, f32) {
     let height = m.px(TAP_H);
     (screen_h - height, height)
@@ -8025,17 +8039,18 @@ pub(crate) fn reader_banner_strip(m: Metrics, screen_h: f32) -> (f32, f32) {
 
 /// Body text frame of the reader page; shared with the paginator so a page
 /// never holds more lines than the reader draws. Reading is full-screen, with
-/// only narrow paper margins above the text and the reserved strip below it.
+/// balanced narrow paper margins above the first line and below the last
+/// line's descender. No bottom strip is permanently reserved.
 pub(crate) fn reader_page_frame(
     m: Metrics,
     screen_h: f32,
     font_px: f32,
 ) -> ruelle_core::reader::PageFrame {
-    let (strip_top, _) = reader_banner_strip(m, screen_h);
     ruelle_core::reader::PageFrame {
         first_baseline: m.px(36.0) + font_px,
-        // Line boxes reach 0.32 em below the baseline (see line bands).
-        last_baseline: strip_top - font_px * 0.32 - m.px(6.0),
+        // Line boxes reach 0.32 em below the baseline (see line bands), so
+        // the bottom paper clearance matches the 36 px top clearance.
+        last_baseline: screen_h - m.px(36.0) - font_px * 0.32,
         paragraph_gap: font_px * 0.52,
     }
 }
@@ -8067,15 +8082,75 @@ fn erase_lines_overlapping(
 
 #[cfg(test)]
 mod tests {
-    use super::{display_note, notes_content_hash, passage_height_for, roman};
+    use super::{
+        display_note, erase_lines_overlapping, notes_content_hash, passage_height_for,
+        reader_banner_strip, reader_page_frame, roman,
+    };
+    use crate::draw::{fill_rect, ink};
     use crate::{FontPack, Metrics};
     use ruelle_core::AppState;
+    use tiny_skia::Pixmap;
 
     #[test]
     fn roman_numerals_for_contents() {
         assert_eq!(roman(1), "i.");
         assert_eq!(roman(4), "iv.");
         assert_eq!(roman(14), "xiv.");
+    }
+
+    #[test]
+    fn reader_page_frame_balances_margins_and_fits_more_lines() {
+        for (dpi, screen_h) in [(300u16, 1448.0f32), (227, 1872.0)] {
+            let m = Metrics::for_dpi(dpi);
+            let (strip_top, strip_h) = reader_banner_strip(m, screen_h);
+            assert!((strip_h - m.px(crate::ui::TAP_H)).abs() < 0.01);
+            for base_font in [36.0f32, 48.0, 84.0] {
+                let font = base_font * dpi as f32 / 300.0;
+                let frame = reader_page_frame(m, screen_h, font);
+                let expected_first = m.px(36.0) + font;
+                let expected_last = screen_h - m.px(36.0) - font * 0.32;
+                assert!((frame.first_baseline - expected_first).abs() < 0.01);
+                assert!((frame.last_baseline - expected_last).abs() < 0.01);
+                let top_clearance = frame.first_baseline - font;
+                let bottom_clearance = screen_h - (frame.last_baseline + font * 0.32);
+                assert!((top_clearance - m.px(36.0)).abs() < 0.01);
+                assert!((bottom_clearance - top_clearance).abs() < 0.01);
+                assert!(
+                    frame.last_baseline + font * 0.32 > strip_top,
+                    "dpi={dpi} font={font}: bottom strip is still reserved"
+                );
+                let line_h = font * 1.48;
+                let old_last = strip_top - font * 0.32 - m.px(6.0);
+                let old_lines = ((old_last - frame.first_baseline) / line_h).floor() as usize + 1;
+                let new_lines =
+                    ((frame.last_baseline - frame.first_baseline) / line_h).floor() as usize + 1;
+                assert!(
+                    new_lines > old_lines,
+                    "dpi={dpi} font={font}: {new_lines} lines vs old {old_lines}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn erase_lines_overlapping_clears_the_whole_line_above_the_strip() {
+        let mut pixmap = Pixmap::new(200, 200).unwrap();
+        pixmap.fill(ink::paper());
+        fill_rect(&mut pixmap, 10.0, 40.0, 180.0, 30.0, ink::ink());
+        fill_rect(&mut pixmap, 10.0, 95.0, 180.0, 20.0, ink::ink());
+        let paper = pixmap.pixel(0, 0).unwrap();
+        let ink_colour = pixmap.pixel(20, 50).unwrap();
+        erase_lines_overlapping(
+            &mut pixmap,
+            &[(40.0, 70.0), (90.0, 110.0)],
+            100.0,
+            200.0,
+            0.0,
+            200.0,
+        );
+        assert_eq!(pixmap.pixel(20, 50), Some(ink_colour));
+        assert_eq!(pixmap.pixel(20, 95), Some(paper));
+        assert_eq!(pixmap.pixel(20, 105), Some(paper));
     }
 
     #[test]

@@ -227,7 +227,7 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
 }
 
 #[test]
-fn pdf_text_view_keeps_the_banner_strip_and_page_view_stays_clean() {
+fn pdf_text_view_overlays_the_notice_and_page_view_stays_clean() {
     let dir = tempfile::tempdir().unwrap();
     let pdf = dir.path().join("strip.pdf");
     text_pdf(&pdf);
@@ -247,8 +247,13 @@ fn pdf_text_view_keeps_the_banner_strip_and_page_view_stays_clean() {
     assert_eq!(shell.state.books[0].pdf_view_mode, PdfViewMode::Text);
     let (w, h) = (1072u32, 1448u32);
     let strip_top = h - 108;
-    let top = |d: &TestDisplay| d.pixels[..strip_top as usize * w as usize * 4].to_vec();
-    let before = top(&display);
+    let pages_before: Vec<String> = shell.state.books[0]
+        .pages
+        .iter()
+        .map(|p| p.locator.clone())
+        .collect();
+    let total_before = shell.state.books[0].total_pages;
+    let with_notice = display.pixels.clone();
     for action in [Action::JumpToRemoteProgress, Action::DismissRemoteProgress] {
         let rect = shell
             .hit_areas()
@@ -263,7 +268,38 @@ fn pdf_text_view_keeps_the_banner_strip_and_page_view_stays_clean() {
         );
     }
     shell.apply_action(Action::DismissRemoteProgress, &mut display);
-    assert_eq!(before, top(&display), "PDF text pixels stayed put");
+    let without_notice = display.pixels.clone();
+    let mut cleared_rows = 0;
+    for y in 0..strip_top as usize {
+        let row = y * w as usize * 4;
+        let row_end = row + w as usize * 4;
+        if with_notice[row..row_end] != without_notice[row..row_end] {
+            cleared_rows += 1;
+            let paper = &with_notice[row..row + 4];
+            assert!(
+                with_notice[row..row_end]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px.as_slice() == paper),
+                "PDF text line above the strip left a half-cut glyph on row {y}"
+            );
+        }
+    }
+    assert!(
+        cleared_rows > 0,
+        "the notice overlay must clear the overlapping PDF text line"
+    );
+    assert_eq!(
+        shell.state.books[0]
+            .pages
+            .iter()
+            .map(|p| p.locator.clone())
+            .collect::<Vec<_>>(),
+        pages_before,
+        "the notice must not change PDF text pagination"
+    );
+    assert_eq!(shell.state.books[0].total_pages, total_before);
 
     shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Page), &mut display);
     assert!(shell.state.books[0].is_pdf_page_view());

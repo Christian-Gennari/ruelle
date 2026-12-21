@@ -3214,11 +3214,12 @@ mod tests {
         let h = 1448i32;
 
         // Pure page: no running head or footer, the text frame uses the
-        // whole screen and no footer toggle exists.
+        // whole screen with balanced top and bottom margins and no footer
+        // toggle exists.
         let frame = shell.state.page_frame.expect("frame set by render");
-        assert!(frame.first_baseline < 120.0);
-        assert!(frame.last_baseline > 1250.0);
-        assert!(frame.last_baseline + 48.0 * 0.32 < h as f32 - 108.0);
+        assert!((frame.first_baseline - (36.0 + 48.0)).abs() < 0.01);
+        assert!((frame.last_baseline + 48.0 * 0.32 - (h as f32 - 36.0)).abs() < 0.01);
+        assert!(frame.last_baseline + 48.0 * 0.32 > h as f32 - 108.0);
         assert!(shell.hit_center(&Action::ToggleTypography).is_none());
 
         let before_total = shell.state.active_book().unwrap().total_pages;
@@ -3305,13 +3306,39 @@ mod tests {
         state
     }
 
-    fn pixels_above(pixels: &[u8], width: u32, strip_top: f32) -> Vec<u8> {
+    /// Rows above the notice strip that changed must be wholly paper: the
+    /// notice overlay clears the full line box, never leaving half-cut glyphs.
+    fn changed_rows_above_are_paper(
+        with_notice: &[u8],
+        without_notice: &[u8],
+        width: u32,
+        strip_top: f32,
+    ) -> usize {
+        let row_bytes = width as usize * 4;
         let rows = strip_top.floor().max(0.0) as usize;
-        pixels[..rows * width as usize * 4].to_vec()
+        let mut changed = 0;
+        for y in 0..rows {
+            let start = y * row_bytes;
+            let end = start + row_bytes;
+            if with_notice[start..end] != without_notice[start..end] {
+                changed += 1;
+                let paper = &with_notice[start..start + 4];
+                assert!(
+                    with_notice[start..end]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|px| px.as_slice() == paper),
+                    "row {y} above the notice strip kept a half-cut glyph"
+                );
+            }
+        }
+        changed
     }
 
     #[test]
-    fn reader_strips_never_cover_text_or_change_pagination() {
+    fn reader_strips_overlay_without_changing_pagination_or_cutting_lines() {
+        let mut cleared_a_line = false;
         for profile in [DeviceProfile::ClaraBw, DeviceProfile::Elipsa2e] {
             let spec = profile.spec();
             for (font, margin, dark) in [
@@ -3334,8 +3361,18 @@ mod tests {
                 let scaled_font = shell.state.typography.scaled_for_dpi(spec.dpi).font_size_px;
                 let frame = shell.state.page_frame.expect("frame");
                 assert!(
-                    frame.last_baseline + scaled_font * 0.32 <= strip_top + 0.01,
-                    "{profile:?} font={font} margin={margin}: line box reaches strip {frame:?} vs {strip_top}"
+                    (frame.first_baseline - (m.px(36.0) + scaled_font)).abs() < 0.01,
+                    "{profile:?} font={font}: unbalanced top margin {frame:?}"
+                );
+                assert!(
+                    (frame.last_baseline - (spec.height as f32 - m.px(36.0) - scaled_font * 0.32))
+                        .abs()
+                        < 0.01,
+                    "{profile:?} font={font}: unbalanced bottom margin {frame:?}"
+                );
+                assert!(
+                    frame.last_baseline + scaled_font * 0.32 > strip_top + 0.01,
+                    "{profile:?} font={font} margin={margin}: bottom strip still reserved {frame:?} vs {strip_top}"
                 );
 
                 let locators = |shell: &Shell| -> Vec<String> {
@@ -3350,9 +3387,10 @@ mod tests {
                 };
                 let before_pages = locators(&shell);
                 let before_page = shell.state.active_book().unwrap().current_page;
-                let before_pixels = pixels_above(&display.pixels, spec.width, strip_top);
                 let min_tap = m.px(TAP_H) - 1.0;
                 let strip_top_i = strip_top.floor() as u32;
+                let mid_y = (strip_top + strip_h / 2.0) as i32;
+                let with_notice = display.pixels.clone();
                 for action in [Action::JumpToRemoteProgress, Action::DismissRemoteProgress] {
                     let rect = shell
                         .hit_areas()
@@ -3369,24 +3407,46 @@ mod tests {
                     );
                     assert!(rect.height as f32 <= strip_h + 1.0);
                 }
+                // The strip has a full-width backdrop so taps on its empty
+                // parts never fall through to the page-turn zones beneath.
+                let backdrop = shell
+                    .hit_areas()
+                    .into_iter()
+                    .find(|(_, a)| *a == Action::Noop)
+                    .map(|(r, _)| r)
+                    .expect("strip backdrop");
+                assert_eq!(backdrop.x, 0);
+                assert_eq!(backdrop.width, spec.width);
+                assert!(backdrop.y <= strip_top_i);
+                assert!(backdrop.y + backdrop.height >= spec.height - 1);
+                shell.handle_input(InputEvent::TouchUp { x: 2, y: mid_y }, &mut display);
+                assert_eq!(
+                    shell.state.active_book().unwrap().current_page,
+                    before_page,
+                    "{profile:?} font={font}: tap on strip margin turned the page"
+                );
 
-                // Dismissing the notice touches only the reserved strip.
+                // Dismissing the notice keeps pagination and clears the
+                // overlapping line cleanly.
                 shell.apply_action(Action::DismissRemoteProgress, &mut display);
                 assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
-                assert_eq!(
-                    before_pixels,
-                    pixels_above(&display.pixels, spec.width, strip_top),
-                    "{profile:?} font={font}: banner changed page pixels"
-                );
+                let without_notice = display.pixels.clone();
+                cleared_a_line |= changed_rows_above_are_paper(
+                    &with_notice,
+                    &without_notice,
+                    spec.width,
+                    strip_top,
+                ) > 0;
                 assert_eq!(locators(&shell), before_pages);
                 assert_eq!(shell.state.active_book().unwrap().current_page, before_page);
 
-                // Jump-back chip sits in the same reserved strip.
+                // Jump-back chip sits in the same transient overlay.
                 let target = (shell.state.active_book().unwrap().total_pages - 1).min(4);
                 assert!(target >= 3, "fixture spans enough pages");
                 assert!(shell.state.jump_to_page(target));
                 shell.render(&mut display, RefreshMode::Full);
-                let chip_pixels = pixels_above(&display.pixels, spec.width, strip_top);
+                assert_eq!(shell.state.active_book().unwrap().current_page, target);
+                let with_chip = display.pixels.clone();
                 for action in [Action::JumpBack, Action::DismissJumpBack] {
                     let rect = shell
                         .hit_areas()
@@ -3399,17 +3459,27 @@ mod tests {
                     assert!(rect.y >= strip_top_i, "{action:?} above strip {rect:?}");
                     assert!(rect.y + rect.height <= spec.height);
                 }
+                shell.handle_input(InputEvent::TouchUp { x: 2, y: mid_y }, &mut display);
+                assert_eq!(
+                    shell.state.active_book().unwrap().current_page,
+                    target,
+                    "{profile:?} font={font}: tap on chip strip margin turned the page"
+                );
                 let pages_with_chip = locators(&shell);
                 shell.apply_action(Action::DismissJumpBack, &mut display);
                 assert!(shell.hit_center(&Action::JumpBack).is_none());
-                assert_eq!(
-                    chip_pixels,
-                    pixels_above(&display.pixels, spec.width, strip_top),
-                    "{profile:?} font={font}: jump-back chip changed page pixels"
-                );
+                let without_chip = display.pixels.clone();
+                cleared_a_line |=
+                    changed_rows_above_are_paper(&with_chip, &without_chip, spec.width, strip_top)
+                        > 0;
                 assert_eq!(locators(&shell), pages_with_chip);
+                assert_eq!(locators(&shell), before_pages);
             }
         }
+        assert!(
+            cleared_a_line,
+            "an overlapping text line must be cleared to paper by a notice"
+        );
     }
 
     #[test]
