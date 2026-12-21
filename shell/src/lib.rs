@@ -12,8 +12,8 @@ pub use draw::{draw_ruelle_mark, FontPack};
 
 use ruelle_core::reader::Typeface;
 use ruelle_core::{
-    AppState, DisplayTab, LibraryFilter, LibrarySort, NotesFilter, PdfViewMode, PdfZoom, Screen,
-    SettingsTab, WifiEditField,
+    AppState, DisplayTab, FooterProgress, LibraryFilter, LibrarySort, NotesFilter, PdfViewMode,
+    PdfZoom, Screen, SettingsTab, WifiEditField,
 };
 use ruelle_platform::{Display, DisplaySpec, HardwareButton, InputEvent, Rect, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncReason};
@@ -86,6 +86,7 @@ pub enum Action {
     SetTypeface(Typeface),
     SetFullRefreshInterval(u32),
     CycleFullRefreshInterval,
+    SetFooterProgress(FooterProgress),
     SetNightMode(bool),
     ToggleNightMode,
     SetDisplayTab(DisplayTab),
@@ -678,7 +679,12 @@ impl Shell {
         self.state
             .adjust_typography_with_page_frame(f, move |typo| {
                 let scaled = typo.scaled_for_dpi(dpi);
-                screens::reader_page_frame(m, spec.height as f32, scaled.font_size_px)
+                screens::reader_page_frame(
+                    m,
+                    spec.height as f32,
+                    scaled.font_size_px,
+                    typo.footer_progress,
+                )
             });
     }
 
@@ -741,6 +747,7 @@ impl Shell {
             m,
             spec.height as f32,
             typo.font_size_px,
+            self.state.typography.footer_progress,
         ));
         self.state.poll_background();
 
@@ -2242,6 +2249,26 @@ impl Shell {
                 self.partial_count = 0;
                 self.render_typing(display);
             }
+            Action::SetFooterProgress(mode) => {
+                let current = self.state.typography.footer_progress;
+                if current != mode {
+                    // Book and Chapter share one compact strip frame, so only
+                    // showing/hiding the footer reflows; keep the first visible
+                    // words anchored when it does.
+                    if current.is_visible() != mode.is_visible() {
+                        // Anchor on the words currently at the top of the page
+                        // rather than an older pre-reflow anchor, so toggling
+                        // back also keeps the visible words on screen.
+                        if let Some(book) = self.state.books.get_mut(self.state.active_book_index) {
+                            book.reflow_anchor = None;
+                        }
+                        self.adjust_typography(display, |t| t.footer_progress = mode);
+                    } else {
+                        self.state.set_footer_progress(mode);
+                    }
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
             Action::SetNightMode(dark) => {
                 self.state.set_night_mode(dark);
                 self.render(display, RefreshMode::Full);
@@ -3456,6 +3483,26 @@ mod tests {
         state
     }
 
+    fn active_page_text(book: &ruelle_core::Book) -> String {
+        book.active_page()
+            .map(|page| {
+                page.paragraphs
+                    .iter()
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+    }
+
+    fn first_words(book: &ruelle_core::Book, n: usize) -> String {
+        active_page_text(book)
+            .split_whitespace()
+            .take(n)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// Rows above the notice strip that changed must be wholly paper: the
     /// notice overlay clears the full line box, never leaving half-cut glyphs.
     fn changed_rows_above_are_paper(
@@ -3630,6 +3677,247 @@ mod tests {
             cleared_a_line,
             "an overlapping text line must be cleared to paper by a notice"
         );
+    }
+
+    #[test]
+    fn book_chapter_switch_never_reflows_and_off_switch_keeps_first_words() {
+        let state = long_reader_state(None);
+        assert_eq!(
+            state.typography.footer_progress,
+            FooterProgress::Off,
+            "pure page is the default"
+        );
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+        shell.apply_action(Action::NextPage, &mut display);
+
+        let off_frame = shell.state.page_frame.expect("frame");
+        let off_first_words = first_words(shell.state.active_book().unwrap(), 3);
+        assert!(!off_first_words.is_empty());
+
+        // Moving off the pure page starts the footer strip and preserves the
+        // first visible words through re-anchored pagination.
+        display.log.clear();
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Book),
+            &mut display,
+        );
+        assert_eq!(shell.state.typography.footer_progress, FooterProgress::Book);
+        assert_eq!(
+            display.log.last().map(|(_, mode)| *mode),
+            Some(RefreshMode::Partial)
+        );
+        let book_frame = shell.state.page_frame.expect("frame");
+        assert_ne!(book_frame, off_frame);
+        let on_first_words = first_words(shell.state.active_book().unwrap(), 3);
+        assert!(
+            active_page_text(shell.state.active_book().unwrap()).contains(&off_first_words),
+            "off -> Book kept the page containing {off_first_words:?}, now {on_first_words:?}"
+        );
+
+        // Book <-> Chapter share the exact frame and pagination: zero reflow.
+        let locators = |shell: &Shell| -> Vec<String> {
+            shell
+                .state
+                .active_book()
+                .unwrap()
+                .pages
+                .iter()
+                .map(|p| p.locator.clone())
+                .collect()
+        };
+        let book_pages = locators(&shell);
+        let book_page = shell.state.active_book().unwrap().current_page;
+        let book_total = shell.state.active_book().unwrap().total_pages;
+        let book_first_words = first_words(shell.state.active_book().unwrap(), 3);
+        display.log.clear();
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Chapter),
+            &mut display,
+        );
+        assert_eq!(
+            shell.state.typography.footer_progress,
+            FooterProgress::Chapter
+        );
+        assert_eq!(shell.state.page_frame.expect("frame"), book_frame);
+        assert_eq!(locators(&shell), book_pages);
+        assert_eq!(shell.state.active_book().unwrap().current_page, book_page);
+        assert_eq!(shell.state.active_book().unwrap().total_pages, book_total);
+        assert_eq!(
+            first_words(shell.state.active_book().unwrap(), 3),
+            book_first_words
+        );
+        assert_eq!(
+            display.log.last().map(|(_, mode)| *mode),
+            Some(RefreshMode::Partial)
+        );
+
+        // Back to Off restores the full-height frame and keeps the visible words.
+        shell.apply_action(Action::SetFooterProgress(FooterProgress::Off), &mut display);
+        assert_eq!(shell.state.typography.footer_progress, FooterProgress::Off);
+        assert_eq!(shell.state.page_frame.expect("frame"), off_frame);
+        assert!(
+            active_page_text(shell.state.active_book().unwrap()).contains(&book_first_words),
+            "Chapter -> Off kept the page containing {book_first_words:?}"
+        );
+    }
+
+    #[test]
+    fn progress_footer_draws_in_its_compact_strip_only_when_enabled() {
+        let mut state = AppState::sample();
+        state.books[0].document =
+            std::sync::Arc::new(ruelle_core::reader::BookDocument::from_paragraphs(
+                "T",
+                "A",
+                "One",
+                vec!["Short page.".into()],
+            ));
+        state.books[0].loaded = true;
+        state.books[0].needs_download = false;
+        state.books[0].remote_percent = None;
+        state.books[0].repaginate(1072, 1448, &state.typography);
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let spec = display.spec();
+        let m = Metrics::for_dpi(spec.dpi);
+        let (strip_top, _) = screens::reader_progress_strip(m, spec.height as f32);
+        let strip_top = strip_top.floor() as usize;
+        let has_ink_in_strip = |pixels: &[u8]| -> bool {
+            let row_bytes = spec.width as usize * 4;
+            pixels[strip_top * row_bytes..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
+        };
+
+        assert!(!has_ink_in_strip(&display.pixels), "Off has no footer");
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Book),
+            &mut display,
+        );
+        assert!(
+            has_ink_in_strip(&display.pixels),
+            "Book draws the progress rule and readout"
+        );
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Chapter),
+            &mut display,
+        );
+        assert!(
+            has_ink_in_strip(&display.pixels),
+            "Chapter draws the chapter progress rule and readout"
+        );
+        shell.apply_action(Action::SetFooterProgress(FooterProgress::Off), &mut display);
+        assert!(!has_ink_in_strip(&display.pixels), "Off leaves no footer");
+    }
+
+    #[test]
+    fn transient_notices_override_the_progress_strip_without_reflow() {
+        let mut state = long_reader_state(Some(44));
+        state.typography.footer_progress = FooterProgress::Book;
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        assert!(shell.hit_center(&Action::DismissRemoteProgress).is_some());
+        let spec = display.spec();
+        let m = Metrics::for_dpi(spec.dpi);
+        let (strip_top, _) = screens::reader_progress_strip(m, spec.height as f32);
+        let strip_top = strip_top.floor() as usize;
+        let locators = |shell: &Shell| -> Vec<String> {
+            shell
+                .state
+                .active_book()
+                .unwrap()
+                .pages
+                .iter()
+                .map(|p| p.locator.clone())
+                .collect()
+        };
+        let pages = locators(&shell);
+        let page = shell.state.active_book().unwrap().current_page;
+        let row_bytes = spec.width as usize * 4;
+        let strip_changed = |a: &[u8], b: &[u8]| -> bool {
+            a[strip_top * row_bytes..] != b[strip_top * row_bytes..]
+        };
+
+        let with_remote = display.pixels.clone();
+        shell.apply_action(Action::DismissRemoteProgress, &mut display);
+        assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
+        let with_footer = display.pixels.clone();
+        assert!(
+            strip_changed(&with_remote, &with_footer),
+            "clearing the notice brings the progress footer back"
+        );
+        assert_eq!(locators(&shell), pages, "remote notice did not repaginate");
+        assert_eq!(shell.state.active_book().unwrap().current_page, page);
+
+        // Jump-back chip takes the same strip over, then yields to the footer.
+        let target = (shell.state.active_book().unwrap().total_pages - 1).min(4);
+        assert!(shell.state.jump_to_page(target));
+        shell.render(&mut display, RefreshMode::Full);
+        assert!(shell.hit_center(&Action::JumpBack).is_some());
+        let with_chip = display.pixels.clone();
+        shell.apply_action(Action::DismissJumpBack, &mut display);
+        let with_footer = display.pixels.clone();
+        assert!(
+            strip_changed(&with_chip, &with_footer),
+            "clearing the chip brings the progress footer back"
+        );
+        assert_eq!(locators(&shell), pages, "jump-back chip did not repaginate");
+        assert_eq!(shell.state.active_book().unwrap().current_page, target);
+    }
+
+    #[test]
+    fn footer_progress_choice_persists_across_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        state.books.push(AppState::sample().books.remove(0));
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Book),
+            &mut display,
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgress::Book);
+        let mut shell = Shell::new(reopened, FontPack::load_default().expect("fonts embedded"));
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(
+            Action::SetFooterProgress(FooterProgress::Chapter),
+            &mut display,
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgress::Chapter);
+    }
+
+    #[test]
+    fn reader_overlay_shows_chapter_progress_with_footer_off() {
+        let state = long_reader_state(None);
+        assert_eq!(state.typography.footer_progress, FooterProgress::Off);
+        let mut shell = Shell::new(state, FontPack::load_default().expect("fonts embedded"));
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+        assert!(shell.state.reader_overlay_open);
+        #[cfg(debug_assertions)]
+        {
+            let texts: Vec<&str> = shell
+                .recorded_text_boxes()
+                .iter()
+                .map(|tb| tb.text.as_str())
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.starts_with("p. 1 of ")
+                    && (t.contains("pp. left in ch.") || t.contains("p. left in ch."))),
+                "reader overlay must show chapter progress with footer Off: {texts:?}"
+            );
+        }
     }
 
     #[test]
@@ -5212,6 +5500,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn display_sheet_light_tab_progress_row_fits_with_warmth_or_not_at_both_dpis() {
+        for profile in [DeviceProfile::ClaraBw, DeviceProfile::Elipsa2e] {
+            for warmth in [true, false] {
+                let mut state = AppState::sample();
+                state.display_tab = DisplayTab::Light;
+                let mut shell = Shell::new(state, fonts_for());
+                let mut display = TestDisplay::new(profile);
+                display.spec.has_warmth = warmth;
+                shell.apply_action(Action::OpenBook(0), &mut display);
+                shell.apply_action(Action::ToggleReaderOverlay, &mut display);
+                shell.apply_action(Action::ToggleTypography, &mut display);
+                assert_eq!(shell.state.display_tab, DisplayTab::Light);
+                let h = display.spec().height as f32;
+                let sheet = shell
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.action == Action::Noop && z.rect.y as f32 > h * 0.5)
+                    .expect("sheet hit zone")
+                    .rect;
+                assert_eq!(sheet.y + sheet.height, display.spec().height);
+                assert!(
+                    (sheet.height as f32) <= (h * 0.40).floor() + 1.0,
+                    "{profile:?} warmth={warmth}: sheet height {} > 40% of {h}",
+                    sheet.height
+                );
+                for mode in [
+                    FooterProgress::Off,
+                    FooterProgress::Book,
+                    FooterProgress::Chapter,
+                ] {
+                    let (x, y) = shell
+                        .hit_center(&Action::SetFooterProgress(mode))
+                        .unwrap_or_else(|| panic!("missing {mode:?} choice"));
+                    assert!((y as f32) >= sheet.y as f32 + 0.0);
+                    assert!((y as f32) < (sheet.y + sheet.height) as f32);
+                    let _ = x;
+                }
+                let has_warmth_row = shell
+                    .slider_zones
+                    .iter()
+                    .any(|z| z.kind == SliderKind::Warmth);
+                assert_eq!(has_warmth_row, warmth);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_display_progress_row_updates_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ruelle.db");
+        let mut state = AppState::open(&db, 1072, 1448).expect("open");
+        state.books.push(AppState::sample().books.remove(0));
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        assert_eq!(shell.state.typography.footer_progress, FooterProgress::Off);
+        for mode in [
+            FooterProgress::Off,
+            FooterProgress::Book,
+            FooterProgress::Chapter,
+        ] {
+            assert!(
+                shell.hit_center(&Action::SetFooterProgress(mode)).is_some(),
+                "Settings Display offers {mode:?}"
+            );
+        }
+        let (x, y) = shell
+            .hit_center(&Action::SetFooterProgress(FooterProgress::Chapter))
+            .expect("Chapter choice");
+        display.log.clear();
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(
+            shell.state.typography.footer_progress,
+            FooterProgress::Chapter
+        );
+        assert_eq!(
+            display.log.last().map(|(_, mode)| *mode),
+            Some(RefreshMode::Partial)
+        );
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgress::Chapter);
+
+        let mut shell = Shell::new(reopened, fonts_for());
+        shell.apply_action(Action::OpenSettings, &mut display);
+        let (x, y) = shell
+            .hit_center(&Action::SetFooterProgress(FooterProgress::Book))
+            .expect("Book choice");
+        assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
+        assert_eq!(shell.state.typography.footer_progress, FooterProgress::Book);
+        let reopened = AppState::open(&db, 1072, 1448).expect("reopen");
+        assert_eq!(reopened.typography.footer_progress, FooterProgress::Book);
     }
 
     fn fonts_for() -> FontPack {

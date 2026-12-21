@@ -1,7 +1,7 @@
 use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Document, Object, Stream};
 use ruelle_core::reader::Typeface;
-use ruelle_core::{AppState, PdfViewMode, PdfZoom, Screen};
+use ruelle_core::{AppState, FooterProgress, PdfViewMode, PdfZoom, Screen};
 use ruelle_platform::{
     DeviceProfile, Display, DisplaySpec, HardwareButton, InputEvent, Rect, RefreshMode,
 };
@@ -305,6 +305,60 @@ fn pdf_text_view_overlays_the_notice_and_page_view_stays_clean() {
     assert!(shell.state.books[0].is_pdf_page_view());
     assert!(shell.hit_center(&Action::DismissRemoteProgress).is_none());
     assert!(shell.hit_center(&Action::JumpToRemoteProgress).is_none());
+}
+
+#[test]
+fn pdf_text_view_draws_the_optional_progress_footer_without_book_chapter_reflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("progress.pdf");
+    text_pdf(&pdf);
+    let mut state = state_with_pdf(dir.path(), &pdf);
+    state.typography.footer_progress = FooterProgress::Book;
+    let mut shell = Shell::new(state, FontPack::load_default().unwrap());
+    let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Text), &mut display);
+    wait_for(&mut shell, &mut display, |shell, _| {
+        shell.state.books[0].pdf_text_loaded
+    });
+    let spec = display.spec();
+    let pixel_has_ink = |pixels: &[u8]| {
+        // 300 PPI: the compact progress strip is the last 56 px.
+        let strip_top = spec.height as usize - 56;
+        let row_bytes = spec.width as usize * 4;
+        pixels[strip_top * row_bytes..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
+    };
+    assert!(
+        pixel_has_ink(&display.pixels),
+        "PDF Text view draws the Book progress footer"
+    );
+    let book = &shell.state.books[0];
+    let locators: Vec<String> = book.pages.iter().map(|p| p.locator.clone()).collect();
+    let (page, total) = (book.current_page, book.total_pages);
+    display.flushes.clear();
+    shell.apply_action(
+        Action::SetFooterProgress(FooterProgress::Chapter),
+        &mut display,
+    );
+    assert_eq!(display.flushes.last().copied(), Some(RefreshMode::Partial));
+    let book = &shell.state.books[0];
+    assert_eq!(
+        book.pages
+            .iter()
+            .map(|p| p.locator.clone())
+            .collect::<Vec<_>>(),
+        locators
+    );
+    assert_eq!(book.current_page, page);
+    assert_eq!(book.total_pages, total);
+    assert!(
+        pixel_has_ink(&display.pixels),
+        "PDF Text view draws the Chapter progress footer"
+    );
 }
 
 #[test]

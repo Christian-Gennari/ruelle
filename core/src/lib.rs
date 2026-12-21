@@ -11,6 +11,7 @@ use pdf_page::PdfBook;
 pub use pdf_page::{PdfViewMode, PdfZoom};
 
 use chrono::Utc;
+pub use reader::FooterProgress;
 use reader::{
     BookDocument, BookFormat, BookSearchResults, Layout, LineMeasure, PageFrame, Paginator,
     RenderedPage, TypographySettings,
@@ -812,7 +813,12 @@ impl Book {
     }
 
     /// Returns `(pages_left, chapter_percent)` for the current chapter.
+    /// A single-page chapter (or a book with no rendered pages) reports 0 pages
+    /// left and 100 percent; the last page of any chapter does too.
     pub fn chapter_progress(&self) -> (usize, u8) {
+        if let Some((pages_left, _, pct)) = self.chapter_progress_at(self.current_page) {
+            return (pages_left, pct);
+        }
         let (first, last) = self.current_chapter_bounds();
         let cur = self.current_page.clamp(first, last);
         let pages_left = last.saturating_sub(cur);
@@ -821,6 +827,38 @@ impl Book {
             .checked_div(span)
             .map_or(100, |p| p.min(100) as u8);
         (pages_left, pct)
+    }
+
+    /// Chapter progress for an arbitrary rendered page: `(pages_left,
+    /// chapter_pages, chapter_percent)`. `None` when the page does not exist
+    /// (for example a PDF in Page view before text extraction).
+    pub fn chapter_progress_at(&self, page_index: usize) -> Option<(usize, usize, u8)> {
+        let page = self.pages.get(page_index)?;
+        let (first, last) = self
+            .chapter_page_ranges
+            .get(page.chapter_index)
+            .copied()
+            .or_else(|| {
+                let first = self
+                    .pages
+                    .iter()
+                    .position(|p| p.chapter_index == page.chapter_index)?;
+                let last = self
+                    .pages
+                    .iter()
+                    .rposition(|p| p.chapter_index == page.chapter_index)?;
+                Some((first, last))
+            })?;
+        if first > last || page_index < first || page_index > last {
+            return None;
+        }
+        let chapter_pages = last - first + 1;
+        let pages_left = last - page_index;
+        let span = last - first;
+        let pct = ((page_index - first) * 100)
+            .checked_div(span)
+            .map_or(100, |p| p.min(100) as u8);
+        Some((pages_left, chapter_pages, pct))
     }
 
     /// Full-text in-memory search across the loaded book (#75).
@@ -1520,19 +1558,25 @@ impl AppState {
 
     pub fn from_store(store: RuelleStore, viewport_w: u32, viewport_h: u32) -> store::Result<Self> {
         let typography_raw = store.get_kv("typography")?;
-        let legacy_page_chrome = typography_raw.as_deref().is_some_and(|raw| {
-            serde_json::from_str::<serde_json::Value>(raw)
-                .ok()
-                .and_then(|v| v.get("page_chrome").and_then(|b| b.as_bool()))
-                == Some(true)
-        });
-        let typography = typography_raw
+        let legacy_json = typography_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let legacy_page_chrome = legacy_json
+            .as_ref()
+            .and_then(|v| v.get("page_chrome").and_then(|b| b.as_bool()))
+            == Some(true);
+        // Pre-full-screen settings stored an explicit `page_chrome` switch and
+        // the old footer choice. That chrome is retired; the reintroduced
+        // Progress footer starts Off (pure page) for upgraded positions.
+        let legacy_chrome_settings = legacy_json
+            .as_ref()
+            .is_some_and(|v| v.get("page_chrome").is_some());
+        let mut typography = typography_raw
             .as_deref()
             .and_then(|json| serde_json::from_str::<TypographySettings>(json).ok())
             .unwrap_or_default();
-        if legacy_page_chrome {
-            // Rewrite the saved settings in the new shape so the migration
-            // runs only once.
+        if legacy_chrome_settings {
+            typography.footer_progress = FooterProgress::Off;
             if let Ok(json) = serde_json::to_string(&typography) {
                 let _ = store.set_kv("typography", &json);
             }
@@ -4930,6 +4974,17 @@ impl AppState {
         self.persist_typography();
     }
 
+    /// Persist the quiet footer preference without repaginating. `Book` and
+    /// `Chapter` share one page frame; switching between `Off` and a visible
+    /// footer changes the frame, so the shell calls `adjust_typography` for
+    /// that transition to keep the first visible words on screen.
+    pub fn set_footer_progress(&mut self, mode: FooterProgress) {
+        if self.typography.footer_progress != mode {
+            self.typography.footer_progress = mode;
+            self.persist_typography();
+        }
+    }
+
     pub fn toggle_sleep_screen_mode(&mut self) {
         self.sleep_screen_mode = self.sleep_screen_mode.toggle();
         let _ = self
@@ -7000,11 +7055,58 @@ mod tests {
         assert_eq!(state.typography.margin_px, 88);
         assert_eq!(state.typography.full_refresh_interval, 12);
         assert!(state.typography.night_mode);
+        assert_eq!(
+            state.typography.footer_progress,
+            FooterProgress::Off,
+            "old page chrome migrates to the pure-page default"
+        );
         assert!(state.legacy_page_chrome);
         let store = RuelleStore::open(&db).unwrap();
         let saved = store.get_kv("typography").unwrap().unwrap();
         assert!(!saved.contains("page_chrome"));
-        assert!(!saved.contains("footer_progress"));
+        assert!(saved.contains(r#""footer_progress":"off""#), "{saved}");
+    }
+
+    #[test]
+    fn chapter_progress_handles_single_page_chapters_last_pages_and_empty_books() {
+        let page = |i: usize, chapter: usize| RenderedPage {
+            global_page_index: i,
+            chapter_index: chapter,
+            chapter_title: format!("Chapter {chapter}"),
+            locator: format!("epubcfi(/6/{}!/4/2/1:0)", chapter * 2 + 2),
+            paragraphs: Vec::new(),
+        };
+        let mut book = AppState::sample().books[0].clone();
+
+        // Single-page chapter: 0 pages left, 100%.
+        book.pages = Arc::new(vec![page(0, 0), page(1, 1)]);
+        book.chapter_page_ranges = Arc::new(vec![(0, 0), (1, 1)]);
+        book.total_pages = 2;
+        book.current_page = 0;
+        assert_eq!(book.chapter_progress(), (0, 100));
+        assert_eq!(book.chapter_progress_at(1), Some((0, 1, 100)));
+
+        // Three-page chapter: start, middle, and last page.
+        book.pages = Arc::new(vec![page(0, 0), page(1, 0), page(2, 0)]);
+        book.chapter_page_ranges = Arc::new(vec![(0, 2)]);
+        book.total_pages = 3;
+        book.current_page = 0;
+        assert_eq!(book.chapter_progress(), (2, 0));
+        assert_eq!(book.chapter_progress_at(1), Some((1, 3, 50)));
+        book.current_page = 2;
+        assert_eq!(book.chapter_progress(), (0, 100));
+        assert_eq!(book.chapter_progress_at(2), Some((0, 3, 100)));
+        assert_eq!(book.chapter_progress_at(5), None);
+
+        // Empty or unchaptered PDF book (no rendered pages): safe fallback.
+        book.pages = Arc::new(Vec::new());
+        book.chapter_page_ranges = Arc::new(Vec::new());
+        book.total_pages = 0;
+        book.current_page = 0;
+        assert_eq!(book.chapter_progress(), (0, 100));
+        assert_eq!(book.chapter_progress_at(0), None);
+        book.total_pages = 1;
+        assert_eq!(book.chapter_progress(), (0, 100));
     }
 
     struct HalfWidthMeasure;

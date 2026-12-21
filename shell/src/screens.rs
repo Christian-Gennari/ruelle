@@ -11,7 +11,7 @@ use crate::ui::{
     CONTROL_COL, NAV_H, TAP_H,
 };
 use crate::{Action, FontPack, Metrics, NotesLayout, Shell, SliderKind, SliderZone};
-use ruelle_core::reader::{BookFormat, Typeface};
+use ruelle_core::reader::{BookFormat, FooterProgress, Typeface};
 use ruelle_core::{
     DisplayTab, DownloadPolicy, HighlightPlace, LibraryFilter, NotesFilter, PdfViewMode, PdfZoom,
     Screen, SettingsTab, SleepScreenMode, WifiEditField,
@@ -2226,7 +2226,7 @@ impl Shell {
         } else {
             None
         };
-        let frame = reader_page_frame(m, h, font_size);
+        let frame = reader_page_frame(m, h, font_size, scaled_typo.footer_progress);
         let mut line_bands: Vec<(f32, f32)> = Vec::new();
 
         let mut y = frame.first_baseline;
@@ -2534,6 +2534,8 @@ impl Shell {
                 self.draw_jump_back_strip(pixmap, m, w, margin, back_page, &line_bands);
             } else if let Some(remote_pct) = remote_banner_pct {
                 self.draw_remote_progress_strip(pixmap, m, w, margin, remote_pct, &line_bands);
+            } else if scaled_typo.footer_progress.is_visible() {
+                self.draw_progress_footer(pixmap, m, w, margin, &book, scaled_typo.footer_progress);
             }
         }
 
@@ -2715,6 +2717,73 @@ impl Shell {
             close_w,
             strip_h,
             Action::DismissJumpBack,
+        );
+    }
+
+    /// Quiet optional progress footer in the compact strip below the page:
+    /// a fine rule across the reading width and a small Hanken Grotesk
+    /// readout. `Book` shows page and book percent; `Chapter` shows pages
+    /// left in the chapter and chapter percent. No boxes, no touch target.
+    fn draw_progress_footer(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        w: f32,
+        margin: f32,
+        book: &ruelle_core::Book,
+        mode: FooterProgress,
+    ) {
+        let h = pixmap.height() as f32;
+        let (strip_top, _) = reader_progress_strip(m, h);
+        let (fraction, left, right) = match mode {
+            FooterProgress::Off => return,
+            FooterProgress::Book => {
+                let pct = book.percent.min(100);
+                (
+                    pct as f32 / 100.0,
+                    format!(
+                        "p. {} of {}",
+                        book.current_page + 1,
+                        book.total_pages.max(1)
+                    ),
+                    format!("{pct}%"),
+                )
+            }
+            FooterProgress::Chapter => {
+                let (pages_left, pct) = book.chapter_progress();
+                let left = match pages_left {
+                    0 => "End of chapter".to_string(),
+                    1 => "1 page left in chapter".to_string(),
+                    n => format!("{n} pages left in chapter"),
+                };
+                (pct as f32 / 100.0, left, format!("{pct}%"))
+            }
+        };
+        let feature_w = (w - margin * 2.0).max(0.0);
+        let rule_y = strip_top + m.px(12.0);
+        fill_rect(pixmap, margin, rule_y, feature_w, m.px(2.0), ink::wash());
+        let filled_w = feature_w * fraction.clamp(0.0, 1.0);
+        if filled_w > 0.0 {
+            fill_rect(
+                pixmap,
+                margin,
+                rule_y - m.px(1.0),
+                filled_w,
+                m.px(3.0),
+                ink::faint(),
+            );
+        }
+        let label_s = m.sp(18.0);
+        let label_base = strip_top + m.px(42.0);
+        self.caps(pixmap, &left, label_s, margin, label_base, ink::faint());
+        let right_w = self.caps_width(&right, label_s);
+        self.caps(
+            pixmap,
+            &right,
+            label_s,
+            w - margin - right_w,
+            label_base,
+            ink::faint(),
         );
     }
 
@@ -3960,8 +4029,29 @@ impl Shell {
             } else {
                 book.percent
             };
-            let preview_line =
-                format!("p. {} of {} · {}%", preview_page + 1, book.total_pages, pct);
+            let preview_line = {
+                let base = format!(
+                    "p. {} of {} · {}%",
+                    preview_page + 1,
+                    book.total_pages.max(1),
+                    pct
+                );
+                let chapter = if book.is_pdf_page_view() {
+                    None
+                } else {
+                    book.chapter_progress_at(preview_page).map(
+                        |(pages_left, _, _)| match pages_left {
+                            0 => "End of chapter".to_string(),
+                            1 => "1 p. left in ch.".to_string(),
+                            n => format!("{n} pp. left in ch."),
+                        },
+                    )
+                };
+                match chapter {
+                    Some(chapter) => format!("{base} · {chapter}"),
+                    None => base,
+                }
+            };
             self.text_fit(
                 pixmap,
                 &self.fonts.serif.clone(),
@@ -4021,8 +4111,10 @@ impl Shell {
         let pdf_page_view = active_book.as_ref().is_some_and(|b| b.is_pdf_page_view());
         let pdf_text_ready = active_book.as_ref().is_some_and(|b| b.pdf_text_ready());
         let show_pdf_rows_on_text = is_pdf && (pdf_page_view || !pdf_text_ready);
-        let show_view_on_light = is_pdf && !pdf_page_view && pdf_text_ready && pdf_has_text;
-        let light_base = if self.has_warmth { 3 } else { 2 };
+        // Progress adds one row: Brightness, optional Warmth, Page, Progress.
+        // PDF Text view's `Page` link in the header already returns to Page
+        // view, so the Light tab does not add another row for it.
+        let light_rows = if self.has_warmth { 4 } else { 3 };
         let row_count = match tab {
             DisplayTab::Text => {
                 if show_pdf_rows_on_text {
@@ -4041,7 +4133,7 @@ impl Shell {
                     4
                 }
             }
-            DisplayTab::Light => light_base + if show_view_on_light { 1 } else { 0 },
+            DisplayTab::Light => light_rows,
         };
         let desired = top_rule + head_h + row_h * row_count as f32 + bottom_pad;
         let max_sh = (h * 0.40).floor();
@@ -4442,37 +4534,36 @@ impl Shell {
                 row_y += row_h;
             }
             self.draw_page_choice_row(pixmap, m, row_y, row_h, margin, control_x, control_w);
-            if show_view_on_light {
-                separator(pixmap, row_y);
-                row_y += row_h;
-                self.draw_display_choice_row(
-                    pixmap,
-                    m,
-                    row_y,
-                    row_h,
-                    "View",
-                    &[
-                        (
-                            "Page",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Page),
-                            Action::SetPdfViewMode(PdfViewMode::Page),
-                        ),
-                        (
-                            "Text",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Text),
-                            Action::SetPdfViewMode(PdfViewMode::Text),
-                        ),
-                    ],
-                    margin,
-                    label_s,
-                    control_x,
-                    control_w,
-                );
-            }
+            separator(pixmap, row_y);
+            row_y += row_h;
+            self.draw_display_choice_row(
+                pixmap,
+                m,
+                row_y,
+                row_h,
+                "Progress",
+                &[
+                    (
+                        "Off",
+                        typo.footer_progress == FooterProgress::Off,
+                        Action::SetFooterProgress(FooterProgress::Off),
+                    ),
+                    (
+                        "Book",
+                        typo.footer_progress == FooterProgress::Book,
+                        Action::SetFooterProgress(FooterProgress::Book),
+                    ),
+                    (
+                        "Chapter",
+                        typo.footer_progress == FooterProgress::Chapter,
+                        Action::SetFooterProgress(FooterProgress::Chapter),
+                    ),
+                ],
+                margin,
+                label_s,
+                control_x,
+                control_w,
+            );
         }
     }
 
@@ -6313,7 +6404,7 @@ impl Shell {
 
         match self.state.settings_tab {
             SettingsTab::Display => {
-                let total = if self.has_warmth { 5 } else { 4 };
+                let total = if self.has_warmth { 6 } else { 5 };
                 let mut idx = 0usize;
                 let mut row_y = rows_top;
                 let brightness = self.slider_display_value(SliderKind::Brightness);
@@ -6361,6 +6452,35 @@ impl Shell {
                 self.draw_page_choice_row(pixmap, m, row_y, row_h, margin, control_x, control_w);
                 // Tapping the row label keeps the old row-wide toggle reachable.
                 self.register_hit(margin, row_y, label_col, row_h, Action::ToggleNightMode);
+                if idx + 1 < total {
+                    sep(pixmap, row_y);
+                }
+                idx += 1;
+                row_y += row_h;
+                let footer_progress = self.state.typography.footer_progress;
+                let progress_options = [
+                    (FooterProgress::Off, "Off"),
+                    (FooterProgress::Book, "Book"),
+                    (FooterProgress::Chapter, "Chapter"),
+                ]
+                .map(|(mode, label)| {
+                    (
+                        label,
+                        footer_progress == mode,
+                        Some(Action::SetFooterProgress(mode)),
+                    )
+                });
+                self.draw_text_choice_row(
+                    pixmap,
+                    m,
+                    row_y,
+                    row_h,
+                    margin,
+                    "Progress",
+                    control_x,
+                    control_w,
+                    &progress_options,
+                );
                 if idx + 1 < total {
                     sep(pixmap, row_y);
                 }
@@ -8540,20 +8660,37 @@ pub(crate) fn reader_banner_strip(m: Metrics, screen_h: f32) -> (f32, f32) {
     (screen_h - height, height)
 }
 
+/// Compact bottom progress strip reserved when a reading footer is shown:
+/// a fine rule and a small readout, much shorter than the `TAP_H` notice
+/// strip so the page keeps nearly all its text space.
+pub(crate) fn reader_progress_strip(m: Metrics, screen_h: f32) -> (f32, f32) {
+    let height = m.px(56.0);
+    (screen_h - height, height)
+}
+
 /// Body text frame of the reader page; shared with the paginator so a page
-/// never holds more lines than the reader draws. Reading is full-screen, with
-/// balanced narrow paper margins above the first line and below the last
-/// line's descender. No bottom strip is permanently reserved.
+/// never holds more lines than the reader draws. With `FooterProgress::Off`
+/// reading is full-screen with balanced narrow paper margins above the first
+/// line and below the last line's descender. `Book` and `Chapter` share the
+/// exact same compact progress-strip frame, so switching between them never
+/// reflows text.
 pub(crate) fn reader_page_frame(
     m: Metrics,
     screen_h: f32,
     font_px: f32,
+    footer_progress: FooterProgress,
 ) -> ruelle_core::reader::PageFrame {
+    let last_baseline = if footer_progress.is_visible() {
+        let (strip_top, _) = reader_progress_strip(m, screen_h);
+        strip_top - font_px * 0.32 - m.px(10.0)
+    } else {
+        screen_h - m.px(36.0) - font_px * 0.32
+    };
     ruelle_core::reader::PageFrame {
         first_baseline: m.px(36.0) + font_px,
         // Line boxes reach 0.32 em below the baseline (see line bands), so
         // the bottom paper clearance matches the 36 px top clearance.
-        last_baseline: screen_h - m.px(36.0) - font_px * 0.32,
+        last_baseline,
         paragraph_gap: font_px * 0.52,
     }
 }
@@ -8587,10 +8724,11 @@ fn erase_lines_overlapping(
 mod tests {
     use super::{
         display_note, erase_lines_overlapping, notes_content_hash, passage_height_for,
-        reader_banner_strip, reader_page_frame, roman,
+        reader_banner_strip, reader_page_frame, reader_progress_strip, roman,
     };
     use crate::draw::{fill_rect, ink};
     use crate::{FontPack, Metrics};
+    use ruelle_core::reader::FooterProgress;
     use ruelle_core::AppState;
     use tiny_skia::Pixmap;
 
@@ -8609,7 +8747,7 @@ mod tests {
             assert!((strip_h - m.px(crate::ui::TAP_H)).abs() < 0.01);
             for base_font in [36.0f32, 48.0, 84.0] {
                 let font = base_font * dpi as f32 / 300.0;
-                let frame = reader_page_frame(m, screen_h, font);
+                let frame = reader_page_frame(m, screen_h, font, FooterProgress::Off);
                 let expected_first = m.px(36.0) + font;
                 let expected_last = screen_h - m.px(36.0) - font * 0.32;
                 assert!((frame.first_baseline - expected_first).abs() < 0.01);
@@ -8631,6 +8769,29 @@ mod tests {
                     new_lines > old_lines,
                     "dpi={dpi} font={font}: {new_lines} lines vs old {old_lines}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn reader_page_frame_reserves_compact_strip_for_book_and_chapter_only() {
+        for (dpi, screen_h) in [(300u16, 1448.0f32), (227, 1872.0)] {
+            let m = Metrics::for_dpi(dpi);
+            let (strip_top, strip_h) = reader_progress_strip(m, screen_h);
+            assert!((strip_h - m.px(56.0)).abs() < 0.01);
+            assert!(strip_h < m.px(crate::ui::TAP_H));
+            assert!((strip_top - (screen_h - strip_h)).abs() < 0.01);
+            for base_font in [36.0f32, 48.0, 84.0] {
+                let font = base_font * dpi as f32 / 300.0;
+                let off = reader_page_frame(m, screen_h, font, FooterProgress::Off);
+                let book = reader_page_frame(m, screen_h, font, FooterProgress::Book);
+                let chapter = reader_page_frame(m, screen_h, font, FooterProgress::Chapter);
+                assert_eq!(book, chapter, "Book and Chapter share one frame");
+                assert!(book.last_baseline < off.last_baseline);
+                assert_eq!(book.first_baseline, off.first_baseline);
+                let expected = strip_top - font * 0.32 - m.px(10.0);
+                assert!((book.last_baseline - expected).abs() < 0.01);
+                assert!(book.last_baseline + font * 0.32 <= strip_top - m.px(10.0) + 0.01);
             }
         }
     }
