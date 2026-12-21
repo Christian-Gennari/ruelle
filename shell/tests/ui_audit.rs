@@ -510,6 +510,10 @@ enum Scenario {
     AnnotationManyTopics,
     AnnotationEmptyNote,
     AnnotationExtreme,
+    DefinitionFound,
+    DefinitionNotFound,
+    DefinitionNoDictionary,
+    DefinitionManySenses,
     TopicPicker,
     TopicPickerCreate,
     NoteComposer,
@@ -604,6 +608,10 @@ impl Scenario {
             Self::AnnotationManyTopics => "annotation-many-topics",
             Self::AnnotationEmptyNote => "annotation-empty-note",
             Self::AnnotationExtreme => "annotation-extreme",
+            Self::DefinitionFound => "definition-found",
+            Self::DefinitionNotFound => "definition-not-found",
+            Self::DefinitionNoDictionary => "definition-no-dictionary",
+            Self::DefinitionManySenses => "definition-many-senses",
             Self::TopicPicker => "topic-picker",
             Self::TopicPickerCreate => "topic-picker-create",
             Self::NoteComposer => "note-composer",
@@ -698,6 +706,10 @@ const ALL_SCENARIOS: &[Scenario] = &[
     Scenario::AnnotationManyTopics,
     Scenario::AnnotationEmptyNote,
     Scenario::AnnotationExtreme,
+    Scenario::DefinitionFound,
+    Scenario::DefinitionNotFound,
+    Scenario::DefinitionNoDictionary,
+    Scenario::DefinitionManySenses,
     Scenario::TopicPicker,
     Scenario::TopicPickerCreate,
     Scenario::NoteComposer,
@@ -1089,6 +1101,75 @@ fn build_scenario(
             state.highlights[0].synced = false;
             state.active_highlight_index = Some(0);
             state.annotation_sheet_open = true;
+        }
+        Scenario::DefinitionFound
+        | Scenario::DefinitionNotFound
+        | Scenario::DefinitionNoDictionary
+        | Scenario::DefinitionManySenses => {
+            open_reader(&mut state, 0);
+            state.definition_sheet_open = true;
+            state.annotation_sheet_open = false;
+            state.definition_word = "retreats".into();
+            state.definition_target = Some(ruelle_core::DefinitionTarget {
+                book_id: "b-meditations".into(),
+                chapter_index: 0,
+                paragraph_index: 0,
+                start_char: Some(9),
+                end_char: Some(17),
+                raw_word: "retreats".into(),
+                selected_text: "retreats".into(),
+            });
+            state.definition_lookup = Some(match scenario {
+                Scenario::DefinitionFound => {
+                    ruelle_core::dictionary::DictionaryLookup::Found(
+                        ruelle_core::dictionary::DictionaryEntry {
+                            queried: "retreats".into(),
+                            headword: "retreat".into(),
+                            inflected_from: Some("retreats".into()),
+                            senses: vec![
+                                ruelle_core::dictionary::DictionarySense {
+                                    pos: "noun".into(),
+                                    definition: "An act of moving back or withdrawing, especially to a quiet or sheltered place.".into(),
+                                },
+                                ruelle_core::dictionary::DictionarySense {
+                                    pos: "verb".into(),
+                                    definition: "Withdraw from a difficult or dangerous situation.".into(),
+                                },
+                            ],
+                            source_name: Some("English Dictionary".into()),
+                        },
+                    )
+                }
+                Scenario::DefinitionNotFound => {
+                    ruelle_core::dictionary::DictionaryLookup::NotFound {
+                        queried: "flibbertigibbet".into(),
+                        normalized: "flibbertigibbet".into(),
+                    }
+                }
+                Scenario::DefinitionNoDictionary => {
+                    ruelle_core::dictionary::DictionaryLookup::NoDictionary
+                }
+                Scenario::DefinitionManySenses => {
+                    let senses = (0..24)
+                        .map(|i| ruelle_core::dictionary::DictionarySense {
+                            pos: if i % 2 == 0 { "noun".into() } else { "verb".into() },
+                            definition: format!(
+                                "Sense {i}: a deliberately long offline definition that wraps across several lines of the calm e-ink page and keeps enough text to exercise multi-page definition pagination cleanly."
+                            ),
+                        })
+                        .collect();
+                    ruelle_core::dictionary::DictionaryLookup::Found(
+                        ruelle_core::dictionary::DictionaryEntry {
+                            queried: "retreats".into(),
+                            headword: "retreat".into(),
+                            inflected_from: Some("retreats".into()),
+                            senses,
+                            source_name: Some("English Dictionary".into()),
+                        },
+                    )
+                }
+                _ => unreachable!("definition scenario"),
+            });
         }
         Scenario::TopicPicker => {
             open_reader(&mut state, 0);
@@ -1521,6 +1602,7 @@ fn is_backdrop(rect: Rect, action: &Action, spec: DisplaySpec) -> bool {
         Action::CloseReaderOverlay
         | Action::CloseStatusMenu
         | Action::CloseAnnotationSheet
+        | Action::CloseDefinition
         | Action::DismissAccents
         | Action::ToggleReaderOverlay
         | Action::PrevPage

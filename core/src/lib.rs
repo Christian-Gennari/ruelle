@@ -15,6 +15,7 @@ use reader::{
     BookDocument, BookFormat, BookSearchResults, Layout, LineMeasure, PageFrame, Paginator,
     RenderedPage, TypographySettings,
 };
+pub mod dictionary;
 pub mod hyphenation;
 pub mod layout;
 
@@ -1342,6 +1343,19 @@ impl Highlight {
     }
 }
 
+/// Text target remembered by the open Definition sheet so the reader can
+/// still save a highlight after a transient long-press highlight was removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionTarget {
+    pub book_id: String,
+    pub chapter_index: usize,
+    pub paragraph_index: usize,
+    pub start_char: Option<usize>,
+    pub end_char: Option<usize>,
+    pub raw_word: String,
+    pub selected_text: String,
+}
+
 /// `sync_kv` key holding the remembered edition choice per work (JSON map).
 const EDITION_CHOICES_KEY: &str = "edition_choices";
 
@@ -1382,6 +1396,16 @@ pub struct AppState {
     pub typography_sheet_open: bool,
     pub highlights_panel_open: bool,
     pub annotation_sheet_open: bool,
+    /// Highlight freshly auto-created by the current long-press, if any.
+    /// Cleared as soon as the reader modifies it or closes the sheet.
+    pub transient_highlight_id: Option<String>,
+    /// Offline word definition sheet state (zero network I/O).
+    pub dictionary: dictionary::DictionaryStore,
+    pub definition_sheet_open: bool,
+    pub definition_page: usize,
+    pub definition_word: String,
+    pub definition_lookup: Option<dictionary::DictionaryLookup>,
+    pub definition_target: Option<DefinitionTarget>,
     /// Preview page chosen on the reader overlay progress bar before confirming (#73).
     pub scrubber_preview_page: Option<usize>,
     /// True while the "Go to page" number keypad is open inside the reader overlay (#73).
@@ -1649,6 +1673,13 @@ impl AppState {
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: false,
+            transient_highlight_id: None,
+            dictionary: dictionary::DictionaryStore::new(),
+            definition_sheet_open: false,
+            definition_page: 0,
+            definition_word: String::new(),
+            definition_lookup: None,
+            definition_target: None,
             scrubber_preview_page: None,
             goto_page_open: false,
             goto_page_draft: String::new(),
@@ -2079,6 +2110,13 @@ impl AppState {
             typography_sheet_open: false,
             highlights_panel_open: false,
             annotation_sheet_open: true,
+            transient_highlight_id: None,
+            dictionary: dictionary::DictionaryStore::new(),
+            definition_sheet_open: false,
+            definition_page: 0,
+            definition_word: String::new(),
+            definition_lookup: None,
+            definition_target: None,
             scrubber_preview_page: None,
             goto_page_open: false,
             goto_page_draft: String::new(),
@@ -2301,6 +2339,16 @@ impl AppState {
 
     pub fn clear_status(&mut self) {
         self.status_banner = None;
+    }
+
+    /// Close and clear the offline definition sheet without touching reading
+    /// position, pagination, or network state.
+    pub fn clear_definition(&mut self) {
+        self.definition_sheet_open = false;
+        self.definition_page = 0;
+        self.definition_word.clear();
+        self.definition_lookup = None;
+        self.definition_target = None;
     }
 
     pub fn sync_state(&self) -> SyncState {

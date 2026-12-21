@@ -43,6 +43,34 @@ type SheetRows = Vec<Vec<SheetChip>>;
 type ParaHighlightMarks =
     std::collections::HashMap<usize, Vec<(usize, HighlightColour, Option<(usize, usize)>)>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefinitionLineStyle {
+    Pos,
+    Sense,
+    Message,
+}
+
+#[derive(Debug, Clone)]
+struct DefinitionLine {
+    style: DefinitionLineStyle,
+    text: String,
+    prefix: String,
+    indent: f32,
+    size: f32,
+    line_h: f32,
+    gap_before: f32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DefinitionLayout {
+    lines: Vec<DefinitionLine>,
+    pub(crate) pages: Vec<(usize, usize)>,
+    sheet_h: f32,
+    body_offset: f32,
+    pager_offset: f32,
+    has_pager: bool,
+}
+
 /// Read-only display form of a margin note: `[[Topic]]` and
 /// `[[Topic|label]]` show the topic name or label without brackets. Unclosed
 /// brackets show their content; empty brackets show nothing. Stored notes,
@@ -74,6 +102,33 @@ pub(crate) fn display_note(note: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn push_definition_message_lines(
+    font: &ab_glyph::FontArc,
+    m: Metrics,
+    message: &str,
+    body_w: f32,
+    lines: &mut Vec<DefinitionLine>,
+) {
+    let size = m.sp(28.0);
+    let wrapped = wrap_text(font, message, size, body_w);
+    let wrapped = if wrapped.is_empty() {
+        vec![message.to_string()]
+    } else {
+        wrapped
+    };
+    for text in wrapped {
+        lines.push(DefinitionLine {
+            style: DefinitionLineStyle::Message,
+            text,
+            prefix: String::new(),
+            indent: 0.0,
+            size,
+            line_h: size * 1.42,
+            gap_before: 0.0,
+        });
+    }
 }
 
 fn status_sheet_height(
@@ -2102,13 +2157,17 @@ impl Shell {
         let margin = scaled_typo.margin_px as f32;
         let max_w = w - margin * 2.0;
 
+        let definition_open = self.state.definition_sheet_open;
+        let definition_layout = definition_open.then(|| self.definition_layout(m, w, h));
         let active_hl = self
             .state
             .active_highlight_index
             .and_then(|i| self.state.highlights.get(i))
             .cloned();
 
-        let sheet_h = if self.state.annotation_sheet_open {
+        let sheet_h = if let Some(layout) = &definition_layout {
+            layout.sheet_h
+        } else if self.state.annotation_sheet_open {
             if let Some(hl) = &active_hl {
                 self.annotation_sheet_height(m, w, &book.id, hl)
             } else {
@@ -2121,8 +2180,10 @@ impl Shell {
         // Tap zones: left and right thirds turn pages; the centre third opens
         // and closes the reader menu. When the reader menu or annotation
         // sheet is open, page taps dismiss the modal rather than turning pages
-        // behind it.
-        if self.state.annotation_sheet_open {
+        // behind it. The Definition sheet's outside backdrop is registered
+        // after its header/body controls so it sits above page highlight hit
+        // zones only outside the sheet.
+        if self.state.annotation_sheet_open && !definition_open {
             self.register_hit(0.0, 0.0, w, h * 0.10, Action::ToggleReaderOverlay);
             self.register_hit(
                 0.0,
@@ -2131,7 +2192,7 @@ impl Shell {
                 (h - sheet_h - h * 0.10).max(m.px(80.0)),
                 Action::CloseAnnotationSheet,
             );
-        } else if !self.state.reader_overlay_open && !self.word_select_mode {
+        } else if !definition_open && !self.state.reader_overlay_open && !self.word_select_mode {
             let third = w / 3.0;
             self.register_hit(0.0, 0.0, third, h, Action::PrevPage);
             self.register_hit(third, 0.0, third, h, Action::ToggleReaderOverlay);
@@ -2156,6 +2217,7 @@ impl Shell {
         let font_size = scaled_typo.font_size_px;
         let line_h = font_size * scaled_typo.line_height;
         let remote_banner_pct = if !self.state.annotation_sheet_open
+            && !definition_open
             && !self.word_select_mode
             && !self.state.reader_overlay_open
             && !book.open_failed
@@ -2464,6 +2526,7 @@ impl Shell {
         // never reflows and no half-cut glyphs show. The newest action
         // (jump-back) has priority; the remote notice returns when it clears.
         let strips_visible = !self.state.annotation_sheet_open
+            && !definition_open
             && !self.state.reader_overlay_open
             && !self.word_select_mode;
         if strips_visible {
@@ -2478,7 +2541,14 @@ impl Shell {
             self.draw_reader_overlay(pixmap, m, &book, is_color, &line_bands);
         }
 
-        if self.state.annotation_sheet_open {
+        if let Some(layout) = &definition_layout {
+            let sy = (h - layout.sheet_h).max(0.0);
+            erase_lines_overlapping(pixmap, &line_bands, sy, h, 0.0, w);
+            self.draw_definition_sheet(pixmap, m, layout);
+            if sy > 0.0 {
+                self.register_hit(0.0, 0.0, w, sy, Action::CloseDefinition);
+            }
+        } else if self.state.annotation_sheet_open {
             if let Some(hl) = active_hl {
                 let sy = h - sheet_h;
                 erase_lines_overlapping(pixmap, &line_bands, sy, h, 0.0, w);
@@ -4731,6 +4801,27 @@ impl Shell {
             Action::StartWordSelection,
         );
 
+        // Quiet single-word dictionary lookup. Never shown for a multi-word
+        // paragraph or passage selection.
+        if ruelle_core::dictionary::is_lookup_word(&hl.selected_text) {
+            let def_label = "Define";
+            let def_w = measure_text(&self.fonts.sans_bold, def_label, m.sp(24.0));
+            let def_x = sw_x - m.px(52.0) - def_w;
+            let title_end = margin + self.caps_width("Highlight", m.sp(20.0));
+            if def_x > title_end + m.px(16.0) {
+                self.text_link(pixmap, m, def_label, def_x, sw_base);
+                let def_hit_w = (def_w + m.px(32.0)).max(m.px(TAP_H));
+                let def_hit_x = def_x - (def_hit_w - def_w) / 2.0;
+                self.register_hit(
+                    def_hit_x,
+                    header_top,
+                    def_hit_w,
+                    header_h,
+                    Action::DefineActiveWord,
+                );
+            }
+        }
+
         // Pens.
         let mut y = sy + top_rule + header_h;
         let gap_x = m.px(16.0);
@@ -4879,6 +4970,361 @@ impl Shell {
             bh,
             Action::DeleteActiveHighlight,
         );
+    }
+
+    // =====================================================================
+    // Offline word definition sheet (Issue #175)
+    // =====================================================================
+    pub(crate) fn definition_layout(&self, m: Metrics, w: f32, h: f32) -> DefinitionLayout {
+        use ruelle_core::dictionary::DictionaryLookup;
+        let margin = m.margin(w);
+        let body_w = (w - margin * 2.0).max(m.px(80.0));
+        let mut lines: Vec<DefinitionLine> = Vec::new();
+
+        match &self.state.definition_lookup {
+            Some(DictionaryLookup::Found(entry)) if !entry.senses.is_empty() => {
+                let def_size = m.sp(30.0);
+                let pos_size = m.sp(17.0);
+                let total = entry.senses.len();
+                let sense_indent = if total > 1 { m.px(42.0) } else { 0.0 };
+                let mut previous_pos: Option<String> = None;
+                for (index, sense) in entry.senses.iter().enumerate() {
+                    let pos_key = sense.pos.trim().to_lowercase();
+                    if previous_pos.as_deref() != Some(pos_key.as_str()) {
+                        let label = if sense.pos.trim().is_empty() {
+                            "UNKNOWN".to_string()
+                        } else {
+                            sense.pos.trim().to_uppercase()
+                        };
+                        lines.push(DefinitionLine {
+                            style: DefinitionLineStyle::Pos,
+                            text: label,
+                            prefix: String::new(),
+                            indent: 0.0,
+                            size: pos_size,
+                            line_h: pos_size * 1.5,
+                            gap_before: if lines.is_empty() { 0.0 } else { m.px(16.0) },
+                        });
+                        previous_pos = Some(pos_key);
+                    }
+                    let prefix = if total > 1 {
+                        format!("{}.", index + 1)
+                    } else {
+                        String::new()
+                    };
+                    let wrap_w = (body_w - sense_indent).max(m.px(80.0));
+                    let wrapped = wrap_text(&self.fonts.serif, &sense.definition, def_size, wrap_w);
+                    let wrapped = if wrapped.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        wrapped
+                    };
+                    for (line_index, text) in wrapped.into_iter().enumerate() {
+                        lines.push(DefinitionLine {
+                            style: DefinitionLineStyle::Sense,
+                            text,
+                            prefix: if line_index == 0 {
+                                prefix.clone()
+                            } else {
+                                String::new()
+                            },
+                            indent: sense_indent,
+                            size: def_size,
+                            line_h: def_size * 1.36,
+                            gap_before: if line_index == 0 { m.px(10.0) } else { 0.0 },
+                        });
+                    }
+                }
+            }
+            Some(DictionaryLookup::NotFound { queried, .. }) => {
+                let queried = queried.trim();
+                let message = if queried.is_empty() {
+                    "No definition found.".to_string()
+                } else {
+                    format!("No definition found for \"{queried}\".")
+                };
+                push_definition_message_lines(
+                    &self.fonts.serif_italic,
+                    m,
+                    &message,
+                    body_w,
+                    &mut lines,
+                );
+            }
+            _ => {
+                let message = "No offline English dictionary is installed. Add /mnt/onboard/dictionaries/en.dict.sqlite over USB.";
+                push_definition_message_lines(
+                    &self.fonts.serif_italic,
+                    m,
+                    message,
+                    body_w,
+                    &mut lines,
+                );
+            }
+        }
+
+        if lines.is_empty() {
+            lines.push(DefinitionLine {
+                style: DefinitionLineStyle::Message,
+                text: "No definition found.".to_string(),
+                prefix: String::new(),
+                indent: 0.0,
+                size: m.sp(28.0),
+                line_h: m.sp(28.0) * 1.42,
+                gap_before: 0.0,
+            });
+        }
+
+        let total_content: f32 = lines.iter().map(|l| l.gap_before + l.line_h).sum();
+        let top_rule = m.px(10.0);
+        let header_h = m.px(TAP_H);
+        let body_offset = top_rule + header_h + m.px(10.0);
+        let bottom_pad = m.px(18.0);
+        let pager_h = m.px(TAP_H);
+        let max_sheet_h = (h * 0.46).max(m.px(320.0)).min(h);
+
+        let (sheet_h, has_pager, body_h, pager_offset) =
+            if body_offset + total_content + bottom_pad <= max_sheet_h {
+                let sh = (body_offset + total_content + bottom_pad).min(max_sheet_h);
+                (sh, false, total_content, 0.0)
+            } else {
+                let body_h = (max_sheet_h - body_offset - pager_h - bottom_pad).max(m.px(80.0));
+                (
+                    max_sheet_h,
+                    true,
+                    body_h,
+                    max_sheet_h - bottom_pad - pager_h,
+                )
+            };
+
+        let mut pages: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        let mut used = 0.0f32;
+        for (index, line) in lines.iter().enumerate() {
+            let need = if index == start {
+                line.line_h
+            } else {
+                line.gap_before + line.line_h
+            };
+            if index > start && used + need > body_h + 0.01 {
+                pages.push((start, index));
+                start = index;
+                used = line.line_h;
+            } else {
+                used += need;
+            }
+        }
+        if start < lines.len() {
+            pages.push((start, lines.len()));
+        }
+        if pages.is_empty() {
+            pages.push((0, lines.len()));
+        }
+        let has_pager = has_pager && pages.len() > 1;
+
+        DefinitionLayout {
+            lines,
+            pages,
+            sheet_h,
+            body_offset,
+            pager_offset,
+            has_pager,
+        }
+    }
+
+    fn draw_definition_sheet(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        layout: &DefinitionLayout,
+    ) {
+        use ruelle_core::dictionary::DictionaryLookup;
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let margin = m.margin(w);
+        let sy = h - layout.sheet_h;
+        let top_rule = m.px(10.0);
+        let header_h = m.px(TAP_H);
+
+        fill_rect(pixmap, 0.0, sy, w, layout.sheet_h, ink::paper());
+        draw_hline(pixmap, 0.0, sy, w, ink::ink(), m.px(4.0));
+        draw_hline(pixmap, 0.0, sy + m.px(8.0), w, ink::ink(), m.px(2.0));
+
+        // Header: headword (and quiet inflected form) on the left; Highlight
+        // (only when this word is not already saved) and Done on the right.
+        let header_top = sy + top_rule;
+        let header_mid = header_top + header_h / 2.0;
+        let link_size = m.sp(24.0);
+        let link_base = header_mid + link_size * 0.36;
+        let right_edge = w - margin;
+
+        let done_label = "Done";
+        let done_w = measure_text(&self.fonts.sans_bold, done_label, link_size);
+        let done_hit_w = (done_w + m.px(32.0)).max(m.px(TAP_H));
+        let done_hit_x = right_edge - done_hit_w;
+        self.text_link(pixmap, m, done_label, right_edge - done_w, link_base);
+        self.register_hit(
+            done_hit_x,
+            header_top,
+            done_hit_w,
+            header_h,
+            Action::CloseDefinition,
+        );
+
+        let target = self.state.definition_target.clone();
+        let show_highlight = target
+            .as_ref()
+            .is_some_and(|t| !self.word_target_is_highlighted(t));
+        let mut title_right = done_hit_x - m.px(16.0);
+        if show_highlight {
+            let label = "Highlight";
+            let label_w = measure_text(&self.fonts.sans_bold, label, link_size);
+            let hit_w = (label_w + m.px(32.0)).max(m.px(TAP_H));
+            let hit_right = done_hit_x - m.px(8.0);
+            let hit_x = hit_right - hit_w;
+            self.text_link(pixmap, m, label, hit_right - m.px(8.0) - label_w, link_base);
+            self.register_hit(
+                hit_x,
+                header_top,
+                hit_w,
+                header_h,
+                Action::HighlightDefinitionWord,
+            );
+            title_right = hit_x - m.px(16.0);
+        }
+
+        let (headword, inflected_from) = match &self.state.definition_lookup {
+            Some(DictionaryLookup::Found(entry)) => {
+                (entry.headword.clone(), entry.inflected_from.clone())
+            }
+            Some(DictionaryLookup::NotFound {
+                queried,
+                normalized,
+            }) => {
+                let queried = queried.trim();
+                (
+                    if queried.is_empty() {
+                        normalized.clone()
+                    } else {
+                        queried.to_string()
+                    },
+                    None,
+                )
+            }
+            _ => (self.state.definition_word.trim().to_string(), None),
+        };
+        let head_size = m.sp(36.0);
+        let head_base = header_mid + head_size * 0.34;
+        let avail_w = (title_right - margin).max(m.px(80.0));
+        let extra = inflected_from
+            .as_ref()
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| format!("· {f}"));
+        let extra_size = m.sp(26.0);
+        let extra_reserve = extra
+            .as_ref()
+            .map(|e| measure_text(&self.fonts.serif_italic, e, extra_size) + m.px(14.0))
+            .unwrap_or(0.0);
+        let head_max = (avail_w - extra_reserve).max(m.px(60.0));
+        let fitted_head = truncate_to_width(&self.fonts.display, &headword, head_size, head_max);
+        let head_w = measure_text(&self.fonts.display, &fitted_head, head_size);
+        draw_text(
+            pixmap,
+            &self.fonts.display,
+            &fitted_head,
+            head_size,
+            margin,
+            head_base,
+            ink::ink(),
+        );
+        if let Some(extra) = extra {
+            let ex = margin + head_w + m.px(14.0);
+            let remaining = (title_right - ex).max(0.0);
+            if remaining > m.px(24.0) {
+                let fitted_extra =
+                    truncate_to_width(&self.fonts.serif_italic, &extra, extra_size, remaining);
+                draw_text(
+                    pixmap,
+                    &self.fonts.serif_italic,
+                    &fitted_extra,
+                    extra_size,
+                    ex,
+                    header_mid + extra_size * 0.34,
+                    ink::muted(),
+                );
+            }
+        }
+
+        // Body page.
+        let page = self
+            .state
+            .definition_page
+            .min(layout.pages.len().saturating_sub(1));
+        let (start, end) = layout.pages.get(page).copied().unwrap_or((0, 0));
+        let mut y = sy + layout.body_offset;
+        for line in &layout.lines[start..end] {
+            let top = y + line.gap_before;
+            let baseline = top + line.size * 1.02;
+            match line.style {
+                DefinitionLineStyle::Pos => {
+                    let _ = self.caps(
+                        pixmap,
+                        &line.text,
+                        line.size,
+                        margin,
+                        baseline - line.size * 0.04,
+                        ink::muted(),
+                    );
+                }
+                DefinitionLineStyle::Sense => {
+                    if !line.prefix.is_empty() {
+                        let prefix_size = m.sp(21.0);
+                        draw_text(
+                            pixmap,
+                            &self.fonts.sans_bold,
+                            &line.prefix,
+                            prefix_size,
+                            margin,
+                            baseline,
+                            ink::muted(),
+                        );
+                    }
+                    draw_text(
+                        pixmap,
+                        &self.fonts.serif,
+                        &line.text,
+                        line.size,
+                        margin + line.indent,
+                        baseline,
+                        ink::ink(),
+                    );
+                }
+                DefinitionLineStyle::Message => {
+                    draw_text(
+                        pixmap,
+                        &self.fonts.serif_italic,
+                        &line.text,
+                        line.size,
+                        margin,
+                        baseline,
+                        ink::muted(),
+                    );
+                }
+            }
+            y = top + line.line_h;
+        }
+
+        if layout.has_pager {
+            self.pager(
+                pixmap,
+                m,
+                sy + layout.pager_offset,
+                page,
+                layout.pages.len(),
+                Action::DefinitionPrevPage,
+                Action::DefinitionNextPage,
+            );
+        }
     }
 
     // =====================================================================
@@ -6128,11 +6574,31 @@ impl Shell {
             }
             SettingsTab::Books => {
                 let mut row_y = rows_top;
-                let total = 3;
+                let total = 4;
                 self.draw_storage_summary_row(
                     pixmap, m, row_y, row_h, margin, control_x, control_w,
                 );
                 if 1 < total {
+                    sep(pixmap, row_y);
+                }
+                row_y += row_h;
+
+                let dictionary_status = if self.state.dictionary.english_info().is_some() {
+                    "English"
+                } else {
+                    "None"
+                };
+                self.draw_dictionary_status_row(
+                    pixmap,
+                    m,
+                    row_y,
+                    row_h,
+                    margin,
+                    control_x,
+                    control_w,
+                    dictionary_status,
+                );
+                if 2 < total {
                     sep(pixmap, row_y);
                 }
                 row_y += row_h;
@@ -6152,7 +6618,7 @@ impl Shell {
                 self.draw_text_choice_row(
                     pixmap, m, row_y, row_h, margin, "Download", control_x, control_w, &options,
                 );
-                if 2 < total {
+                if 3 < total {
                     sep(pixmap, row_y);
                 }
                 row_y += row_h;
@@ -6603,6 +7069,43 @@ impl Shell {
             );
         }
         self.register_hit(control_x, row_y, control_w, row_h, Action::OpenStorage);
+    }
+
+    /// Quiet read-only row in Settings -> Books (Storage & USB): names the
+    /// installed offline dictionary language, or `None`. Never touches Wi-Fi.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dictionary_status_row(
+        &self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        row_y: f32,
+        row_h: f32,
+        margin: f32,
+        control_x: f32,
+        control_w: f32,
+        value: &str,
+    ) {
+        let label_s = m.sp(18.0);
+        let mid = row_y + row_h / 2.0;
+        self.caps(
+            pixmap,
+            "Dictionary",
+            label_s,
+            margin,
+            mid + label_s * 0.36,
+            ink::faint(),
+        );
+        let size = m.sp(28.0);
+        self.text_fit(
+            pixmap,
+            &self.fonts.serif,
+            value,
+            size,
+            control_x,
+            mid + size * 0.34,
+            control_w,
+            ink::muted(),
+        );
     }
 
     // =====================================================================

@@ -107,6 +107,13 @@ pub enum Action {
     OpenHighlight(usize),
     HighlightParagraph(usize),
     CloseAnnotationSheet,
+    /// Look up the active single-word highlight offline and open the Definition sheet.
+    DefineActiveWord,
+    /// Save the pending word highlight shown in the open Definition sheet.
+    HighlightDefinitionWord,
+    CloseDefinition,
+    DefinitionPrevPage,
+    DefinitionNextPage,
     SelectPen(HighlightColour),
     DeleteActiveHighlight,
     OpenTopicPicker,
@@ -1122,6 +1129,7 @@ impl Shell {
                         sel.focus_end = word.end_char;
                     }
                     let (start_char, end_char) = sel.char_range();
+                    let highlights_before = self.state.highlights.len();
                     self.apply_action(
                         Action::HighlightSpan {
                             chapter_index: sel.chapter_index,
@@ -1131,6 +1139,13 @@ impl Shell {
                         },
                         display,
                     );
+                    if self.state.highlights.len() > highlights_before {
+                        self.state.transient_highlight_id = self
+                            .state
+                            .active_highlight_index
+                            .and_then(|idx| self.state.highlights.get(idx))
+                            .map(|hl| hl.id.clone());
+                    }
                     return true;
                 }
                 // Tap-start -> tap-end word selection mode (#76).
@@ -1209,6 +1224,7 @@ impl Shell {
                             ) {
                                 let start_char = start_word.start_char.min(end_word.start_char);
                                 let end_char = start_word.end_char.max(end_word.end_char);
+                                let highlights_before = self.state.highlights.len();
                                 self.apply_action(
                                     Action::HighlightSpan {
                                         chapter_index: start_word.chapter_index,
@@ -1218,6 +1234,13 @@ impl Shell {
                                     },
                                     display,
                                 );
+                                if self.state.highlights.len() > highlights_before {
+                                    self.state.transient_highlight_id = self
+                                        .state
+                                        .active_highlight_index
+                                        .and_then(|idx| self.state.highlights.get(idx))
+                                        .map(|hl| hl.id.clone());
+                                }
                                 return true;
                             }
                         }
@@ -1262,7 +1285,15 @@ impl Shell {
                             return true;
                         }
                         if let Some(para_idx) = self.paragraph_at(x, y) {
+                            let highlights_before = self.state.highlights.len();
                             self.apply_action(Action::HighlightParagraph(para_idx), display);
+                            if self.state.highlights.len() > highlights_before {
+                                self.state.transient_highlight_id = self
+                                    .state
+                                    .active_highlight_index
+                                    .and_then(|idx| self.state.highlights.get(idx))
+                                    .map(|hl| hl.id.clone());
+                            }
                             return true;
                         }
                     }
@@ -1447,6 +1478,7 @@ impl Shell {
             || self.state.typography_sheet_open
             || self.state.highlights_panel_open
             || self.state.annotation_sheet_open
+            || self.state.definition_sheet_open
             || self.word_select_mode
     }
 
@@ -1454,6 +1486,18 @@ impl Shell {
         self.word_select_mode = false;
         self.word_select_editing_active = false;
         self.active_selection = None;
+        self.state.transient_highlight_id = None;
+        self.state.clear_definition();
+    }
+
+    fn word_target_is_highlighted(&self, target: &ruelle_core::DefinitionTarget) -> bool {
+        self.state.highlights.iter().any(|hl| {
+            hl.book_id == target.book_id
+                && hl.chapter_index == target.chapter_index
+                && hl.paragraph_index == target.paragraph_index
+                && hl.start_char == target.start_char
+                && hl.end_char == target.end_char
+        })
     }
 
     fn swipe_action(&self, swipe_left: bool) -> Option<Action> {
@@ -1935,6 +1979,8 @@ impl Shell {
                 self.state.typography_sheet_open = false;
                 self.state.highlights_panel_open = false;
                 self.state.annotation_sheet_open = false;
+                self.state.clear_definition();
+                self.state.transient_highlight_id = None;
                 self.state.scrubber_preview_page = None;
                 self.state.goto_page_open = false;
                 self.state.goto_page_draft.clear();
@@ -2223,6 +2269,7 @@ impl Shell {
                 if self.state.active_book().is_some_and(|b| b.open_failed) {
                     return;
                 }
+                self.state.transient_highlight_id = None;
                 let Some(book) = self.state.active_book().cloned() else {
                     return;
                 };
@@ -2269,14 +2316,110 @@ impl Shell {
             }
             Action::CloseAnnotationSheet => {
                 self.state.annotation_sheet_open = false;
+                self.state.transient_highlight_id = None;
                 self.render(display, RefreshMode::Partial);
             }
+            Action::DefineActiveWord => {
+                let Some(hl_idx) = self.state.active_highlight_index else {
+                    return;
+                };
+                let Some(hl) = self.state.highlights.get(hl_idx).cloned() else {
+                    return;
+                };
+                let raw_word = hl.selected_text.trim().to_string();
+                if !ruelle_core::dictionary::is_lookup_word(&raw_word) {
+                    return;
+                }
+                let target = ruelle_core::DefinitionTarget {
+                    book_id: hl.book_id.clone(),
+                    chapter_index: hl.chapter_index,
+                    paragraph_index: hl.paragraph_index,
+                    start_char: hl.start_char,
+                    end_char: hl.end_char,
+                    raw_word: raw_word.clone(),
+                    selected_text: hl.selected_text.clone(),
+                };
+                let transient =
+                    self.state.transient_highlight_id.as_deref() == Some(hl.id.as_str());
+                if transient {
+                    // Looking up a freshly long-pressed word must not leave an
+                    // unwanted highlight behind. The target still lets the
+                    // Definition sheet save it again with Highlight.
+                    self.state.delete_active_highlight();
+                } else {
+                    self.state.annotation_sheet_open = false;
+                }
+                self.state.transient_highlight_id = None;
+                self.word_select_mode = false;
+                self.word_select_editing_active = false;
+                self.active_selection = None;
+                self.state.definition_sheet_open = true;
+                self.state.definition_page = 0;
+                self.state.definition_word = raw_word.clone();
+                self.state.definition_lookup = Some(self.state.dictionary.lookup(&raw_word));
+                self.state.definition_target = Some(target);
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::HighlightDefinitionWord => {
+                let Some(target) = self.state.definition_target.clone() else {
+                    return;
+                };
+                if self.word_target_is_highlighted(&target) {
+                    return;
+                }
+                let span = match (target.start_char, target.end_char) {
+                    (Some(start), Some(end)) if start < end => Some((start, end)),
+                    _ => None,
+                };
+                let selected_text = if target.selected_text.trim().is_empty() {
+                    target.raw_word.clone()
+                } else {
+                    target.selected_text.clone()
+                };
+                self.state.add_highlight_span(
+                    target.book_id.clone(),
+                    (target.chapter_index, target.paragraph_index),
+                    span,
+                    selected_text,
+                    String::new(),
+                    self.state.active_pen,
+                    Vec::new(),
+                );
+                self.state.annotation_sheet_open = false;
+                self.state.definition_sheet_open = true;
+                self.state.transient_highlight_id = None;
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::CloseDefinition => {
+                self.state.clear_definition();
+                self.render(display, RefreshMode::Partial);
+            }
+            Action::DefinitionPrevPage => {
+                if self.state.definition_page > 0 {
+                    self.state.definition_page -= 1;
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::DefinitionNextPage => {
+                if !self.state.definition_sheet_open {
+                    return;
+                }
+                let spec = display.spec();
+                let m = Metrics::for_dpi(spec.dpi);
+                let layout = self.definition_layout(m, spec.width as f32, spec.height as f32);
+                if self.state.definition_page + 1 < layout.pages.len() {
+                    self.state.definition_page += 1;
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
             Action::SelectPen(pen) => {
+                self.state.transient_highlight_id = None;
                 self.state.set_active_highlight_colour(pen);
                 self.render(display, RefreshMode::Partial);
             }
             Action::DeleteActiveHighlight => {
                 self.note_draft_target = None;
+                self.state.transient_highlight_id = None;
                 self.state.delete_active_highlight();
                 self.render(display, RefreshMode::Partial);
             }
@@ -2289,12 +2432,14 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::ToggleTopicOnActive(tid) => {
+                self.state.transient_highlight_id = None;
                 self.state.toggle_topic_on_active_highlight(&tid);
                 self.render(display, RefreshMode::Partial);
             }
             Action::CreateSearchedTopic(kind_id) => {
                 let name = self.state.topic_search_query.trim().to_string();
                 if !name.is_empty() {
+                    self.state.transient_highlight_id = None;
                     let tid = self.state.ensure_topic(&name, kind_id);
                     if let Some(idx) = self.state.active_highlight_index {
                         if let Some(hl) = self.state.highlights.get(idx) {
@@ -2445,11 +2590,13 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::CommitNote => {
+                self.state.transient_highlight_id = None;
                 self.state.commit_note_draft();
                 self.note_draft_target = None;
                 self.render(display, RefreshMode::Partial);
             }
             Action::CancelNote => {
+                self.state.transient_highlight_id = None;
                 let existing = self
                     .state
                     .active_highlight_index
@@ -2712,6 +2859,7 @@ impl Shell {
                 };
                 self.word_select_mode = false;
                 self.active_selection = None;
+                self.state.transient_highlight_id = None;
                 let para_len = book
                     .document
                     .chapters
@@ -2749,6 +2897,8 @@ impl Shell {
             }
             Action::StartWordSelection => {
                 self.state.annotation_sheet_open = false;
+                self.state.transient_highlight_id = None;
+                self.state.clear_definition();
                 self.word_select_mode = true;
                 self.word_select_editing_active = self.state.active_highlight_index.is_some();
                 self.active_selection = None;
@@ -6221,6 +6371,431 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn make_dictionary_shell(
+        entries: Vec<ruelle_core::dictionary::NewDictionaryEntry>,
+    ) -> (tempfile::TempDir, Shell, TestDisplay) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("en.dict.sqlite");
+        ruelle_core::dictionary::create_dictionary_db(
+            &path,
+            ruelle_core::dictionary::DictionaryMeta::english("Test English", "CC0"),
+            entries,
+        )
+        .expect("create test dictionary");
+        let mut state = AppState::sample();
+        state.dictionary =
+            ruelle_core::dictionary::DictionaryStore::from_search_paths([dir.path()]);
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        (dir, shell, display)
+    }
+
+    fn sample_retreat_entries() -> Vec<ruelle_core::dictionary::NewDictionaryEntry> {
+        vec![
+            ruelle_core::dictionary::NewDictionaryEntry::new(
+                "retreat",
+                "noun",
+                0,
+                "An act of moving back or withdrawing to a quiet place.",
+            ),
+            ruelle_core::dictionary::NewDictionaryEntry::new(
+                "retreat",
+                "verb",
+                1,
+                "Withdraw from a difficult or dangerous situation.",
+            ),
+        ]
+    }
+
+    fn word_center(shell: &Shell, paragraph: usize, needle: &str) -> (i32, i32) {
+        let book = shell.state.active_book().expect("book open");
+        let text = book.document.chapters[0].paragraphs[paragraph].clone();
+        let byte_start = text.find(needle).expect("needle in paragraph");
+        let start = text[..byte_start].chars().count();
+        let end = start + needle.chars().count();
+        let word = shell
+            .word_boxes
+            .iter()
+            .find(|w| {
+                w.chapter_index == 0
+                    && w.paragraph_index == paragraph
+                    && w.start_char == start
+                    && w.end_char == end
+            })
+            .unwrap_or_else(|| panic!("word box for {needle}"));
+        (
+            (word.rect.x + word.rect.width / 2) as i32,
+            (word.rect.y + word.rect.height / 2) as i32,
+        )
+    }
+
+    fn long_press_word(shell: &mut Shell, display: &mut TestDisplay, x: i32, y: i32) {
+        shell.handle_input_at(InputEvent::TouchDown { x, y }, 1_000, display);
+        let _ = shell.handle_input_at(
+            InputEvent::TouchMove { x, y },
+            1_000 + Shell::LONG_PRESS_MS + 20,
+            display,
+        );
+        assert!(shell.handle_input_at(
+            InputEvent::TouchUp { x, y },
+            1_000 + Shell::LONG_PRESS_MS + 40,
+            display
+        ));
+    }
+
+    fn tap_hit(shell: &mut Shell, display: &mut TestDisplay, action: &Action) {
+        let (x, y) = shell
+            .hit_center(action)
+            .unwrap_or_else(|| panic!("missing hit target {action:?}"));
+        assert!(
+            shell.handle_input(InputEvent::TouchUp { x, y }, display),
+            "tap {action:?} should be handled"
+        );
+    }
+
+    #[test]
+    fn define_transient_long_press_word_removes_highlight_and_can_save_it_back() {
+        let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        assert!(shell.state.annotation_sheet_open);
+        let hl_idx = shell
+            .state
+            .active_highlight_index
+            .expect("fresh highlight active");
+        let original = shell.state.highlights[hl_idx].clone();
+        assert_eq!(original.selected_text, "retreats");
+        assert_eq!(original.start_char, Some(9));
+        assert_eq!(original.end_char, Some(17));
+        assert_eq!(
+            shell.state.transient_highlight_id.as_deref(),
+            Some(original.id.as_str())
+        );
+        assert!(shell.hit_center(&Action::DefineActiveWord).is_some());
+        let before = shell.state.highlights.len();
+
+        display.log.clear();
+        tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+        assert!(shell.state.definition_sheet_open);
+        assert!(!shell.state.annotation_sheet_open);
+        assert_eq!(shell.state.transient_highlight_id, None);
+        assert_eq!(shell.state.highlights.len(), before - 1);
+        assert!(!shell.state.highlights.iter().any(|h| h.id == original.id));
+        let target = shell.state.definition_target.clone().expect("target kept");
+        assert_eq!(target.raw_word, "retreats");
+        assert_eq!(target.start_char, original.start_char);
+        assert_eq!(target.end_char, original.end_char);
+        match shell.state.definition_lookup.clone().expect("lookup done") {
+            ruelle_core::dictionary::DictionaryLookup::Found(entry) => {
+                assert_eq!(entry.headword, "retreat");
+                assert_eq!(entry.inflected_from.as_deref(), Some("retreats"));
+                assert_eq!(entry.senses.len(), 2);
+                assert_eq!(entry.senses[0].pos, "noun");
+                assert_eq!(entry.senses[1].pos, "verb");
+            }
+            other => panic!("expected Found definition, got {other:?}"),
+        }
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+        let highlight_btn = shell
+            .hit_center(&Action::HighlightDefinitionWord)
+            .expect("word is not highlighted now, Highlight offered");
+
+        display.log.clear();
+        assert!(shell.handle_input(
+            InputEvent::TouchUp {
+                x: highlight_btn.0,
+                y: highlight_btn.1,
+            },
+            &mut display
+        ));
+        assert!(shell.state.definition_sheet_open);
+        assert!(!shell.state.annotation_sheet_open);
+        assert_eq!(shell.state.highlights.len(), before);
+        let saved = shell
+            .state
+            .highlights
+            .iter()
+            .find(|h| h.selected_text == "retreats")
+            .expect("saved highlight");
+        assert_eq!(saved.book_id, original.book_id);
+        assert_eq!(saved.start_char, original.start_char);
+        assert_eq!(saved.end_char, original.end_char);
+        assert!(shell.hit_center(&Action::HighlightDefinitionWord).is_none());
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+
+        // Tapping outside the Definition sheet closes it without turning the page.
+        let width = display.spec.width;
+        let backdrop = shell
+            .hit_zones
+            .iter()
+            .find(|z| {
+                z.action == Action::CloseDefinition && z.rect.width == width && z.rect.height > 100
+            })
+            .map(|z| z.rect)
+            .expect("outside backdrop");
+        assert!(backdrop.contains(20, 20));
+        let page_before = shell.state.active_book().unwrap().current_page;
+        display.log.clear();
+        assert!(shell.handle_input(InputEvent::TouchUp { x: 20, y: 20 }, &mut display));
+        assert!(!shell.state.definition_sheet_open);
+        assert!(!shell.state.annotation_sheet_open);
+        assert!(shell.state.definition_lookup.is_none());
+        assert_eq!(shell.state.active_book().unwrap().current_page, page_before);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+    }
+
+    #[test]
+    fn modified_long_press_highlight_is_preserved_when_defining() {
+        fn assert_preserved(mutate: impl FnOnce(&mut Shell, &mut TestDisplay)) {
+            let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+            let (x, y) = word_center(&shell, 0, "retreats");
+            long_press_word(&mut shell, &mut display, x, y);
+            let hl_idx = shell.state.active_highlight_index.expect("active");
+            let id = shell.state.highlights[hl_idx].id.clone();
+            assert_eq!(
+                shell.state.transient_highlight_id.as_deref(),
+                Some(id.as_str())
+            );
+            mutate(&mut shell, &mut display);
+            assert_eq!(shell.state.transient_highlight_id, None);
+            assert!(shell.state.annotation_sheet_open);
+            assert!(shell.hit_center(&Action::DefineActiveWord).is_some());
+            let before = shell.state.highlights.len();
+            tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+            assert!(shell.state.definition_sheet_open);
+            assert_eq!(
+                shell.state.highlights.len(),
+                before,
+                "modified highlight kept"
+            );
+            assert!(shell.state.highlights.iter().any(|h| h.id == id));
+            assert!(
+                shell.hit_center(&Action::HighlightDefinitionWord).is_none(),
+                "already-highlighted word does not offer Highlight again"
+            );
+        }
+
+        // Changing the pen protects the highlight.
+        assert_preserved(|shell, display| {
+            shell.apply_action(Action::SelectPen(HighlightColour::Amber), display);
+        });
+        // Attaching a topic protects the highlight.
+        assert_preserved(|shell, display| {
+            shell.apply_action(Action::ToggleTopicOnActive("t-stoicism".into()), display);
+        });
+        // Typing/committing a margin note protects the highlight.
+        assert_preserved(|shell, display| {
+            shell.apply_action(Action::OpenNoteComposer, display);
+            shell.apply_action(Action::KeyChar('n'), display);
+            shell.apply_action(Action::CommitNote, display);
+        });
+        // Expanding word selection protects the highlight.
+        assert_preserved(|shell, display| {
+            shell.apply_action(Action::StartWordSelection, display);
+            shell.apply_action(Action::CancelWordSelection, display);
+        });
+
+        // Closing the sheet normally also clears the transient marker.
+        let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        assert!(shell.state.transient_highlight_id.is_some());
+        let count = shell.state.highlights.len();
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        assert_eq!(shell.state.transient_highlight_id, None);
+        assert_eq!(shell.state.highlights.len(), count);
+    }
+
+    #[test]
+    fn define_is_hidden_for_multiword_highlights() {
+        let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+        shell.apply_action(Action::HighlightParagraph(0), &mut display);
+        assert!(shell.state.annotation_sheet_open);
+        assert!(shell.hit_center(&Action::DefineActiveWord).is_none());
+    }
+
+    #[test]
+    fn missing_dictionary_definition_sheet_is_quiet_and_closes_with_page_button() {
+        let mut state = AppState::sample();
+        state.dictionary = ruelle_core::dictionary::DictionaryStore::from_search_paths(Vec::<
+            std::path::PathBuf,
+        >::new(
+        ));
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        assert!(shell.hit_center(&Action::DefineActiveWord).is_some());
+        tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+        assert!(shell.state.definition_sheet_open);
+        assert_eq!(
+            shell.state.definition_lookup,
+            Some(ruelle_core::dictionary::DictionaryLookup::NoDictionary)
+        );
+        assert!(shell.state.status_banner.is_none());
+        assert!(!shell.state.wifi_active);
+        #[cfg(debug_assertions)]
+        {
+            let joined: String = shell
+                .recorded_text_boxes()
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                joined.contains("No offline English dictionary is installed."),
+                "missing dictionary message: {joined}"
+            );
+            assert!(
+                joined.contains("/mnt/onboard/dictionaries/en.dict.sqlite"),
+                "USB sideload path: {joined}"
+            );
+        }
+
+        let page_before = shell.state.active_book().unwrap().current_page;
+        display.log.clear();
+        assert!(shell.handle_input(
+            InputEvent::ButtonPress(HardwareButton::PageNext),
+            &mut display
+        ));
+        assert!(!shell.state.definition_sheet_open);
+        assert!(!shell.state.annotation_sheet_open);
+        assert!(shell.state.definition_lookup.is_none());
+        assert_eq!(shell.state.active_book().unwrap().current_page, page_before);
+        assert_eq!(
+            display.log.last().map(|(_, m)| *m),
+            Some(RefreshMode::Partial)
+        );
+
+        // Reopen and close with the physical Prev button too.
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+        assert!(shell.state.definition_sheet_open);
+        assert!(shell.handle_input(
+            InputEvent::ButtonPress(HardwareButton::PagePrev),
+            &mut display
+        ));
+        assert!(!shell.state.definition_sheet_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, page_before);
+    }
+
+    #[test]
+    fn definition_sheet_pages_many_senses_and_stays_within_46_percent() {
+        let entries: Vec<_> = (0..36)
+            .map(|i| {
+                ruelle_core::dictionary::NewDictionaryEntry::new(
+                    "retreat",
+                    if i % 2 == 0 { "noun" } else { "verb" },
+                    i,
+                    format!(
+                        "Sense {i}: a deliberately long offline definition that wraps across several lines of the calm e-ink page and keeps enough text to test multi-page navigation cleanly."
+                    ),
+                )
+            })
+            .collect();
+        let (_dir, mut shell, mut display) = make_dictionary_shell(entries);
+        let (x, y) = word_center(&shell, 0, "retreats");
+        long_press_word(&mut shell, &mut display, x, y);
+        tap_hit(&mut shell, &mut display, &Action::DefineActiveWord);
+        assert!(shell.state.definition_sheet_open);
+        assert_eq!(shell.state.definition_page, 0);
+        assert!(shell.hit_center(&Action::DefinitionNextPage).is_some());
+        assert!(shell.hit_center(&Action::DefinitionPrevPage).is_none());
+
+        let width = display.spec.width;
+        let height = display.spec.height;
+        let backdrop = shell
+            .hit_zones
+            .iter()
+            .find(|z| {
+                z.action == Action::CloseDefinition && z.rect.width == width && z.rect.height > 100
+            })
+            .map(|z| z.rect)
+            .expect("outside backdrop");
+        let sheet_h = height.saturating_sub(backdrop.height);
+        assert!(
+            sheet_h as f32 <= height as f32 * 0.46 + 1.0,
+            "definition sheet {sheet_h}px exceeds 46% of {height}px"
+        );
+
+        display.log.clear();
+        let mut pages = 1usize;
+        while shell.hit_center(&Action::DefinitionNextPage).is_some() {
+            tap_hit(&mut shell, &mut display, &Action::DefinitionNextPage);
+            pages += 1;
+            assert!(pages < 64, "pagination should terminate");
+            assert_eq!(
+                display.log.last().map(|(_, m)| *m),
+                Some(RefreshMode::Partial)
+            );
+        }
+        assert!(pages > 1, "many senses should span multiple pages");
+        assert_eq!(shell.state.definition_page, pages - 1);
+        assert!(shell.hit_center(&Action::DefinitionNextPage).is_none());
+        assert!(shell.hit_center(&Action::DefinitionPrevPage).is_some());
+        tap_hit(&mut shell, &mut display, &Action::DefinitionPrevPage);
+        assert_eq!(shell.state.definition_page, pages - 2);
+
+        let page_before = shell.state.active_book().unwrap().current_page;
+        assert!(shell.handle_input(
+            InputEvent::ButtonPress(HardwareButton::PageNext),
+            &mut display
+        ));
+        assert!(!shell.state.definition_sheet_open);
+        assert_eq!(shell.state.active_book().unwrap().current_page, page_before);
+    }
+
+    #[test]
+    fn settings_books_shows_read_only_dictionary_status() {
+        let (_dir, mut shell, mut display) = make_dictionary_shell(sample_retreat_entries());
+        shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Books), &mut display);
+        assert!(!shell.state.wifi_active);
+        #[cfg(debug_assertions)]
+        {
+            let texts: Vec<&str> = shell
+                .recorded_text_boxes()
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect();
+            assert!(texts.iter().any(|t| t.eq_ignore_ascii_case("DICTIONARY")));
+            assert!(texts.contains(&"English"));
+        }
+
+        let mut state = AppState::sample();
+        state.dictionary = ruelle_core::dictionary::DictionaryStore::from_search_paths(Vec::<
+            std::path::PathBuf,
+        >::new(
+        ));
+        let mut shell = Shell::new(state, fonts_for());
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenSettings, &mut display);
+        shell.apply_action(Action::SetSettingsTab(SettingsTab::Books), &mut display);
+        assert!(!shell.state.wifi_active);
+        #[cfg(debug_assertions)]
+        {
+            let texts: Vec<&str> = shell
+                .recorded_text_boxes()
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect();
+            assert!(texts.iter().any(|t| t.eq_ignore_ascii_case("DICTIONARY")));
+            assert!(texts.contains(&"None"));
         }
     }
 }
