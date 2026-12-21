@@ -5461,7 +5461,7 @@ mod tests {
             assert!(shell.state.typography_sheet_open);
             let h = display.spec().height as f32;
             let m = Metrics::for_dpi(display.spec().dpi);
-            for tab in [DisplayTab::Text, DisplayTab::Light] {
+            for tab in [DisplayTab::Text, DisplayTab::Page, DisplayTab::Light] {
                 shell.apply_action(Action::SetDisplayTab(tab), &mut display);
                 let sheet = shell
                     .hit_zones
@@ -5503,18 +5503,18 @@ mod tests {
     }
 
     #[test]
-    fn display_sheet_light_tab_progress_row_fits_with_warmth_or_not_at_both_dpis() {
+    fn display_sheet_groups_text_page_and_light_accurately_at_both_dpis() {
         for profile in [DeviceProfile::ClaraBw, DeviceProfile::Elipsa2e] {
             for warmth in [true, false] {
                 let mut state = AppState::sample();
-                state.display_tab = DisplayTab::Light;
+                state.display_tab = DisplayTab::Page;
                 let mut shell = Shell::new(state, fonts_for());
                 let mut display = TestDisplay::new(profile);
                 display.spec.has_warmth = warmth;
                 shell.apply_action(Action::OpenBook(0), &mut display);
                 shell.apply_action(Action::ToggleReaderOverlay, &mut display);
                 shell.apply_action(Action::ToggleTypography, &mut display);
-                assert_eq!(shell.state.display_tab, DisplayTab::Light);
+                assert_eq!(shell.state.display_tab, DisplayTab::Page);
                 let h = display.spec().height as f32;
                 let sheet = shell
                     .hit_zones
@@ -5526,26 +5526,49 @@ mod tests {
                 assert_eq!(sheet.y + sheet.height, display.spec().height);
                 assert!(
                     (sheet.height as f32) <= (h * 0.40).floor() + 1.0,
-                    "{profile:?} warmth={warmth}: sheet height {} > 40% of {h}",
+                    "{profile:?} Page sheet height {} > 40% of {h}",
                     sheet.height
                 );
+                // Page tab holds Margins, Theme (Light/Dark), and Progress.
+                assert!(shell.hit_center(&Action::SetMarginStop(0)).is_some());
+                assert!(shell.hit_center(&Action::SetNightMode(false)).is_some());
+                assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
                 for mode in [
                     FooterProgress::Off,
                     FooterProgress::Book,
                     FooterProgress::Chapter,
                 ] {
-                    let (x, y) = shell
+                    let (_, y) = shell
                         .hit_center(&Action::SetFooterProgress(mode))
-                        .unwrap_or_else(|| panic!("missing {mode:?} choice"));
-                    assert!((y as f32) >= sheet.y as f32 + 0.0);
+                        .unwrap_or_else(|| panic!("missing {mode:?} choice on Page tab"));
+                    assert!((y as f32) >= sheet.y as f32);
                     assert!((y as f32) < (sheet.y + sheet.height) as f32);
-                    let _ = x;
                 }
+                assert!(shell.slider_zones.is_empty());
+
+                // Light tab holds only frontlight controls (Brightness and optional Warmth).
+                shell.apply_action(Action::SetDisplayTab(DisplayTab::Light), &mut display);
+                let light_sheet = shell
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.action == Action::Noop && z.rect.y as f32 > h * 0.5)
+                    .expect("light sheet hit zone")
+                    .rect;
+                assert!((light_sheet.height as f32) <= (h * 0.40).floor() + 1.0);
+                assert!(shell
+                    .slider_zones
+                    .iter()
+                    .any(|z| z.kind == SliderKind::Brightness));
                 let has_warmth_row = shell
                     .slider_zones
                     .iter()
                     .any(|z| z.kind == SliderKind::Warmth);
                 assert_eq!(has_warmth_row, warmth);
+                assert!(shell.hit_center(&Action::SetNightMode(true)).is_none());
+                assert!(shell
+                    .hit_center(&Action::SetFooterProgress(FooterProgress::Book))
+                    .is_none());
             }
         }
     }
@@ -5855,6 +5878,7 @@ mod tests {
             .expect("spacing icon");
         assert!(shell.handle_input(InputEvent::TouchUp { x, y }, &mut display));
         assert_eq!(shell.state.typography.line_height, 1.30);
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Page), &mut display);
         let (x, y) = shell
             .hit_center(&Action::SetMarginStop(2))
             .expect("margin icon");
@@ -6237,7 +6261,6 @@ mod tests {
         for action in [
             Action::SetTypeface(Typeface::Libron),
             Action::SetLineHeightStop(0),
-            Action::SetMarginStop(0),
         ] {
             let r = rect_of(&shell, &action);
             assert_eq!(r.x, left, "{action:?} left edge");
@@ -6250,9 +6273,30 @@ mod tests {
         assert!((sans_r.x as i32 - (serif_r.x + serif_r.width) as i32).abs() <= 1);
         assert!((sans_r.x + sans_r.width).abs_diff(right) <= 1);
         assert_eq!(sans_r.height, row_h);
-        for action in [Action::SetLineHeightStop(3), Action::SetMarginStop(3)] {
+        let spacing_last = rect_of(&shell, &Action::SetLineHeightStop(3));
+        assert_eq!(spacing_last.x + spacing_last.width, right);
+        assert_eq!(spacing_last.height, row_h);
+
+        shell.apply_action(Action::SetDisplayTab(DisplayTab::Page), &mut display);
+        for action in [
+            Action::SetMarginStop(0),
+            Action::SetNightMode(false),
+            Action::SetFooterProgress(FooterProgress::Off),
+        ] {
             let r = rect_of(&shell, &action);
-            assert_eq!(r.x + r.width, right, "{action:?} right edge");
+            assert_eq!(r.x, left, "{action:?} left edge");
+            assert_eq!(r.height, row_h, "{action:?} height");
+        }
+        for action in [
+            Action::SetMarginStop(3),
+            Action::SetNightMode(true),
+            Action::SetFooterProgress(FooterProgress::Chapter),
+        ] {
+            let r = rect_of(&shell, &action);
+            assert!(
+                (r.x + r.width).abs_diff(right) <= 1,
+                "{action:?} right edge"
+            );
             assert_eq!(r.height, row_h, "{action:?} height");
         }
 
@@ -6263,16 +6307,12 @@ mod tests {
             r.x + r.width
         };
         let row_h = rect_of(&shell, &Action::FrontlightDelta(-10)).height;
-        for action in [Action::WarmthDelta(-10), Action::SetNightMode(false)] {
-            let r = rect_of(&shell, &action);
-            assert_eq!(r.x, left, "{action:?} left edge");
-            assert_eq!(r.height, row_h, "{action:?} height");
-        }
-        for action in [Action::WarmthDelta(10), Action::SetNightMode(true)] {
-            let r = rect_of(&shell, &action);
-            assert_eq!(r.x + r.width, right, "{action:?} right edge");
-            assert_eq!(r.height, row_h, "{action:?} height");
-        }
+        let r = rect_of(&shell, &Action::WarmthDelta(-10));
+        assert_eq!(r.x, left, "WarmthDelta(-10) left edge");
+        assert_eq!(r.height, row_h, "WarmthDelta(-10) height");
+        let r = rect_of(&shell, &Action::WarmthDelta(10));
+        assert_eq!(r.x + r.width, right, "WarmthDelta(10) right edge");
+        assert_eq!(r.height, row_h, "WarmthDelta(10) height");
     }
 
     #[test]

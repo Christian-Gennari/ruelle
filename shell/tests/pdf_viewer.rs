@@ -171,14 +171,14 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
     });
 
     // Centre tap opens the reader menu; Display sheet in Page view hides
-    // typography controls and offers View + Zoom.
+    // typography controls and offers Page (View, Zoom, Theme) + Light.
     let (cx, cy) = shell.hit_center(&Action::ToggleReaderOverlay).unwrap();
     shell.handle_input(InputEvent::TouchUp { x: cx, y: cy }, &mut display);
     assert!(shell.state.reader_overlay_open);
     shell.apply_action(Action::ToggleTypography, &mut display);
     assert!(shell.state.typography_sheet_open);
     shell.apply_action(
-        Action::SetDisplayTab(ruelle_core::DisplayTab::Text),
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Page),
         &mut display,
     );
     assert!(shell.state.books[0].pdf_has_text());
@@ -194,6 +194,8 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
     assert!(shell
         .hit_center(&Action::SetPdfZoom(PdfZoom::FitWidth))
         .is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(false)).is_some());
     assert!(shell.hit_center(&Action::FontLarger).is_none());
     assert!(shell
         .hit_center(&Action::SetTypeface(Typeface::Sans))
@@ -204,8 +206,8 @@ fn pdf_opens_in_page_view_with_pdf_display_rows_and_zoom_parts() {
         Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
         &mut display,
     );
-    assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
-    assert!(shell.hit_center(&Action::SetNightMode(false)).is_some());
+    assert!(shell.hit_center(&Action::FrontlightDelta(10)).is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(true)).is_none());
 
     // Fit width splits the tall page into overlapping parts; a page turn
     // advances the part before the page.
@@ -395,14 +397,21 @@ fn switching_pdf_to_text_loads_background_and_keeps_text_controls() {
     assert!(shell.hit_center(&Action::FontLarger).is_some());
     assert!(shell
         .hit_center(&Action::SetPdfViewMode(PdfViewMode::Page))
-        .is_some());
-    // The Light tab also has the View row in Text view.
+        .is_none());
+    // The Page tab holds the View row alongside Margins, Theme, and Progress.
     shell.apply_action(
-        Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Page),
         &mut display,
     );
     assert!(shell
         .hit_center(&Action::SetPdfViewMode(PdfViewMode::Page))
+        .is_some());
+    assert!(shell.hit_center(&Action::SetMarginStop(0)).is_some());
+    assert!(shell.hit_center(&Action::SetNightMode(true)).is_some());
+    assert!(shell
+        .hit_center(&Action::SetFooterProgress(
+            ruelle_core::FooterProgress::Book
+        ))
         .is_some());
     // Switching back keeps the place and restores page view.
     shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Page), &mut display);

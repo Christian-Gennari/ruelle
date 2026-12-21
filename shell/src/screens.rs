@@ -4091,14 +4091,14 @@ impl Shell {
         }
     }
 
-    /// The reader's Display sheet: at most 40% of the screen high, two tabs
-    /// (Text / Light) in the head, label-left rows with sliders and drawn
-    /// icon choices, and no boxes around choices.
+    /// The reader's Display sheet: at most 40% of the screen high, three tabs
+    /// (Text / Page / Light; Page / Light for PDF page view) in the head,
+    /// label-left rows with sliders and drawn icon choices, and no boxes around
+    /// choices.
     fn draw_display_sheet(&mut self, pixmap: &mut Pixmap, m: Metrics, line_bands: &[(f32, f32)]) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         let margin = m.margin(w);
-        let tab = self.state.display_tab;
         let row_h = m.px(TAP_H);
         let head_h = m.px(TAP_H);
         let top_rule = m.px(10.0);
@@ -4110,29 +4110,24 @@ impl Shell {
         let pdf_has_text = active_book.as_ref().is_some_and(|b| b.pdf_has_text());
         let pdf_page_view = active_book.as_ref().is_some_and(|b| b.is_pdf_page_view());
         let pdf_text_ready = active_book.as_ref().is_some_and(|b| b.pdf_text_ready());
-        let show_pdf_rows_on_text = is_pdf && (pdf_page_view || !pdf_text_ready);
-        // Progress adds one row: Brightness, optional Warmth, Page, Progress.
-        // PDF Text view's `Page` link in the header already returns to Page
-        // view, so the Light tab does not add another row for it.
-        let light_rows = if self.has_warmth { 4 } else { 3 };
+        // A PDF page (or text extraction still in progress) has no typography
+        // controls, so the sheet offers Page and Light only.
+        let pdf_page_only = is_pdf && (pdf_page_view || !pdf_text_ready);
+        let show_pdf_view_row = is_pdf && pdf_has_text;
+        let tab = if pdf_page_only && self.state.display_tab == DisplayTab::Text {
+            DisplayTab::Page
+        } else {
+            self.state.display_tab
+        };
+        let light_rows = if self.has_warmth { 2 } else { 1 };
+        let page_rows = if pdf_page_only {
+            usize::from(show_pdf_view_row) + usize::from(pdf_page_view) + 1
+        } else {
+            usize::from(show_pdf_view_row) + 3
+        };
         let row_count = match tab {
-            DisplayTab::Text => {
-                if show_pdf_rows_on_text {
-                    let mut rows = 0;
-                    if pdf_page_view && pdf_has_text {
-                        rows += 1;
-                    }
-                    if !pdf_text_ready && pdf_has_text && !pdf_page_view {
-                        rows += 1;
-                    }
-                    if pdf_page_view {
-                        rows += 1;
-                    }
-                    rows.max(1)
-                } else {
-                    4
-                }
-            }
+            DisplayTab::Text => 3,
+            DisplayTab::Page => page_rows,
             DisplayTab::Light => light_rows,
         };
         let desired = top_rule + head_h + row_h * row_count as f32 + bottom_pad;
@@ -4150,36 +4145,20 @@ impl Shell {
         let head_base = sy + top_rule + head_h * 0.5 + ls * 0.36;
         let head_hit_y = sy + m.px(2.0);
         let head_hit_h = (top_rule + head_h - m.px(4.0)).max(m.px(TAP_H));
-        // A PDF page has no typography: its first tab holds the page view.
-        let first_tab = if show_pdf_rows_on_text {
-            "Page"
+        let tab_specs: &[(&str, DisplayTab)] = if pdf_page_only {
+            &[("Page", DisplayTab::Page), ("Light", DisplayTab::Light)]
         } else {
-            "Text"
+            &[
+                ("Text", DisplayTab::Text),
+                ("Page", DisplayTab::Page),
+                ("Light", DisplayTab::Light),
+            ]
         };
-        let tw_text = self.caps_width(first_tab, ls);
-        let tw_light = self.caps_width("Light", ls);
-        let slot0 = (tw_text + m.px(40.0)).max(m.px(TAP_H) + m.px(20.0));
-        let t0_x = margin;
-        let t1_x = margin + slot0;
-        let hit1_w = (tw_light + m.px(24.0)).max(m.px(TAP_H));
-        for (label, value, tw, tx, hit_x, hit_w) in [
-            (
-                first_tab,
-                DisplayTab::Text,
-                tw_text,
-                t0_x,
-                t0_x - m.px(10.0),
-                slot0,
-            ),
-            (
-                "Light",
-                DisplayTab::Light,
-                tw_light,
-                t1_x,
-                t1_x - m.px(10.0),
-                hit1_w,
-            ),
-        ] {
+        let mut tx = margin;
+        for &(label, value) in tab_specs {
+            let tw = self.caps_width(label, ls);
+            let slot_w = (tw + m.px(40.0)).max(m.px(TAP_H) + m.px(16.0));
+            let hit_w = (tw + m.px(28.0)).max(m.px(TAP_H));
             let active = tab == value;
             self.caps(
                 pixmap,
@@ -4200,12 +4179,13 @@ impl Shell {
                 );
             }
             self.register_hit(
-                hit_x,
+                tx - m.px(10.0),
                 head_hit_y,
                 hit_w,
                 head_hit_h,
                 Action::SetDisplayTab(value),
             );
+            tx += slot_w;
         }
         let done_s = m.sp(24.0);
         let done_w = measure_text(&self.fonts.sans_bold, "Done", done_s);
@@ -4221,21 +4201,6 @@ impl Shell {
             head_hit_h,
             Action::CloseReaderOverlay,
         );
-        if is_pdf && !pdf_page_view && pdf_text_ready && pdf_has_text {
-            let page_s = m.sp(24.0);
-            let page_w = measure_text(&self.fonts.sans_bold, "Page", page_s);
-            let hit_w = (page_w + m.px(32.0)).max(m.px(TAP_H));
-            let hit_x = done_hit_x - m.px(6.0) - hit_w;
-            let page_x = hit_x + hit_w - m.px(16.0) - page_w;
-            self.text_link(pixmap, m, "Page", page_x, head_base);
-            self.register_hit(
-                hit_x,
-                head_hit_y,
-                hit_w,
-                head_hit_h,
-                Action::SetPdfViewMode(PdfViewMode::Page),
-            );
-        }
 
         let rows_top = sy + top_rule + head_h;
         let label_s = m.sp(18.0);
@@ -4254,321 +4219,330 @@ impl Shell {
             );
         };
 
-        if tab == DisplayTab::Text && show_pdf_rows_on_text {
-            let mut row_y = rows_top;
-            if pdf_has_text {
-                self.draw_display_choice_row(
+        match tab {
+            DisplayTab::Text => {
+                // 1. Size: small A, fixed-stop slider, value, large A.
+                let row_y = rows_top;
+                let mid = row_y + row_h / 2.0;
+                self.caps(
                     pixmap,
-                    m,
-                    row_y,
-                    row_h,
-                    "View",
-                    &[
-                        (
-                            "Page",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Page),
-                            Action::SetPdfViewMode(PdfViewMode::Page),
-                        ),
-                        (
-                            "Text",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Text),
-                            Action::SetPdfViewMode(PdfViewMode::Text),
-                        ),
-                    ],
-                    margin,
+                    "Size",
                     label_s,
-                    control_x,
-                    control_w,
+                    margin,
+                    mid + label_s * 0.36,
+                    ink::faint(),
                 );
-                if pdf_page_view {
-                    separator(pixmap, row_y);
-                }
-                row_y += row_h;
-            }
-            if pdf_page_view {
-                self.draw_display_choice_row(
+                let btn_w = row_h;
+                let small_x = control_x;
+                let large_x = control_x + control_w - btn_w;
+                let small_s = m.sp(26.0);
+                draw_text_centered(
                     pixmap,
-                    m,
-                    row_y,
-                    row_h,
-                    "Zoom",
-                    &[
-                        (
-                            "Fit page",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_zoom == PdfZoom::FitPage),
-                            Action::SetPdfZoom(PdfZoom::FitPage),
-                        ),
-                        (
-                            "Fit width",
-                            active_book
-                                .as_ref()
-                                .is_some_and(|b| b.pdf_zoom == PdfZoom::FitWidth),
-                            Action::SetPdfZoom(PdfZoom::FitWidth),
-                        ),
-                    ],
-                    margin,
-                    label_s,
-                    control_x,
-                    control_w,
+                    &self.fonts.serif,
+                    "A",
+                    small_s,
+                    small_x + btn_w / 2.0,
+                    mid + small_s * 0.34,
+                    ink::muted(),
                 );
-            }
-        } else if tab == DisplayTab::Text {
-            // 1. Size: small A, fixed-stop slider, value, large A.
-            let row_y = rows_top;
-            let mid = row_y + row_h / 2.0;
-            self.caps(
-                pixmap,
-                "Size",
-                label_s,
-                margin,
-                mid + label_s * 0.36,
-                ink::faint(),
-            );
-            let btn_w = row_h;
-            let small_x = control_x;
-            let large_x = control_x + control_w - btn_w;
-            let small_s = m.sp(26.0);
-            draw_text_centered(
-                pixmap,
-                &self.fonts.serif,
-                "A",
-                small_s,
-                small_x + btn_w / 2.0,
-                mid + small_s * 0.34,
-                ink::muted(),
-            );
-            let large_s = m.sp(42.0);
-            draw_text_centered(
-                pixmap,
-                &self.fonts.serif,
-                "A",
-                large_s,
-                large_x + btn_w / 2.0,
-                mid + large_s * 0.34,
-                ink::muted(),
-            );
-            self.register_hit(small_x, row_y, btn_w, row_h, Action::FontSmaller);
-            self.register_hit(large_x, row_y, btn_w, row_h, Action::FontLarger);
-            let value = self.slider_display_value(SliderKind::FontSize);
-            let value_w = m.px(64.0);
-            let vs = m.sp(24.0);
-            let value_str = format!("{}", value.round() as i32);
-            let vw = measure_text(&self.fonts.sans, &value_str, vs);
-            let value_x = large_x - m.px(8.0) - value_w;
-            draw_text(
-                pixmap,
-                &self.fonts.sans,
-                &value_str,
-                vs,
-                value_x + value_w - vw,
-                mid + vs * 0.34,
-                ink::ink(),
-            );
-            let track_x = control_x + btn_w + m.px(16.0);
-            let track_w = (value_x - m.px(16.0) - track_x).max(m.px(80.0));
-            let first = ruelle_core::reader::FONT_SIZE_STOPS[0];
-            let last = *ruelle_core::reader::FONT_SIZE_STOPS
-                .last()
-                .unwrap_or(&first);
-            let frac = ((value - first) / (last - first)).clamp(0.0, 1.0);
-            self.slider_track(pixmap, m, track_x, mid, track_w, frac);
-            self.slider_zones.push(SliderZone {
-                kind: SliderKind::FontSize,
-                track_x,
-                track_w,
-                touch: hit_rect(track_x - m.px(8.0), row_y, track_w + m.px(16.0), row_h),
-                row: hit_rect(control_x, row_y, control_w, row_h),
-            });
-            separator(pixmap, row_y);
-
-            // 2. Typeface: three names set in their own face, active has `r.`.
-            let row_y = rows_top + row_h;
-            let mid = row_y + row_h / 2.0;
-            self.caps(
-                pixmap,
-                "Typeface",
-                label_s,
-                margin,
-                mid + label_s * 0.36,
-                ink::faint(),
-            );
-            let face_s = m.sp(30.0);
-            let face_base = mid + face_s * 0.34;
-            let cell_w = control_w / 3.0;
-            let faces = [
-                (Typeface::Libron, "Libron", self.fonts.libron.clone()),
-                (Typeface::Serif, "Newsreader", self.fonts.serif.clone()),
-                (Typeface::Sans, "Hanken Grotesk", self.fonts.sans.clone()),
-            ];
-            for (i, (face, name, font)) in faces.into_iter().enumerate() {
-                let active = typo.typeface == face;
-                let tw = measure_text(&font, name, face_s);
-                let center_x = control_x + (i as f32 + 0.5) * cell_w;
-                let text_x = center_x - tw / 2.0;
+                let large_s = m.sp(42.0);
+                draw_text_centered(
+                    pixmap,
+                    &self.fonts.serif,
+                    "A",
+                    large_s,
+                    large_x + btn_w / 2.0,
+                    mid + large_s * 0.34,
+                    ink::muted(),
+                );
+                self.register_hit(small_x, row_y, btn_w, row_h, Action::FontSmaller);
+                self.register_hit(large_x, row_y, btn_w, row_h, Action::FontLarger);
+                let value = self.slider_display_value(SliderKind::FontSize);
+                let value_w = m.px(64.0);
+                let vs = m.sp(24.0);
+                let value_str = format!("{}", value.round() as i32);
+                let vw = measure_text(&self.fonts.sans, &value_str, vs);
+                let value_x = large_x - m.px(8.0) - value_w;
                 draw_text(
                     pixmap,
-                    &font,
-                    name,
-                    face_s,
-                    text_x,
-                    face_base,
-                    if active { ink::ink() } else { ink::muted() },
+                    &self.fonts.sans,
+                    &value_str,
+                    vs,
+                    value_x + value_w - vw,
+                    mid + vs * 0.34,
+                    ink::ink(),
                 );
-                if active {
-                    fill_circle(pixmap, center_x, mid + m.px(30.0), m.px(5.0), ink::ink());
-                }
-                let hit_x = control_x + i as f32 * cell_w;
-                let hit_w = if i == 2 {
-                    control_w - 2.0 * cell_w
-                } else {
-                    cell_w
-                };
-                self.register_hit(hit_x, row_y, hit_w, row_h, Action::SetTypeface(face));
-            }
-            separator(pixmap, row_y);
-
-            // 3. Line spacing: four drawn rows of lines, closer to wider.
-            let row_y = rows_top + row_h * 2.0;
-            let mid = row_y + row_h / 2.0;
-            self.caps(
-                pixmap,
-                "Line spacing",
-                label_s,
-                margin,
-                mid + label_s * 0.36,
-                ink::faint(),
-            );
-            let cell_w = control_w / 4.0;
-            for i in 0..4usize {
-                let cx = control_x + (i as f32 + 0.5) * cell_w;
-                let active = typo.line_height_stop_index() == Some(i);
-                let color = if active { ink::ink() } else { ink::faint() };
-                draw_spacing_icon(pixmap, m, cx, mid - m.px(2.0), i as f32 / 3.0, color);
-                if active {
-                    fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
-                }
-                self.register_hit(
-                    control_x + i as f32 * cell_w,
-                    row_y,
-                    cell_w,
-                    row_h,
-                    Action::SetLineHeightStop(i),
-                );
-            }
-            separator(pixmap, row_y);
-
-            // 4. Margins: four page outlines with narrower text blocks.
-            let row_y = rows_top + row_h * 3.0;
-            let mid = row_y + row_h / 2.0;
-            self.caps(
-                pixmap,
-                "Margins",
-                label_s,
-                margin,
-                mid + label_s * 0.36,
-                ink::faint(),
-            );
-            let cell_w = control_w / 4.0;
-            for i in 0..4usize {
-                let cx = control_x + (i as f32 + 0.5) * cell_w;
-                let active = typo.margin_stop_index() == Some(i);
-                let color = if active { ink::ink() } else { ink::faint() };
-                draw_margin_icon(pixmap, m, cx, mid - m.px(2.0), i, color);
-                if active {
-                    fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
-                }
-                self.register_hit(
-                    control_x + i as f32 * cell_w,
-                    row_y,
-                    cell_w,
-                    row_h,
-                    Action::SetMarginStop(i),
-                );
-            }
-        } else {
-            let mut row_y = rows_top;
-            let brightness = self.slider_display_value(SliderKind::Brightness);
-            self.draw_display_slider_row(
-                pixmap,
-                m,
-                row_y,
-                row_h,
-                "Brightness",
-                SliderKind::Brightness,
-                brightness,
-                Action::FrontlightDelta(-10),
-                Action::FrontlightDelta(10),
-                margin,
-                control_x,
-                control_w,
-            );
-            if row_count > 1 {
+                let track_x = control_x + btn_w + m.px(16.0);
+                let track_w = (value_x - m.px(16.0) - track_x).max(m.px(80.0));
+                let first = ruelle_core::reader::FONT_SIZE_STOPS[0];
+                let last = *ruelle_core::reader::FONT_SIZE_STOPS
+                    .last()
+                    .unwrap_or(&first);
+                let frac = ((value - first) / (last - first)).clamp(0.0, 1.0);
+                self.slider_track(pixmap, m, track_x, mid, track_w, frac);
+                self.slider_zones.push(SliderZone {
+                    kind: SliderKind::FontSize,
+                    track_x,
+                    track_w,
+                    touch: hit_rect(track_x - m.px(8.0), row_y, track_w + m.px(16.0), row_h),
+                    row: hit_rect(control_x, row_y, control_w, row_h),
+                });
                 separator(pixmap, row_y);
+
+                // 2. Typeface: three names set in their own face, active has `r.`.
+                let row_y = rows_top + row_h;
+                let mid = row_y + row_h / 2.0;
+                self.caps(
+                    pixmap,
+                    "Typeface",
+                    label_s,
+                    margin,
+                    mid + label_s * 0.36,
+                    ink::faint(),
+                );
+                let face_s = m.sp(30.0);
+                let face_base = mid + face_s * 0.34;
+                let cell_w = control_w / 3.0;
+                let faces = [
+                    (Typeface::Libron, "Libron", self.fonts.libron.clone()),
+                    (Typeface::Serif, "Newsreader", self.fonts.serif.clone()),
+                    (Typeface::Sans, "Hanken Grotesk", self.fonts.sans.clone()),
+                ];
+                for (i, (face, name, font)) in faces.into_iter().enumerate() {
+                    let active = typo.typeface == face;
+                    let tw = measure_text(&font, name, face_s);
+                    let center_x = control_x + (i as f32 + 0.5) * cell_w;
+                    let text_x = center_x - tw / 2.0;
+                    draw_text(
+                        pixmap,
+                        &font,
+                        name,
+                        face_s,
+                        text_x,
+                        face_base,
+                        if active { ink::ink() } else { ink::muted() },
+                    );
+                    if active {
+                        fill_circle(pixmap, center_x, mid + m.px(30.0), m.px(5.0), ink::ink());
+                    }
+                    let hit_x = control_x + i as f32 * cell_w;
+                    let hit_w = if i == 2 {
+                        control_w - 2.0 * cell_w
+                    } else {
+                        cell_w
+                    };
+                    self.register_hit(hit_x, row_y, hit_w, row_h, Action::SetTypeface(face));
+                }
+                separator(pixmap, row_y);
+
+                // 3. Line spacing: four drawn rows of lines, closer to wider.
+                let row_y = rows_top + row_h * 2.0;
+                let mid = row_y + row_h / 2.0;
+                self.caps(
+                    pixmap,
+                    "Line spacing",
+                    label_s,
+                    margin,
+                    mid + label_s * 0.36,
+                    ink::faint(),
+                );
+                let cell_w = control_w / 4.0;
+                for i in 0..4usize {
+                    let cx = control_x + (i as f32 + 0.5) * cell_w;
+                    let active = typo.line_height_stop_index() == Some(i);
+                    let color = if active { ink::ink() } else { ink::faint() };
+                    draw_spacing_icon(pixmap, m, cx, mid - m.px(2.0), i as f32 / 3.0, color);
+                    if active {
+                        fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
+                    }
+                    self.register_hit(
+                        control_x + i as f32 * cell_w,
+                        row_y,
+                        cell_w,
+                        row_h,
+                        Action::SetLineHeightStop(i),
+                    );
+                }
             }
-            row_y += row_h;
-            if self.has_warmth {
-                let warmth = self.slider_display_value(SliderKind::Warmth);
+            DisplayTab::Page => {
+                let mut row_y = rows_top;
+                if show_pdf_view_row {
+                    self.draw_display_choice_row(
+                        pixmap,
+                        m,
+                        row_y,
+                        row_h,
+                        "View",
+                        &[
+                            (
+                                "Page",
+                                active_book
+                                    .as_ref()
+                                    .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Page),
+                                Action::SetPdfViewMode(PdfViewMode::Page),
+                            ),
+                            (
+                                "Text",
+                                active_book
+                                    .as_ref()
+                                    .is_some_and(|b| b.pdf_view_mode == PdfViewMode::Text),
+                                Action::SetPdfViewMode(PdfViewMode::Text),
+                            ),
+                        ],
+                        margin,
+                        label_s,
+                        control_x,
+                        control_w,
+                    );
+                    separator(pixmap, row_y);
+                    row_y += row_h;
+                }
+                if pdf_page_only {
+                    if pdf_page_view {
+                        self.draw_display_choice_row(
+                            pixmap,
+                            m,
+                            row_y,
+                            row_h,
+                            "Zoom",
+                            &[
+                                (
+                                    "Fit page",
+                                    active_book
+                                        .as_ref()
+                                        .is_some_and(|b| b.pdf_zoom == PdfZoom::FitPage),
+                                    Action::SetPdfZoom(PdfZoom::FitPage),
+                                ),
+                                (
+                                    "Fit width",
+                                    active_book
+                                        .as_ref()
+                                        .is_some_and(|b| b.pdf_zoom == PdfZoom::FitWidth),
+                                    Action::SetPdfZoom(PdfZoom::FitWidth),
+                                ),
+                            ],
+                            margin,
+                            label_s,
+                            control_x,
+                            control_w,
+                        );
+                        separator(pixmap, row_y);
+                        row_y += row_h;
+                    }
+                    self.draw_page_choice_row(
+                        pixmap, m, row_y, row_h, margin, control_x, control_w,
+                    );
+                } else {
+                    // Margins: four page outlines with narrower text blocks.
+                    let mid = row_y + row_h / 2.0;
+                    self.caps(
+                        pixmap,
+                        "Margins",
+                        label_s,
+                        margin,
+                        mid + label_s * 0.36,
+                        ink::faint(),
+                    );
+                    let cell_w = control_w / 4.0;
+                    for i in 0..4usize {
+                        let cx = control_x + (i as f32 + 0.5) * cell_w;
+                        let active = typo.margin_stop_index() == Some(i);
+                        let color = if active { ink::ink() } else { ink::faint() };
+                        draw_margin_icon(pixmap, m, cx, mid - m.px(2.0), i, color);
+                        if active {
+                            fill_circle(pixmap, cx, mid + m.px(30.0), m.px(5.0), ink::ink());
+                        }
+                        self.register_hit(
+                            control_x + i as f32 * cell_w,
+                            row_y,
+                            cell_w,
+                            row_h,
+                            Action::SetMarginStop(i),
+                        );
+                    }
+                    separator(pixmap, row_y);
+                    row_y += row_h;
+
+                    // Theme: Light / Dark page swatches.
+                    self.draw_page_choice_row(
+                        pixmap, m, row_y, row_h, margin, control_x, control_w,
+                    );
+                    separator(pixmap, row_y);
+                    row_y += row_h;
+
+                    // Progress: Off / Book / Chapter.
+                    self.draw_display_choice_row(
+                        pixmap,
+                        m,
+                        row_y,
+                        row_h,
+                        "Progress",
+                        &[
+                            (
+                                "Off",
+                                typo.footer_progress == FooterProgress::Off,
+                                Action::SetFooterProgress(FooterProgress::Off),
+                            ),
+                            (
+                                "Book",
+                                typo.footer_progress == FooterProgress::Book,
+                                Action::SetFooterProgress(FooterProgress::Book),
+                            ),
+                            (
+                                "Chapter",
+                                typo.footer_progress == FooterProgress::Chapter,
+                                Action::SetFooterProgress(FooterProgress::Chapter),
+                            ),
+                        ],
+                        margin,
+                        label_s,
+                        control_x,
+                        control_w,
+                    );
+                }
+            }
+            DisplayTab::Light => {
+                let mut row_y = rows_top;
+                let brightness = self.slider_display_value(SliderKind::Brightness);
                 self.draw_display_slider_row(
                     pixmap,
                     m,
                     row_y,
                     row_h,
-                    "Warmth",
-                    SliderKind::Warmth,
-                    warmth,
-                    Action::WarmthDelta(-10),
-                    Action::WarmthDelta(10),
+                    "Brightness",
+                    SliderKind::Brightness,
+                    brightness,
+                    Action::FrontlightDelta(-10),
+                    Action::FrontlightDelta(10),
                     margin,
                     control_x,
                     control_w,
                 );
-                if row_count > 2 {
+                if self.has_warmth {
                     separator(pixmap, row_y);
+                    row_y += row_h;
+                    let warmth = self.slider_display_value(SliderKind::Warmth);
+                    self.draw_display_slider_row(
+                        pixmap,
+                        m,
+                        row_y,
+                        row_h,
+                        "Warmth",
+                        SliderKind::Warmth,
+                        warmth,
+                        Action::WarmthDelta(-10),
+                        Action::WarmthDelta(10),
+                        margin,
+                        control_x,
+                        control_w,
+                    );
                 }
-                row_y += row_h;
             }
-            self.draw_page_choice_row(pixmap, m, row_y, row_h, margin, control_x, control_w);
-            separator(pixmap, row_y);
-            row_y += row_h;
-            self.draw_display_choice_row(
-                pixmap,
-                m,
-                row_y,
-                row_h,
-                "Progress",
-                &[
-                    (
-                        "Off",
-                        typo.footer_progress == FooterProgress::Off,
-                        Action::SetFooterProgress(FooterProgress::Off),
-                    ),
-                    (
-                        "Book",
-                        typo.footer_progress == FooterProgress::Book,
-                        Action::SetFooterProgress(FooterProgress::Book),
-                    ),
-                    (
-                        "Chapter",
-                        typo.footer_progress == FooterProgress::Chapter,
-                        Action::SetFooterProgress(FooterProgress::Chapter),
-                    ),
-                ],
-                margin,
-                label_s,
-                control_x,
-                control_w,
-            );
         }
     }
 
-    /// Page palette row with Light and Dark page swatches, shared by the
-    /// reader's Display sheet and the Settings Display tab.
+    /// Theme palette row with Light and Dark page swatches, shared by the
+    /// reader's Display sheet (Page tab) and the Settings Display tab.
     #[allow(clippy::too_many_arguments)]
     fn draw_page_choice_row(
         &mut self,
@@ -4584,7 +4558,7 @@ impl Shell {
         let mid = row_y + row_h / 2.0;
         self.caps(
             pixmap,
-            "Page",
+            "Theme",
             label_s,
             margin,
             mid + label_s * 0.36,

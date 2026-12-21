@@ -107,6 +107,7 @@ struct SearchOutcome {
 pub enum DisplayTab {
     #[default]
     Text,
+    Page,
     Light,
 }
 
@@ -114,12 +115,14 @@ impl DisplayTab {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
+            Self::Page => "page",
             Self::Light => "light",
         }
     }
 
     pub fn from_name(name: &str) -> Self {
         match name {
+            "page" => Self::Page,
             "light" => Self::Light,
             _ => Self::Text,
         }

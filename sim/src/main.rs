@@ -346,6 +346,8 @@ fn extra_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
         s.apply_action(Action::ToggleTypography, &mut d);
         s.apply_action(Action::SetDisplayTab(ruelle_core::DisplayTab::Text), &mut d);
         shot(&d, "display-text.png");
+        s.apply_action(Action::SetDisplayTab(ruelle_core::DisplayTab::Page), &mut d);
+        shot(&d, "display-page.png");
         s.apply_action(
             Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
             &mut d,
@@ -448,6 +450,8 @@ fn extra_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
         s.apply_action(Action::ToggleTypography, &mut d);
         s.apply_action(Action::SetDisplayTab(ruelle_core::DisplayTab::Text), &mut d);
         shot(&d, "dark-display-text.png");
+        s.apply_action(Action::SetDisplayTab(ruelle_core::DisplayTab::Page), &mut d);
+        shot(&d, "dark-display-page.png");
         s.apply_action(
             Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
             &mut d,
@@ -1354,7 +1358,7 @@ fn pdf_tour(out_dir: &std::path::Path, profile: DeviceProfile) -> Result<(), Str
     light.save_png(&out_dir.join("pdf-page-menu.png"))?;
     shell.apply_action(Action::ToggleTypography, &mut light);
     shell.apply_action(
-        Action::SetDisplayTab(ruelle_core::DisplayTab::Text),
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Page),
         &mut light,
     );
     light.save_png(&out_dir.join("pdf-display.png"))?;
@@ -1536,6 +1540,11 @@ fn run() -> Result<(), String> {
     display.save_png(&out_dir.join("16-reader-typography.png"))?;
     display.save_png(&out_dir.join("25-display-text.png"))?;
     shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Page),
+        &mut display,
+    );
+    display.save_png(&out_dir.join("25b-display-page.png"))?;
+    shell.apply_action(
         Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
         &mut display,
     );
@@ -1611,6 +1620,11 @@ fn run() -> Result<(), String> {
     );
     shell.apply_action(Action::ToggleTypography, &mut display);
     display.save_png(&out_dir.join("30-dark-display-text.png"))?;
+    shell.apply_action(
+        Action::SetDisplayTab(ruelle_core::DisplayTab::Page),
+        &mut display,
+    );
+    display.save_png(&out_dir.join("30b-dark-display-page.png"))?;
     shell.apply_action(
         Action::SetDisplayTab(ruelle_core::DisplayTab::Light),
         &mut display,

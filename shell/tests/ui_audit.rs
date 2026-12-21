@@ -521,10 +521,12 @@ enum Scenario {
     NoteComposerAuto,
     NoteAccent,
     DisplayText,
+    DisplayPage,
     DisplayLight,
     DisplayNoWarmth,
     PdfPageText,
     PdfPageLight,
+    PdfTextPage,
     PdfTextLight,
     ErrorPage,
     ErrorPageLong,
@@ -619,10 +621,12 @@ impl Scenario {
             Self::NoteComposerAuto => "note-composer-autocomplete",
             Self::NoteAccent => "note-composer-accents",
             Self::DisplayText => "display-text",
+            Self::DisplayPage => "display-page",
             Self::DisplayLight => "display-light",
             Self::DisplayNoWarmth => "display-no-warmth",
-            Self::PdfPageText => "pdf-page-display-text",
+            Self::PdfPageText => "pdf-page-display-page",
             Self::PdfPageLight => "pdf-page-display-light",
+            Self::PdfTextPage => "pdf-text-display-page",
             Self::PdfTextLight => "pdf-text-display-light",
             Self::ErrorPage => "error-page",
             Self::ErrorPageLong => "error-page-long",
@@ -717,10 +721,12 @@ const ALL_SCENARIOS: &[Scenario] = &[
     Scenario::NoteComposerAuto,
     Scenario::NoteAccent,
     Scenario::DisplayText,
+    Scenario::DisplayPage,
     Scenario::DisplayLight,
     Scenario::DisplayNoWarmth,
     Scenario::PdfPageText,
     Scenario::PdfPageLight,
+    Scenario::PdfTextPage,
     Scenario::PdfTextLight,
     Scenario::ErrorPage,
     Scenario::ErrorPageLong,
@@ -1217,6 +1223,12 @@ fn build_scenario(
             state.typography_sheet_open = true;
             state.display_tab = DisplayTab::Text;
         }
+        Scenario::DisplayPage => {
+            open_reader(&mut state, 0);
+            state.reader_overlay_open = true;
+            state.typography_sheet_open = true;
+            state.display_tab = DisplayTab::Page;
+        }
         Scenario::DisplayLight => {
             open_reader(&mut state, 0);
             state.reader_overlay_open = true;
@@ -1235,7 +1247,7 @@ fn build_scenario(
             open_reader(&mut state, idx);
             state.reader_overlay_open = true;
             state.typography_sheet_open = true;
-            state.display_tab = DisplayTab::Text;
+            state.display_tab = DisplayTab::Page;
         }
         Scenario::PdfPageLight => {
             let idx = add_pdf_book(&mut state, false);
@@ -1243,6 +1255,13 @@ fn build_scenario(
             state.reader_overlay_open = true;
             state.typography_sheet_open = true;
             state.display_tab = DisplayTab::Light;
+        }
+        Scenario::PdfTextPage => {
+            let idx = add_pdf_book(&mut state, true);
+            open_reader(&mut state, idx);
+            state.reader_overlay_open = true;
+            state.typography_sheet_open = true;
+            state.display_tab = DisplayTab::Page;
         }
         Scenario::PdfTextLight => {
             let idx = add_pdf_book(&mut state, true);
@@ -1515,7 +1534,7 @@ fn build_scenario(
     }
 
     let mut shell = Shell::new(state, clone_fonts(fonts));
-    if scenario == Scenario::PdfTextLight {
+    if matches!(scenario, Scenario::PdfTextPage | Scenario::PdfTextLight) {
         // Wait for the background PDF text extraction before the final frame.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !shell
