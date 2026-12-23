@@ -49,6 +49,12 @@ fn fake_repo() -> (tempfile::TempDir, PathBuf) {
     for bin in ["ruelle-shell", "ruelled", "ruelle-hil-tool"] {
         write_executable(&release.join(bin), "#!/bin/sh\nexit 0\n");
     }
+    copy_dir(
+        &repo_root().join("kobo/dictionary"),
+        &repo.join("kobo/dictionary"),
+    );
+    fs::create_dir_all(repo.join("out/dictionary")).unwrap();
+    fs::write(repo.join("out/dictionary/en.dict.sqlite"), "dictionary\n").unwrap();
     let script = repo.join("kobo/os-pkg/build-os-pkg.sh");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     (dir, script)
@@ -117,6 +123,9 @@ fn package_archive_has_only_expected_paths_modes_and_owners() {
         ("mnt/onboard/.adds/ruelle/scripts/uninstall.sh", "f"),
         ("mnt/onboard/.adds/ruelle/scripts/usb-gadget.sh", "f"),
         ("mnt/onboard/.adds/ruelle/scripts/wifi-ctl.sh", "f"),
+        ("mnt/onboard/.adds/ruelle/share/", "d"),
+        ("mnt/onboard/.adds/ruelle/share/en.dict.LICENSE.txt", "f"),
+        ("mnt/onboard/.adds/ruelle/share/en.dict.sqlite", "f"),
     ];
     assert_eq!(actual.len(), expected.len(), "{text}");
     for (name, kind) in expected {
@@ -127,7 +136,8 @@ fn package_archive_has_only_expected_paths_modes_and_owners() {
         let want_mode = match *kind {
             "d" => "drwxr-xr-x",
             "f" if *name == "etc/udev/rules.d/99-ruelle-os.rules"
-                || *name == "mnt/onboard/.adds/ruelle/enabled" =>
+                || *name == "mnt/onboard/.adds/ruelle/enabled"
+                || name.contains("/share/") =>
             {
                 "-rw-r--r--"
             }

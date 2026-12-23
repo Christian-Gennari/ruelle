@@ -277,7 +277,8 @@ pub fn normalize_word(input: &str) -> Option<String> {
         }
     }
 
-    let normalized = word.to_lowercase();
+    // Books print `o’clock`; dictionaries list `o'clock`.
+    let normalized = word.to_lowercase().replace('’', "'");
     let normalized = normalized.trim();
     if normalized.is_empty() || !normalized.chars().any(|c| c.is_alphanumeric()) {
         return None;
@@ -531,6 +532,7 @@ const IRREGULAR_FORMS: &[(&str, &str)] = &[
     ("feet", "foot"),
     ("teeth", "tooth"),
     ("geese", "goose"),
+    ("gentlemen", "gentleman"),
     ("women", "woman"),
     ("men", "man"),
     ("people", "person"),
@@ -600,6 +602,14 @@ fn doubled_consonant_stem(stem: &str) -> Option<String> {
     })
 }
 
+fn irregular_bases(normalized: &str) -> Vec<String> {
+    IRREGULAR_FORMS
+        .iter()
+        .filter(|(form, base)| *form == normalized && form != base)
+        .map(|(_, base)| base.to_string())
+        .collect()
+}
+
 /// Deterministic base-form candidates for a normalized word, in priority
 /// order. Exact matches are always tried before these candidates.
 pub fn inflection_candidates(normalized: &str) -> Vec<String> {
@@ -610,10 +620,8 @@ pub fn inflection_candidates(normalized: &str) -> Vec<String> {
         }
     };
 
-    for &(form, base) in IRREGULAR_FORMS {
-        if form == normalized {
-            push(base.to_string());
-        }
+    for base in irregular_bases(normalized) {
+        push(base);
     }
 
     // Multi-word phrases are looked up exactly (no inflection stripping).
@@ -634,6 +642,12 @@ pub fn inflection_candidates(normalized: &str) -> Vec<String> {
             push(format!("{stem}y"));
         }
     }
+    // `proves` and `cures` only lose the `s`; `boxes` finds no `boxe`.
+    if len > 3 {
+        if let Some(stem) = strip("s").filter(|stem| stem.ends_with('e')) {
+            push(stem.to_string());
+        }
+    }
     if len > 3 {
         if let Some(stem) = strip("ves") {
             push(format!("{stem}f"));
@@ -651,6 +665,19 @@ pub fn inflection_candidates(normalized: &str) -> Vec<String> {
         }
     }
 
+    if len > 4 {
+        if let Some(stem) = strip("men") {
+            push(format!("{stem}man"));
+        }
+    }
+    // Old third person: `goeth`, `maketh`.
+    if len > 4 {
+        if let Some(stem) = strip("eth") {
+            push(stem.to_string());
+            push(format!("{stem}e"));
+        }
+    }
+
     // Past tense / past participle.
     if len > 3 {
         if let Some(stem) = strip("ied") {
@@ -658,7 +685,14 @@ pub fn inflection_candidates(normalized: &str) -> Vec<String> {
         }
     }
     if let Some(stem) = strip("ed") {
-        if let Some(base) = doubled_consonant_stem(stem) {
+        let undoubled = doubled_consonant_stem(stem);
+        // `called` keeps its double letter; `lived` keeps its `e`.
+        push(if undoubled.is_some() {
+            stem.to_string()
+        } else {
+            format!("{stem}e")
+        });
+        if let Some(base) = undoubled {
             if base.chars().count() >= 2 {
                 push(base);
             }
@@ -679,6 +713,10 @@ pub fn inflection_candidates(normalized: &str) -> Vec<String> {
         }
     }
     if let Some(stem) = strip("ing") {
+        // `calling` and `swinging` are not `cal` and `swinge`.
+        if doubled_consonant_stem(stem).is_some() || stem.ends_with("ng") {
+            push(stem.to_string());
+        }
         if let Some(base) = doubled_consonant_stem(stem) {
             if base.chars().count() >= 2 {
                 push(base);
@@ -800,6 +838,10 @@ impl DictionaryStore {
             default_data_dir().join("dictionaries"),
             PathBuf::from("/mnt/onboard/dictionaries"),
             PathBuf::from("/mnt/onboard/.adds/ruelle/dictionaries"),
+            // The dictionary that comes with Ruelle. The reader's own
+            // dictionary in one of the folders above wins.
+            default_data_dir().join("share"),
+            PathBuf::from("/mnt/onboard/.adds/ruelle/share"),
         ]
     }
 
@@ -897,7 +939,13 @@ fn read_dictionary_info(path: &Path) -> Result<DictionaryInfo, DictionaryError> 
     let name = read_meta_value(&conn, "name")?
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Offline Dictionary".to_string());
-    let entry_count: i64 = conn.query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?;
+    // Counting the rows reads the whole index, which takes long on a Kobo.
+    // The builders store the count; this also checks that `entries` exists.
+    conn.prepare("SELECT word, pos, sense_order, definition FROM entries")?;
+    let entry_count: i64 = match read_meta_value(&conn, "entry_count")?.map(|v| v.trim().parse()) {
+        Some(Ok(count)) => count,
+        _ => conn.query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?,
+    };
     Ok(DictionaryInfo {
         language,
         name,
@@ -929,8 +977,34 @@ fn lookup_in_dictionary(
         }));
     }
 
-    for candidate in inflection_candidates(&normalized) {
+    // The word as printed, then other spellings of a hyphenated compound:
+    // `to-day` is listed as `today`, `mast-head` as `masthead`.
+    let mut spellings = vec![normalized.clone()];
+    if normalized.contains('-') {
+        spellings.push(normalized.replace('-', ""));
+        spellings.push(normalized.replace('-', " "));
+    }
+    let mut candidates = Vec::new();
+    for (index, spelling) in spellings.iter().enumerate() {
+        if index > 0 {
+            candidates.push((spelling.clone(), false));
+        }
+        let mut listed = irregular_bases(spelling);
+        listed.extend(listed_bases(&conn, spelling)?);
+        candidates.extend(listed.into_iter().map(|base| (base, false)));
+        let guessed = inflection_candidates(spelling);
+        // `-ed` and `-ing` come from verbs, so a verb wins over a chance match
+        // with another word (`lived` is not `Liv`, `called` is not `cal`).
+        if ["ed", "ing"].iter().any(|end| spelling.ends_with(end)) {
+            candidates.extend(guessed.iter().map(|base| (base.clone(), true)));
+        }
+        candidates.extend(guessed.into_iter().map(|base| (base, false)));
+    }
+    for (candidate, verb_only) in candidates {
         let senses = lookup_senses(&conn, &candidate)?;
+        if verb_only && !senses.iter().any(|sense| sense.pos == "verb") {
+            continue;
+        }
         if !senses.is_empty() {
             return Ok(DictionaryLookup::Found(DictionaryEntry {
                 queried: queried.to_string(),
@@ -946,6 +1020,22 @@ fn lookup_in_dictionary(
         queried: queried.to_string(),
         normalized,
     })
+}
+
+/// Base forms from the dictionary's optional `forms` table, which lists the
+/// irregular forms of its words (`smote` is a form of `smite`).
+fn listed_bases(conn: &Connection, form: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let has_forms: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forms')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_forms {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT word FROM forms WHERE form = ?1 ORDER BY word")?;
+    let bases = stmt.query_map([form], |row| row.get(0))?.collect();
+    bases
 }
 
 fn lookup_senses(conn: &Connection, word: &str) -> Result<Vec<DictionarySense>, rusqlite::Error> {
@@ -964,6 +1054,15 @@ fn lookup_senses(conn: &Connection, word: &str) -> Result<Vec<DictionarySense>, 
     for sense in rows {
         senses.push(sense?);
     }
+    // `sense_order` counts within a word class. Keep each class together, in
+    // the order in which the classes first appear.
+    let mut classes: Vec<String> = Vec::new();
+    for sense in &senses {
+        if !classes.contains(&sense.pos) {
+            classes.push(sense.pos.clone());
+        }
+    }
+    senses.sort_by_key(|sense| classes.iter().position(|pos| *pos == sense.pos));
     Ok(senses)
 }
 
@@ -1665,6 +1764,123 @@ mod tests {
             store.lookup("well-knownish"),
             DictionaryLookup::NotFound { .. }
         ));
+    }
+
+    /// `(word, pos, definition)` rows, in dictionary order.
+    fn store_with(dir: &Path, rows: &[(&str, &str, &str)]) -> DictionaryStore {
+        let tsv: String = rows
+            .iter()
+            .map(|(word, pos, definition)| format!("{word}\t{pos}\t{definition}\n"))
+            .collect();
+        create_dictionary_db(
+            dir.join("en.dict.sqlite"),
+            DictionaryMeta::default(),
+            parse_tsv_entries(&tsv).unwrap(),
+        )
+        .unwrap();
+        DictionaryStore::from_search_paths([dir])
+    }
+
+    fn headword(store: &DictionaryStore, word: &str) -> Option<String> {
+        match store.lookup(word) {
+            DictionaryLookup::Found(entry) => Some(entry.headword),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn guessed_base_forms_skip_chance_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(
+            dir.path(),
+            &[
+                ("live", "verb", "be alive"),
+                ("liv", "noun", "a name"),
+                ("call", "verb", "shout"),
+                ("cal", "noun", "calorie"),
+                ("plan", "verb", "make a plan"),
+                ("attach", "verb", "fasten"),
+                ("attache", "noun", "a diplomat"),
+                ("swing", "verb", "move to and fro"),
+                ("swinge", "verb", "singe"),
+                ("cure", "verb", "heal"),
+                ("cur", "noun", "a dog"),
+                ("cave", "noun", "a hollow"),
+                ("cafe", "noun", "a coffee house"),
+                ("calf", "noun", "a young cow"),
+                ("box", "noun", "a container"),
+                ("today", "noun", "this day"),
+                ("masthead", "noun", "the top of a mast"),
+                ("drawing room", "noun", "a room for guests"),
+                ("oarsman", "noun", "a rower"),
+                ("make", "verb", "create"),
+                ("o'clock", "adverb", "by the clock"),
+            ],
+        );
+        for (word, base) in [
+            ("lived", "live"),
+            ("called", "call"),
+            ("calling", "call"),
+            ("planned", "plan"),
+            ("attaching", "attach"),
+            ("swinging", "swing"),
+            ("cures", "cure"),
+            ("caves", "cave"),
+            ("calves", "calf"),
+            ("boxes", "box"),
+            ("to-day", "today"),
+            ("mast-heads", "masthead"),
+            ("drawing-room", "drawing room"),
+            ("oarsmen", "oarsman"),
+            ("maketh", "make"),
+            ("o’clock", "o'clock"),
+        ] {
+            assert_eq!(headword(&store, word).as_deref(), Some(base), "{word}");
+        }
+    }
+
+    #[test]
+    fn listed_forms_find_their_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(dir.path(), &[("smite", "verb", "strike")]);
+        assert_eq!(headword(&store, "smote"), None);
+        let conn = Connection::open(dir.path().join("en.dict.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forms (form TEXT NOT NULL, word TEXT NOT NULL);
+             INSERT INTO forms VALUES ('smote', 'smite');",
+        )
+        .unwrap();
+        assert_eq!(headword(&store, "smote").as_deref(), Some("smite"));
+    }
+
+    #[test]
+    fn senses_of_one_word_class_stay_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(
+            dir.path(),
+            &[
+                ("bear", "verb", "carry"),
+                ("bear", "verb", "endure"),
+                ("bear", "noun", "an animal"),
+                ("bear", "noun", "a pessimistic investor"),
+            ],
+        );
+        let DictionaryLookup::Found(entry) = store.lookup("bear") else {
+            panic!("bear is in the dictionary");
+        };
+        let classes: Vec<&str> = entry.senses.iter().map(|s| s.pos.as_str()).collect();
+        assert_eq!(classes, ["verb", "verb", "noun", "noun"]);
+    }
+
+    #[test]
+    fn the_bundled_dictionary_comes_after_the_readers_own() {
+        let dirs = DictionaryStore::standard_search_dirs();
+        let place = |dir: &str| dirs.iter().position(|d| d == Path::new(dir)).unwrap();
+        assert!(place("/mnt/onboard/dictionaries") < place("/mnt/onboard/.adds/ruelle/share"));
+        assert!(
+            place("/mnt/onboard/.adds/ruelle/dictionaries")
+                < place("/mnt/onboard/.adds/ruelle/share")
+        );
     }
 
     #[test]
