@@ -25,6 +25,12 @@ Supported input formats
      `senses[].glosses[0]`.
    - Simple JSONL: each object has `word`, `pos`, and `definition`.
 
+3. Open English WordNet (`--format oewn`, or a `.zip` file): the JSON release
+   from https://github.com/globalwordnet/english-wordnet/releases. Irregular
+   forms (`smote` -> `smite`) go into the `forms` table.
+
+`scripts/build-dictionary.sh` builds the dictionary that ships with Ruelle.
+
 Example (open English data, converted to TSV before building)
 -------------------------------------------------------------
     python3 scripts/build-en-dict.py \\
@@ -52,6 +58,7 @@ import json
 import os
 import sqlite3
 import sys
+import zipfile
 from pathlib import Path
 
 PUNCTUATION = " \t\n\r.,;:!?\"'“”‘’()[]{}<>«»—–-…_*/\\|~`^="
@@ -74,7 +81,7 @@ def normalize_word(raw: str) -> str | None:
             break
         if not word:
             return None
-    word = word.strip(PUNCTUATION).lower().strip()
+    word = word.strip(PUNCTUATION).lower().replace("’", "'").strip()
     if not word or not any(ch.isalnum() for ch in word):
         return None
     return word
@@ -140,11 +147,63 @@ def read_jsonl(path: Path):
                     yield word, pos, definition
 
 
+WORDNET_POS = {"n": "noun", "v": "verb", "a": "adjective", "s": "adjective", "r": "adverb"}
+
+
+def read_oewn(path: Path):
+    """Entries and irregular forms of an Open English WordNet JSON release.
+
+    Returns `(entries, forms)`: `(word, pos, definition)` rows, and
+    `(form, word)` rows.
+    """
+    lemmas: dict[str, dict] = {}
+    definitions: dict[str, str] = {}
+    with zipfile.ZipFile(path) as archive:
+        for name in sorted(archive.namelist()):
+            base = name.rsplit("/", 1)[-1]
+            if not base.endswith(".json") or base == "frames.json":
+                continue
+            data = json.loads(archive.read(name))
+            if base.startswith("entries-"):
+                lemmas.update(data)
+            else:
+                for synset, body in data.items():
+                    definitions[synset] = body["definition"][0].strip()
+
+    entries = []
+    forms = set()
+    # Lower-case words come before names, so `may` starts with the verb and
+    # not with the month.
+    for lemma in sorted(lemmas, key=lambda w: (w.lower(), w != w.lower(), w)):
+        word = normalize_word(lemma)
+        if not word:
+            continue
+        by_pos: dict[str, list[str]] = {}
+        for key, body in lemmas[lemma].items():
+            # Homographs have keys such as `n-1` and `n-2`.
+            pos = WORDNET_POS[key[0]]
+            senses = by_pos.setdefault(pos, [])
+            for sense in body["sense"]:
+                definition = definitions[sense["synset"]]
+                if definition not in senses:
+                    senses.append(definition)
+            for raw in body.get("form", []):
+                form = normalize_word(raw)
+                if form and form != word:
+                    forms.add((form, word))
+        # The word class with the most senses is nearly always the main one.
+        for pos, senses in sorted(by_pos.items(), key=lambda kv: -len(kv[1])):
+            entries.extend((word, pos, definition) for definition in senses)
+    return entries, sorted(forms)
+
+
 def detect_format(path: Path, forced: str | None) -> str:
     if forced:
         return forced
     if path.suffix.lower() in {".tsv", ".txt"}:
         return "tsv"
+    if path.suffix.lower() == ".zip":
+        return "oewn"
     return "jsonl"
 
 
@@ -183,6 +242,11 @@ def build(args: argparse.Namespace) -> int:
             definition TEXT NOT NULL
         );
         CREATE INDEX idx_entries_word ON entries(word);
+        CREATE TABLE forms (
+            form TEXT NOT NULL,
+            word TEXT NOT NULL,
+            PRIMARY KEY (form, word)
+        ) WITHOUT ROWID;
         """
     )
 
@@ -192,7 +256,11 @@ def build(args: argparse.Namespace) -> int:
         insert = conn.cursor()
         for path in inputs:
             fmt = detect_format(path, args.format)
-            reader = read_tsv(path) if fmt == "tsv" else read_jsonl(path)
+            if fmt == "oewn":
+                reader, forms = read_oewn(path)
+                insert.executemany("INSERT OR IGNORE INTO forms(form, word) VALUES (?, ?)", forms)
+            else:
+                reader = read_tsv(path) if fmt == "tsv" else read_jsonl(path)
             for word, pos, definition in reader:
                 key = (word, pos)
                 order = orders.get(key, 0)
@@ -210,6 +278,7 @@ def build(args: argparse.Namespace) -> int:
             ("entry_count", str(entry_count)),
         ]
         insert.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta)
+    conn.execute("VACUUM")
     conn.close()
 
     print(
@@ -235,7 +304,7 @@ def main() -> int:
         default="en.dict.sqlite",
         help="output SQLite path (default: ./en.dict.sqlite)",
     )
-    parser.add_argument("--format", choices=["tsv", "jsonl", "kaikki"], default=None)
+    parser.add_argument("--format", choices=["tsv", "jsonl", "kaikki", "oewn"], default=None)
     parser.add_argument("--language", default="en")
     parser.add_argument("--name", default="English Dictionary")
     parser.add_argument("--license", default="CC-BY-SA-4.0")

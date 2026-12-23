@@ -41,6 +41,7 @@ d rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/
 d rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/bin/
 d rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/logs/
 d rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/scripts/
+d rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/share/
 f rw-r--r-- 0/0 etc/udev/rules.d/99-ruelle-os.rules
 f rw-r--r-- 0/0 mnt/onboard/.adds/ruelle/enabled
 f rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/bin/ruelle-hil-tool
@@ -52,6 +53,8 @@ f rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/scripts/ruelle-boot.sh
 f rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/scripts/uninstall.sh
 f rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/scripts/usb-gadget.sh
 f rwxr-xr-x 0/0 mnt/onboard/.adds/ruelle/scripts/wifi-ctl.sh
+f rw-r--r-- 0/0 mnt/onboard/.adds/ruelle/share/en.dict.LICENSE.txt
+f rw-r--r-- 0/0 mnt/onboard/.adds/ruelle/share/en.dict.sqlite
 EOF
 )"
   if [[ "$actual" != "$expected" ]]; then
@@ -82,16 +85,23 @@ for bin in ruelle-shell ruelled ruelle-hil-tool; do
     exit 1
   fi
 done
+DICTIONARY="$ROOT_DIR/out/dictionary/en.dict.sqlite"
+if [[ ! -f "$DICTIONARY" ]]; then
+  echo "error: missing $DICTIONARY (run 'make dictionary' first)" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
-mkdir -p   "$STAGE_DIR/etc/udev/rules.d"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/bin"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/logs"
+mkdir -p   "$STAGE_DIR/etc/udev/rules.d"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/bin"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts"   "$STAGE_DIR/mnt/onboard/.adds/ruelle/logs" \
+  "$STAGE_DIR/mnt/onboard/.adds/ruelle/share"
 chmod 0755 "$STAGE_DIR" \
   "$STAGE_DIR/etc" "$STAGE_DIR/etc/udev" "$STAGE_DIR/etc/udev/rules.d" \
   "$STAGE_DIR/mnt" "$STAGE_DIR/mnt/onboard" "$STAGE_DIR/mnt/onboard/.adds" \
   "$STAGE_DIR/mnt/onboard/.adds/ruelle" \
   "$STAGE_DIR/mnt/onboard/.adds/ruelle/bin" \
   "$STAGE_DIR/mnt/onboard/.adds/ruelle/logs" \
-  "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts"
+  "$STAGE_DIR/mnt/onboard/.adds/ruelle/scripts" \
+  "$STAGE_DIR/mnt/onboard/.adds/ruelle/share"
 
 # 1. ARMv7 universal binaries
 for bin in ruelle-shell ruelled ruelle-hil-tool; do
@@ -113,6 +123,12 @@ printf '1
 chmod 0644 "$STAGE_DIR/mnt/onboard/.adds/ruelle/enabled"
 
 # 4. Fonts (Newsreader + Hanken Grotesk + JetBrains Mono, OFL) are compiled into ruelle-shell.
+
+# 5. English dictionary for Define. A reader's own dictionary in
+# /mnt/onboard/dictionaries is separate and comes first.
+cp "$DICTIONARY" "$STAGE_DIR/mnt/onboard/.adds/ruelle/share/en.dict.sqlite"
+cp "$ROOT_DIR/kobo/dictionary/en.dict.LICENSE.txt" "$STAGE_DIR/mnt/onboard/.adds/ruelle/share/"
+chmod 0644 "$STAGE_DIR"/mnt/onboard/.adds/ruelle/share/*
 
 TARBALL="$OUT_DIR/KoboRoot.tgz"
 tar --owner=0 --group=0 --numeric-owner -czf "$TARBALL" -C "$STAGE_DIR" etc mnt

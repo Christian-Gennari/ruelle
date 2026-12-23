@@ -31,7 +31,7 @@
   sudden power loss, crash, or reboot keeps your place and annotations.
 - **Highlights, notes, and offline definitions.** Four Nostos highlight pens
   (`sage`, `amber`, `blue`, `rose`), margin notes with `[[Topic]]` linking and
-  offline topic search, and long-press **Define** backed by a sideloaded local
+  offline topic search, and long-press **Define** backed by a built-in English
   dictionary with zero network use.
 - **Your books and notes stay yours.** Books stay ordinary EPUB and PDF files
   on the Kobo drive, readable over USB from any computer. Export all highlights
@@ -90,10 +90,12 @@ start 3 times.
    an unsupported or unrecognized model the hook is not installed and stock
    Nickel starts.
 
-**Optional offline dictionary:** Copy `en.dict.sqlite` to
+**Dictionary:** Long-press a word and tap **Define**. An English dictionary
+([Open English WordNet](https://github.com/globalwordnet/english-wordnet)) comes
+with Ruelle and works offline. To use a different one, copy it to
 `dictionaries/en.dict.sqlite` (`/mnt/onboard/dictionaries/en.dict.sqlite`) over
-USB to enable long-press **Define**. Build one from TSV or Kaikki/Wiktionary
-JSONL with [`scripts/build-en-dict.py`](scripts/build-en-dict.py).
+USB. Build one from TSV or Kaikki/Wiktionary JSONL with
+[`scripts/build-en-dict.py`](scripts/build-en-dict.py).
 
 See [kobo/os-pkg/README.md](kobo/os-pkg/README.md) for revert, update rollback,
 and full uninstall details.
@@ -117,7 +119,7 @@ highlights over USB. The wire format is documented in
 
 ## Status
 
-Ruelle OS 0.3.8 is a preview release. The **Clara BW** is the only model it has
+Ruelle OS 0.3.9 is a preview release. The **Clara BW** is the only model it has
 run on so far; the binary detects hardware at runtime with drivers for `hwtcon`
 (tested), `mxcfb`, and `sunxi`.
 
@@ -180,3 +182,5 @@ To contribute, read [AGENTS.md](AGENTS.md) and the ten product rules in
   servers and tools can implement `/ruelle/v1`.
 - Bundled fonts are under SIL OFL 1.1 and Bitstream Vera licenses
   ([shell/fonts/README.md](shell/fonts/README.md)).
+- The dictionary data is under CC BY 4.0 and the WordNet license
+  ([kobo/dictionary/en.dict.LICENSE.txt](kobo/dictionary/en.dict.LICENSE.txt)).

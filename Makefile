@@ -1,4 +1,4 @@
-.PHONY: fmt clippy test screenshots arm-build arm-smoke dev-agent-pkg kobo-package kobo-deploy kobo-shot kobo-logs kobo-hil-smoke gate
+.PHONY: dictionary fmt clippy test screenshots arm-build arm-smoke dev-agent-pkg kobo-package kobo-deploy kobo-shot kobo-logs kobo-hil-smoke gate
 
 fmt:
 	dev/run.sh cargo fmt --all -- --check
@@ -25,7 +25,10 @@ dev-agent-pkg: arm-build
 	dev/run.sh kobo/dev-agent/build-dropbear.sh
 	kobo/dev-agent/build-dev-agent.sh out/dev-agent
 
-kobo-package: arm-build
+dictionary:
+	dev/run.sh scripts/build-dictionary.sh
+
+kobo-package: arm-build dictionary
 	dev/run.sh kobo/os-pkg/build-os-pkg.sh out/ruelle-os
 
 kobo-deploy:

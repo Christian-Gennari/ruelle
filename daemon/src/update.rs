@@ -30,11 +30,12 @@ pub const MANIFEST_URL: &str = "https://ruelle.nostos.page/release.json";
 pub const OTA_PUBLIC_KEY_HEX: &str =
     "9d51db0f657ec9f9c12d72a0e352b4e5ff3dc9111553dfe2dfd3c2289af82af7";
 
-/// Largest package ruelled accepts (the 0.3 packages are about 6 MB).
+/// Largest package ruelled accepts (0.3.9 is about 20 MB).
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Free space kept on the storage partition on top of three package sizes
-/// (download, unpacked copy, files being replaced).
+/// Free space kept on the storage partition on top of six package sizes
+/// (download, then the unpacked copy and the files being replaced, which take
+/// about two and a half package sizes each).
 const UPDATE_SPACE_RESERVE: u64 = 50 * 1024 * 1024;
 
 /// The udev rule is the only file outside Ruelle's folder that a package may
@@ -214,7 +215,7 @@ fn download_verified_with_free_space(
     let final_path = dir.join("KoboRoot.tgz");
     let free = fixed_free_space.or_else(|| ruelle_core::disk_space_bytes(&dir).map(|(f, _)| f));
     if let Some(free) = free {
-        let needed = manifest.size_bytes.saturating_mul(3) + UPDATE_SPACE_RESERVE;
+        let needed = manifest.size_bytes.saturating_mul(6) + UPDATE_SPACE_RESERVE;
         if free < needed {
             let _ = fs::remove_file(&part);
             return Err("not enough free space for the update. Manage storage".into());
