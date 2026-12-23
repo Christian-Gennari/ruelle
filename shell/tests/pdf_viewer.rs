@@ -233,10 +233,10 @@ fn pdf_text_view_overlays_the_notice_and_page_view_stays_clean() {
     let dir = tempfile::tempdir().unwrap();
     let pdf = dir.path().join("strip.pdf");
     text_pdf(&pdf);
-    let mut shell = Shell::new(
-        state_with_pdf(dir.path(), &pdf),
-        FontPack::load_default().unwrap(),
-    );
+    let mut state = state_with_pdf(dir.path(), &pdf);
+    // At this spacing the second-last line crosses the top of the strip.
+    state.typography.line_height = 1.30;
+    let mut shell = Shell::new(state, FontPack::load_default().unwrap());
     let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
     shell.apply_action(Action::OpenBook(0), &mut display);
     shell.apply_action(Action::SetPdfViewMode(PdfViewMode::Text), &mut display);

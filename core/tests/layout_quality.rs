@@ -492,7 +492,12 @@ fn code_wraps_with_hanging_indent_and_breaks_across_pages_by_two_lines() {
     }
     let code_delta = baselines[1] - baselines[0];
     let code_size = 48.0 * 0.745 * layout::style_size_factor(InlineStyle::CODE);
-    assert!((code_delta - code_size * 1.30).abs() < 0.2, "{code_delta}");
+    // A full page may spread its leftover space over the lines.
+    let natural = code_size * 1.30;
+    assert!(
+        (natural - 0.2..=natural * 1.1).contains(&code_delta),
+        "{code_delta}"
+    );
     assert!(code_delta < 48.0 * 1.48 * 0.82);
 }
 

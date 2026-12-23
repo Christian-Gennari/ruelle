@@ -3096,10 +3096,122 @@ struct PageAccum {
     chunks: Vec<(usize, u32, u32, usize, usize)>,
     line_count: u32,
     has_aside: bool,
+    fill: PageFill,
+}
+
+/// What `fill_page` needs to spread the space left below a page's last line.
+#[derive(Clone, Copy)]
+struct PageFill {
+    last_baseline: f32,
+    base_font: f32,
+    line_h: f32,
+    /// Set for the last page of a chapter, which may end early.
+    chapter_end: bool,
+}
+
+/// Extra space for each of the `gaps` between the lines of a page, so that the
+/// last line sits on the last allowed baseline. A page rarely holds a whole
+/// number of lines, and the widow and orphan rules move a line or two to the
+/// next page; without this the bottom margin varies from page to page.
+///
+/// Returns 0 when the space is no such leftover: the end of a chapter, or a
+/// large gap before a picture or heading that did not fit, where the lines
+/// would get visibly too loose.
+pub fn page_fill_gap(leftover: f32, gaps: usize, line_h: f32, chapter_end: bool) -> f32 {
+    if gaps == 0 || leftover <= 0.0 || (chapter_end && leftover >= line_h) {
+        return 0.0;
+    }
+    let extra = leftover / gaps as f32;
+    if extra > line_h * 0.3 {
+        0.0
+    } else {
+        extra
+    }
+}
+
+/// Move the units of a finished page down so that it ends at the bottom margin.
+/// Everything on one baseline (table cells, labels, icons) moves together, and
+/// rules move with the line above them.
+fn fill_page(units: &mut [RichUnit], fill: PageFill) {
+    const SAME_ROW: f32 = 1.0;
+    let mut rows: Vec<f32> = units
+        .iter()
+        .filter_map(|u| match u {
+            RichUnit::Line(l) => Some(l.baseline),
+            RichUnit::TableLabel(l) => Some(l.baseline),
+            _ => None,
+        })
+        .collect();
+    let body_bottom = fill.last_baseline + fill.base_font * 0.3;
+    let mut leftover = rows
+        .iter()
+        .fold(f32::INFINITY, |room, b| room.min(fill.last_baseline - b));
+    // A picture is a row of its own, unless it is an icon beside a text line.
+    let text_rows = rows.len();
+    for unit in units.iter() {
+        if let RichUnit::Image(img) = unit {
+            let bottom = img.y + img.height;
+            leftover = leftover.min(body_bottom - bottom);
+            if !rows[..text_rows]
+                .iter()
+                .any(|b| (img.y..=bottom + SAME_ROW).contains(b))
+            {
+                rows.push(img.y);
+            }
+        }
+    }
+    rows.sort_by(f32::total_cmp);
+    rows.dedup_by(|b, a| *b - *a < SAME_ROW);
+    let extra = page_fill_gap(
+        leftover,
+        rows.len().saturating_sub(1),
+        fill.line_h,
+        fill.chapter_end,
+    );
+    if extra <= 0.0 {
+        return;
+    }
+    // Shift of the last row that starts at or above `y`.
+    let shift = |y: f32| {
+        let row = rows.partition_point(|&r| r <= y + 0.01);
+        row.saturating_sub(1) as f32 * extra
+    };
+    let mut line_shifts: Vec<f32> = Vec::new();
+    for unit in units.iter_mut() {
+        match unit {
+            RichUnit::Line(l) => {
+                let d = shift(l.baseline);
+                line_shifts.push(d);
+                l.baseline += d;
+            }
+            RichUnit::TableLabel(l) => l.baseline += shift(l.baseline),
+            RichUnit::Rule(rule) => rule.y += shift(rule.y),
+            RichUnit::InlineImage(img) => {
+                img.y += line_shifts
+                    .get(img.line_index as usize)
+                    .copied()
+                    .unwrap_or(0.0);
+            }
+            RichUnit::Image(img) => {
+                let bottom = img.y + img.height;
+                let row = rows
+                    .iter()
+                    .copied()
+                    .find(|r| (img.y..=bottom + SAME_ROW).contains(r))
+                    .unwrap_or(img.y);
+                img.y += shift(row);
+            }
+        }
+    }
 }
 
 impl PageAccum {
-    fn new(chapter_index: usize, chapter_title: String, spine_index: usize) -> Self {
+    fn new(
+        chapter_index: usize,
+        chapter_title: String,
+        spine_index: usize,
+        fill: PageFill,
+    ) -> Self {
         Self {
             chapter_index,
             chapter_title,
@@ -3110,6 +3222,7 @@ impl PageAccum {
             chunks: Vec::with_capacity(4),
             line_count: 0,
             has_aside: false,
+            fill,
         }
     }
     fn is_empty(&self) -> bool {
@@ -3183,6 +3296,7 @@ fn flush_page(
         paragraphs,
     });
     let mut units = std::mem::take(&mut acc.units);
+    fill_page(&mut units, acc.fill);
     let mut aside_groups: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut active_aside: Option<(f32, f32, f32, f32)> = None;
     if acc.has_aside {
@@ -4091,7 +4205,17 @@ pub fn paginate_rich(
         let mut table_headers: HashMap<usize, LaidTableRow> = HashMap::new();
         let mut header_page: HashMap<u32, usize> = HashMap::new();
         let mut stacked_header_recorded: HashMap<u32, bool> = HashMap::new();
-        let mut acc = PageAccum::new(ch_idx, chapter.title.clone(), chapter.spine_index);
+        let mut acc = PageAccum::new(
+            ch_idx,
+            chapter.title.clone(),
+            chapter.spine_index,
+            PageFill {
+                last_baseline: frame.last_baseline,
+                base_font,
+                line_h: base_line_h,
+                chapter_end: false,
+            },
+        );
         let mut y = frame.first_baseline;
 
         for (p_idx, text) in chapter.paragraphs.iter().enumerate() {
@@ -4682,6 +4806,7 @@ pub fn paginate_rich(
                 }
             }
         }
+        acc.fill.chapter_end = true;
         flush_page(&mut acc, &mut pages, &mut layouts, &chapter.paragraphs);
     }
 
@@ -4946,7 +5071,85 @@ impl PageAccum {
 
 #[cfg(test)]
 mod image_size_tests {
-    use super::fit_image;
+    use super::*;
+
+    fn test_line(baseline: f32) -> RichUnit {
+        RichUnit::Line(RichLineBox {
+            paragraph_index: 0,
+            start_char: 0,
+            end_char: 1,
+            start_byte: 0,
+            end_byte: 1,
+            x: 0.0,
+            baseline,
+            width: 10.0,
+            extra_space: 0.0,
+            font_size: 10.0,
+            flags: 0,
+        })
+    }
+
+    #[test]
+    fn page_fill_spreads_only_small_leftovers() {
+        assert_eq!(page_fill_gap(20.0, 10, 20.0, false), 2.0);
+        // A large gap before a picture or heading stays.
+        assert_eq!(page_fill_gap(200.0, 10, 20.0, false), 0.0);
+        // A chapter may end early, but not one part of a line early.
+        assert_eq!(page_fill_gap(20.0, 10, 20.0, true), 0.0);
+        assert_eq!(page_fill_gap(10.0, 10, 20.0, true), 1.0);
+        assert_eq!(page_fill_gap(10.0, 0, 20.0, false), 0.0);
+        assert_eq!(page_fill_gap(-1.0, 10, 20.0, false), 0.0);
+    }
+
+    #[test]
+    fn page_fill_moves_rows_rules_and_icons_together() {
+        let icon = |y: f32| {
+            RichUnit::Image(RichImageBox {
+                href: "i".into(),
+                alt: "".into(),
+                x: 0.0,
+                y,
+                width: 8.0,
+                height: 10.0,
+            })
+        };
+        let mut units = vec![
+            test_line(20.0),
+            test_line(40.0),
+            // A second table cell on the same baseline.
+            test_line(40.0),
+            RichUnit::Rule(RichRuleBox {
+                x: 0.0,
+                y: 46.0,
+                width: 100.0,
+                height: 1.0,
+            }),
+            test_line(60.0),
+            icon(52.0),
+            // A picture on its own.
+            icon(70.0),
+            test_line(100.0),
+        ];
+        fill_page(
+            &mut units,
+            PageFill {
+                last_baseline: 108.0,
+                base_font: 10.0,
+                line_h: 20.0,
+                chapter_end: false,
+            },
+        );
+        let ys: Vec<f32> = units
+            .iter()
+            .map(|u| match u {
+                RichUnit::Line(l) => l.baseline,
+                RichUnit::Rule(r) => r.y,
+                RichUnit::Image(i) => i.y,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(ys, [20.0, 42.0, 42.0, 48.0, 64.0, 56.0, 76.0, 108.0]);
+    }
 
     #[test]
     fn pictures_fit_the_page_and_icons_stay_small() {

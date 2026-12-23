@@ -583,31 +583,31 @@ fn golden_layout_output_is_unchanged() {
             records.push((name, setting, hash));
         }
     }
-    // Expected values are filled from the layout code before this golden test
-    // was added. They are stored below as a table so any divergence names the
+    // Expected values are filled from the layout code after full pages were
+    // stretched to the bottom margin. They are stored below as a table so any divergence names the
     // exact book and setting.
     const EXPECTED: &[(&str, &str, u64)] = &[
-        ("mixed-en", "default", 0xc4eb245ed5a158ef),
-        ("mixed-en", "font_larger", 0xc9ffe704fbf69e74),
-        ("mixed-en", "font_smaller", 0x06a8cd8813ef1468),
-        ("mixed-en", "margin", 0x85a19a3eb6784f27),
-        ("mixed-en", "line_height", 0xcdc42daa028d955d),
-        ("mixed-en", "sans", 0xfcb0ba545e98d301),
-        ("mixed-en", "dpi227", 0xd269e39be90d59f1),
-        ("structures-en", "default", 0xca8e87c8c93dc53a),
-        ("structures-en", "font_larger", 0x5c832c616fe47db3),
-        ("structures-en", "font_smaller", 0xc148eedc0be58e68),
-        ("structures-en", "margin", 0xa86cf771b2ba07de),
-        ("structures-en", "line_height", 0x9db49649a354ad0c),
-        ("structures-en", "sans", 0x536f5eb785180dc5),
-        ("structures-en", "dpi227", 0xe60917945aa6d7d6),
-        ("greek-mixed", "default", 0x7b0ae77a7920ea63),
-        ("greek-mixed", "font_larger", 0xd2bdcdb3897598f6),
-        ("greek-mixed", "font_smaller", 0x67c8107fac397ba4),
-        ("greek-mixed", "margin", 0xbe3aaf77c4709eab),
-        ("greek-mixed", "line_height", 0x81df229d7ab9309e),
-        ("greek-mixed", "sans", 0x663e6703a5036471),
-        ("greek-mixed", "dpi227", 0x58fa3caf57a8865b),
+        ("mixed-en", "default", 0x89c9782c4fcb3516),
+        ("mixed-en", "font_larger", 0x44b0b1ecc146cdfc),
+        ("mixed-en", "font_smaller", 0xd6069e960018a6f2),
+        ("mixed-en", "margin", 0xb12db17ed7e3c6e2),
+        ("mixed-en", "line_height", 0xc6f4906bc908a118),
+        ("mixed-en", "sans", 0x658373299801c65e),
+        ("mixed-en", "dpi227", 0x067000c61cea8cf9),
+        ("structures-en", "default", 0xc3afbb11264af551),
+        ("structures-en", "font_larger", 0x5a5885b47c73b6fb),
+        ("structures-en", "font_smaller", 0x2d71ddbe1fc801df),
+        ("structures-en", "margin", 0x1264ddba1c6c2f0d),
+        ("structures-en", "line_height", 0xb45b4703517ec1e7),
+        ("structures-en", "sans", 0x71bf22c668007a11),
+        ("structures-en", "dpi227", 0x89c73af04452caf5),
+        ("greek-mixed", "default", 0x66e642c602b83d8a),
+        ("greek-mixed", "font_larger", 0x92ad7b9d5ba0b7e5),
+        ("greek-mixed", "font_smaller", 0x8fc6ed5f6ff54db7),
+        ("greek-mixed", "margin", 0x72f7abada61b214e),
+        ("greek-mixed", "line_height", 0x914800986dc92b7b),
+        ("greek-mixed", "sans", 0x0ba33f8163b93140),
+        ("greek-mixed", "dpi227", 0x961299f1e3182be0),
     ];
     for &(name, setting, hash) in EXPECTED {
         let (_, _, actual) = records

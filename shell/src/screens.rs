@@ -2294,12 +2294,35 @@ impl Shell {
                     }
                 }
             }
-            for pp in &page_paragraphs {
+            let page_lines: Vec<Vec<String>> = page_paragraphs
+                .iter()
+                .map(|pp| wrap_text(&body_font, &pp.text, font_size, max_w))
+                .collect();
+            // Spread the space below the last line over the page, as the rich
+            // layout does, so that full pages end at the bottom margin.
+            let line_gaps = page_lines
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>()
+                .saturating_sub(1);
+            let text_h = line_gaps as f32 * line_h
+                + page_lines.len().saturating_sub(1) as f32 * frame.paragraph_gap;
+            let chapter_end = book
+                .pages
+                .get(book.current_page + 1)
+                .is_none_or(|next| next.chapter_index != page_chapter);
+            let line_step = line_h
+                + ruelle_core::layout::page_fill_gap(
+                    frame.last_baseline - frame.first_baseline - text_h,
+                    line_gaps,
+                    line_h,
+                    chapter_end,
+                );
+            for (pp, lines) in page_paragraphs.iter().zip(&page_lines) {
                 if y > frame.last_baseline + 0.5 {
                     break;
                 }
                 let para_start_y = y - font_size * 0.85;
-                let lines = wrap_text(&body_font, &pp.text, font_size, max_w);
                 let full_para_chars: Option<Vec<char>> = book
                     .document
                     .chapters
@@ -2324,7 +2347,7 @@ impl Shell {
                     .map(|m| (m.start_char, m.end_char));
 
                 let mut line_char_start = pp.start_char;
-                for line in &lines {
+                for line in lines {
                     if y > frame.last_baseline + 0.5 {
                         break;
                     }
@@ -2446,7 +2469,7 @@ impl Shell {
                     } else {
                         line_char_start = line_char_end + 1;
                     }
-                    y += line_h;
+                    y += line_step;
                 }
 
                 let para_h = (y - para_start_y).max(line_h);
