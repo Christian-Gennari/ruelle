@@ -6,6 +6,7 @@ pub mod pdf_page;
 mod pdf_text;
 pub mod reader;
 pub mod store;
+pub mod text_edit;
 
 use pdf_page::PdfBook;
 pub use pdf_page::{PdfViewMode, PdfZoom};
@@ -1522,8 +1523,11 @@ pub struct AppState {
     pub storage_page: usize,
     pub storage_selected_book_ids: Vec<String>,
     pub pending_removal: Option<PendingRemoval>,
+    /// With `kbd_symbols`, selects the second page of symbols.
     pub kbd_shift: bool,
     pub kbd_symbols: bool,
+    /// Caret of the active text field.
+    pub caret: text_edit::Caret,
     pub status_banner: Option<String>,
     pub pair_code: Option<String>,
     pub pair_id: Option<String>,
@@ -1781,6 +1785,7 @@ impl AppState {
             pending_removal: None,
             kbd_shift: false,
             kbd_symbols: false,
+            caret: Default::default(),
             status_banner: None,
             pair_code: None,
             pair_id: None,
@@ -2218,6 +2223,7 @@ impl AppState {
             pending_removal: None,
             kbd_shift: false,
             kbd_symbols: false,
+            caret: Default::default(),
             status_banner: None,
             pair_code: None,
             pair_id: None,
@@ -4454,11 +4460,12 @@ impl AppState {
             .collect()
     }
 
-    /// Returns inline `[[Topic]]` autocomplete suggestions if the note draft
-    /// currently ends with an unclosed `[[prefix`.
+    /// Returns inline `[[Topic]]` autocomplete suggestions if the caret in the
+    /// note draft follows an unclosed `[[prefix`.
     pub fn wikilink_autocomplete(&self) -> Option<(String, Vec<&Topic>)> {
-        let open = self.note_draft.rfind("[[")?;
-        let tail = &self.note_draft[open + 2..];
+        let before = &self.note_draft[..self.note_caret()];
+        let open = before.rfind("[[")?;
+        let tail = &before[open + 2..];
         if tail.contains("]]") || tail.contains('\n') {
             return None;
         }
@@ -4466,15 +4473,28 @@ impl AppState {
         Some((tail.to_string(), matches))
     }
 
-    /// Complete the active `[[...` token in `note_draft` with `[[topic_name]]`
-    /// and attach the topic to the active highlight.
+    /// Replace the `[[...` token at the caret with `[[topic_name]]` and put
+    /// the caret after it.
     pub fn insert_wikilink_completion(&mut self, topic_name: &str) {
-        if let Some(open) = self.note_draft.rfind("[[") {
-            self.note_draft.truncate(open);
-            self.note_draft.push_str("[[");
-            self.note_draft.push_str(topic_name);
-            self.note_draft.push_str("]] ");
+        let caret = self.note_caret();
+        let Some(open) = self.note_draft[..caret].rfind("[[") else {
+            return;
+        };
+        // When the caret is inside a finished link, replace all of the link.
+        let rest = &self.note_draft[caret..];
+        let end = match rest.find("]]") {
+            Some(i) if !rest[..i].contains("[[") && !rest[..i].contains('\n') => caret + i + 2,
+            _ => caret,
+        };
+        let mut link = format!("[[{topic_name}]]");
+        let spaced = self.note_draft[end..].starts_with(' ');
+        if !spaced {
+            link.push(' ');
         }
+        self.note_draft.replace_range(open..end, &link);
+        self.move_caret(text_edit::CaretMove::To(
+            open + link.len() + usize::from(spaced),
+        ));
     }
 
     /// Ensure a topic exists by Nostos's normalized identity in both SQLite and

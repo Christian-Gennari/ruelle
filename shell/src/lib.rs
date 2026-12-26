@@ -11,6 +11,7 @@ mod ui;
 pub use draw::{draw_ruelle_mark, FontPack};
 
 use ruelle_core::reader::Typeface;
+use ruelle_core::text_edit::{CaretMove, TextEdit};
 use ruelle_core::{
     AppState, DisplayTab, FooterProgress, LibraryFilter, LibrarySort, NotesFilter, PdfViewMode,
     PdfZoom, Screen, SettingsTab, WifiEditField,
@@ -127,6 +128,13 @@ pub enum Action {
     ToggleShift,
     ToggleSymbols,
     KeyWikilinkPrefix,
+    CaretLeft,
+    CaretRight,
+    /// Hold on Delete: remove the word before the caret.
+    KeyDeleteWord,
+    /// Hold on an arrow key: move the caret by one word.
+    CaretWordLeft,
+    CaretWordRight,
     /// Long press on a letter key: show its accented letters.
     ShowAccents(char),
     DismissAccents,
@@ -475,13 +483,25 @@ struct NotesLayout {
     heights: Vec<f32>,
 }
 
-/// Last wrapped lines of the open note draft so appending a character
-/// re-wraps only the final line instead of the whole 5,000-character note.
-pub(crate) struct NoteWrapCache {
-    text: String,
-    size_bits: u32,
-    width_bits: u32,
-    lines: Vec<String>,
+/// Text of the active field on the screen, so a finger can place the caret.
+pub(crate) struct TextZone {
+    pub touch: Rect,
+    /// Bottom edge of each line, with the byte index and x of its caret stops.
+    pub lines: Vec<(f32, Vec<(usize, f32)>)>,
+}
+
+impl TextZone {
+    fn index_at(&self, x: i32, y: i32) -> Option<usize> {
+        let (_, stops) = self
+            .lines
+            .iter()
+            .find(|(bottom, _)| (y as f32) < *bottom)
+            .or(self.lines.last())?;
+        stops
+            .iter()
+            .min_by(|a, b| (a.1 - x as f32).abs().total_cmp(&(b.1 - x as f32).abs()))
+            .map(|(i, _)| *i)
+    }
 }
 
 pub struct Shell {
@@ -527,7 +547,12 @@ pub struct Shell {
     /// Text runs recorded during the last render (debug builds only).
     #[cfg(debug_assertions)]
     text_boxes: Vec<draw::DrawTextBox>,
-    pub(crate) note_wrap_cache: Option<NoteWrapCache>,
+    pub(crate) text_zone: Option<TextZone>,
+    /// Last finger position that placed the caret in the current touch.
+    caret_touch: Option<(i32, i32)>,
+    /// First visible character (one-line fields) or line (margin note) of the
+    /// active text field.
+    pub(crate) text_scroll: usize,
     /// Highlight whose uncommitted note draft is in `state.note_draft`, so
     /// leaving and reopening the same note keeps what was typed until Cancel.
     note_draft_target: Option<String>,
@@ -635,7 +660,9 @@ impl Shell {
             notes_layout: None,
             #[cfg(debug_assertions)]
             text_boxes: Vec::new(),
-            note_wrap_cache: None,
+            text_zone: None,
+            caret_touch: None,
+            text_scroll: 0,
             note_draft_target: None,
         }
     }
@@ -750,6 +777,9 @@ impl Shell {
             self.state.typography.footer_progress,
         ));
         self.state.poll_background();
+        if self.state.sync_caret() {
+            self.text_scroll = 0;
+        }
 
         draw::set_dark_mode(self.state.typography.night_mode);
         display.set_dark(self.state.typography.night_mode);
@@ -765,6 +795,7 @@ impl Shell {
         self.word_boxes.clear();
         self.scrubber_track = None;
         self.slider_zones.clear();
+        self.text_zone = None;
         #[cfg(debug_assertions)]
         draw::begin_text_audit();
 
@@ -921,6 +952,7 @@ impl Shell {
         };
         self.hit_zones.clear();
         self.slider_zones.clear();
+        self.text_zone = None;
         self.word_boxes.clear();
         #[cfg(debug_assertions)]
         draw::begin_text_audit();
@@ -952,6 +984,7 @@ impl Shell {
         };
         self.hit_zones.clear();
         self.slider_zones.clear();
+        self.text_zone = None;
         self.word_boxes.clear();
         #[cfg(debug_assertions)]
         draw::begin_text_audit();
@@ -1049,9 +1082,18 @@ impl Shell {
                     return true;
                 }
                 self.touch_start = Some((x, y, at_ms));
+                self.caret_touch = None;
+                if self.in_text_zone(x, y) {
+                    self.place_caret(x, y, display);
+                    return true;
+                }
                 false
             }
             InputEvent::TouchMove { x, y } => {
+                if self.caret_touch.is_some() {
+                    self.place_caret(x, y, display);
+                    return true;
+                }
                 if let Some(kind) = self.active_slider {
                     if let Some(zone) = self.slider_zones.iter().copied().find(|z| z.kind == kind) {
                         let value = self.slider_value_at(&zone, x as f32);
@@ -1105,6 +1147,11 @@ impl Shell {
             }
             InputEvent::TouchUp { x, y } => {
                 let start = self.touch_start.take();
+                if self.caret_touch.is_some() || (start.is_none() && self.in_text_zone(x, y)) {
+                    self.place_caret(x, y, display);
+                    self.caret_touch = None;
+                    return true;
+                }
                 // Slider drag or tap in the Display sheet.
                 if let Some(kind) = self.active_slider.take() {
                     if let Some(zone) = self.slider_zones.iter().copied().find(|z| z.kind == kind) {
@@ -1266,6 +1313,16 @@ impl Shell {
                                 return true;
                             }
                         }
+                        let by_word = match key {
+                            Some(Action::KeyBackspace) => Some(Action::KeyDeleteWord),
+                            Some(Action::CaretLeft) => Some(Action::CaretWordLeft),
+                            Some(Action::CaretRight) => Some(Action::CaretWordRight),
+                            _ => None,
+                        };
+                        if let Some(action) = by_word {
+                            self.apply_action(action, display);
+                            return true;
+                        }
                         if let Some(Action::OpenBook(idx)) = key {
                             if self.state.screen == Screen::Library {
                                 self.apply_action(Action::OpenStatusMenu(idx), display);
@@ -1383,6 +1440,29 @@ impl Shell {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn in_text_zone(&self, x: i32, y: i32) -> bool {
+        self.accent_key.is_none()
+            && self
+                .text_zone
+                .as_ref()
+                .is_some_and(|z| z.touch.contains(x, y))
+    }
+
+    fn place_caret<D: Display>(&mut self, x: i32, y: i32, display: &mut D) {
+        if self.caret_touch.replace((x, y)) == Some((x, y)) {
+            return;
+        }
+        if let Some(i) = self.text_zone.as_ref().and_then(|z| z.index_at(x, y)) {
+            self.move_caret(CaretMove::To(i), display);
+        }
+    }
+
+    fn move_caret<D: Display>(&mut self, to: CaretMove, display: &mut D) {
+        if self.state.move_caret(to) {
+            self.render_typing(display);
         }
     }
 
@@ -2541,98 +2621,43 @@ impl Shell {
                 } else {
                     ch
                 };
-                match self.state.screen {
-                    Screen::Reader if self.state.goto_page_open => {
-                        if typed.is_ascii_digit() && self.state.goto_page_draft.len() < 6 {
-                            if self.state.goto_page_draft == "0" {
-                                self.state.goto_page_draft.clear();
-                            }
-                            self.state.goto_page_draft.push(typed);
-                            self.render_typing(display);
+                if self.state.screen == Screen::Reader && self.state.goto_page_open {
+                    if typed.is_ascii_digit() && self.state.goto_page_draft.len() < 6 {
+                        if self.state.goto_page_draft == "0" {
+                            self.state.goto_page_draft.clear();
                         }
-                    }
-                    Screen::Library if self.state.library_search_open => {
-                        self.state.library_search_query.push(typed);
-                        self.state.library_page = 0;
+                        self.state.goto_page_draft.push(typed);
                         self.render_typing(display);
                     }
-                    Screen::BookSearch => {
-                        self.state.book_search_query.push(typed);
-                        self.state.run_book_search();
-                        self.render_typing(display);
-                    }
-                    Screen::TopicPicker => {
-                        self.state.topic_search_query.push(typed);
-                        self.render_typing(display);
-                    }
-                    Screen::NoteComposer => {
-                        self.state.note_draft.push(typed);
-                        self.render_typing(display);
-                    }
-                    Screen::Pair if self.state.pair_editing_url => {
-                        self.state.nostos_server_url.push(typed);
-                        self.render_typing(display);
-                    }
-                    Screen::Wifi => match self.state.wifi_editing {
-                        WifiEditField::Ssid => {
-                            self.state.wifi_ssid_draft.push(typed);
-                            self.render_typing(display);
-                        }
-                        WifiEditField::Password => {
-                            self.state.wifi_password_draft.push(typed);
-                            self.render_typing(display);
-                        }
-                        WifiEditField::None => {}
-                    },
-                    _ => {}
+                } else if self
+                    .state
+                    .edit_text(TextEdit::Insert(typed.encode_utf8(&mut [0; 4])))
+                {
+                    self.render_typing(display);
                 }
             }
-            Action::KeyBackspace => match self.state.screen {
-                Screen::Reader if self.state.goto_page_open => {
-                    if self.state.goto_page_draft.pop().is_some() {
-                        self.render_typing(display);
-                    }
-                }
-                Screen::Library if self.state.library_search_open => {
-                    if self.state.library_search_query.pop().is_some() {
-                        self.state.library_page = 0;
-                        self.render_typing(display);
-                    }
-                }
-                Screen::BookSearch => {
-                    if self.state.book_search_query.pop().is_some() {
-                        self.state.run_book_search();
-                        self.render_typing(display);
-                    }
-                }
-                Screen::TopicPicker => {
-                    self.state.topic_search_query.pop();
+            Action::KeyBackspace => {
+                let changed = if self.state.screen == Screen::Reader && self.state.goto_page_open {
+                    self.state.goto_page_draft.pop().is_some()
+                } else {
+                    self.state.edit_text(TextEdit::Backspace)
+                };
+                if changed {
                     self.render_typing(display);
                 }
-                Screen::NoteComposer => {
-                    self.state.note_draft.pop();
+            }
+            Action::KeyDeleteWord => {
+                if self.state.edit_text(TextEdit::DeleteWord) {
                     self.render_typing(display);
                 }
-                Screen::Pair if self.state.pair_editing_url => {
-                    self.state.nostos_server_url.pop();
-                    self.render_typing(display);
-                }
-                Screen::Wifi => match self.state.wifi_editing {
-                    WifiEditField::Ssid => {
-                        self.state.wifi_ssid_draft.pop();
-                        self.render_typing(display);
-                    }
-                    WifiEditField::Password => {
-                        self.state.wifi_password_draft.pop();
-                        self.render_typing(display);
-                    }
-                    WifiEditField::None => {}
-                },
-                _ => {}
-            },
+            }
+            Action::CaretLeft => self.move_caret(CaretMove::Left, display),
+            Action::CaretRight => self.move_caret(CaretMove::Right, display),
+            Action::CaretWordLeft => self.move_caret(CaretMove::WordLeft, display),
+            Action::CaretWordRight => self.move_caret(CaretMove::WordRight, display),
             Action::KeyWikilinkPrefix => {
                 if self.state.screen == Screen::NoteComposer {
-                    self.state.note_draft.push_str("[[");
+                    self.state.edit_text(TextEdit::Insert("[["));
                     self.render_typing(display);
                 }
             }
@@ -3050,6 +3075,8 @@ impl Shell {
                 | Action::ToggleShift
                 | Action::ToggleSymbols
                 | Action::KeyWikilinkPrefix
+                | Action::CaretLeft
+                | Action::CaretRight
                 | Action::ShowAccents(_)
                 | Action::DismissAccents
                 | Action::GoToPageDigit(_)
@@ -4090,6 +4117,152 @@ mod tests {
         shell.apply_action(Action::DismissAccents, &mut display);
         assert_eq!(shell.accent_key, None);
         assert_eq!(shell.state.note_draft, "åŁ");
+    }
+
+    fn open_note(text: &str) -> (Shell, TestDisplay) {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+        shell.apply_action(Action::HighlightParagraph(0), &mut display);
+        shell.apply_action(Action::OpenNoteComposer, &mut display);
+        shell.state.note_draft = text.into();
+        shell.render(&mut display, RefreshMode::Partial);
+        (shell, display)
+    }
+
+    /// Screen position of the caret stop at `index`.
+    fn stop(shell: &Shell, index: usize) -> (i32, i32) {
+        let zone = shell.text_zone.as_ref().expect("text zone");
+        zone.lines
+            .iter()
+            .find_map(|(bottom, stops)| {
+                let (_, x) = stops.iter().find(|(i, _)| *i == index)?;
+                let y = if bottom.is_finite() {
+                    *bottom as i32 - 20
+                } else {
+                    (zone.touch.y + zone.touch.height / 2) as i32
+                };
+                Some((*x as i32, y))
+            })
+            .expect("visible caret stop")
+    }
+
+    fn touch(shell: &mut Shell, display: &mut TestDisplay, (x, y): (i32, i32), hold_ms: i64) {
+        shell.handle_input_at(InputEvent::TouchDown { x, y }, 0, display);
+        shell.handle_input_at(InputEvent::TouchUp { x, y }, hold_ms, display);
+    }
+
+    #[test]
+    fn tap_drag_and_arrows_move_the_caret_in_a_note() {
+        let text = "The quick  brown fox jumps over the lazy dog, then rests in the \
+                    shade of a tree.\nSecond line";
+        let (mut shell, mut d) = open_note(text);
+        let at = text.find("brown").unwrap();
+        let p = stop(&shell, at);
+        touch(&mut shell, &mut d, p, 50);
+        shell.apply_action(Action::KeyChar('X'), &mut d);
+        assert_eq!(shell.state.note_draft, text.replace("brown", "Xbrown"));
+        shell.apply_action(Action::KeyBackspace, &mut d);
+        assert_eq!(shell.state.note_draft, text);
+
+        // Drag to the second paragraph, then step back over the line break.
+        let line2 = text.find("Second").unwrap();
+        let (a, b) = (stop(&shell, 0), stop(&shell, line2));
+        shell.handle_input(InputEvent::TouchDown { x: a.0, y: a.1 }, &mut d);
+        shell.handle_input(InputEvent::TouchMove { x: b.0, y: b.1 }, &mut d);
+        shell.handle_input(InputEvent::TouchUp { x: b.0, y: b.1 }, &mut d);
+        assert_eq!(shell.state.caret.index(text), line2);
+        let left = shell.hit_center(&Action::CaretLeft).unwrap();
+        touch(&mut shell, &mut d, left, 50);
+        assert_eq!(shell.state.caret.index(text), line2 - 1);
+
+        // Holding moves or deletes by one word.
+        touch(&mut shell, &mut d, left, 900);
+        assert_eq!(shell.state.caret.index(text), text.find("tree").unwrap());
+        let delete = shell.hit_center(&Action::KeyBackspace).unwrap();
+        touch(&mut shell, &mut d, delete, 900);
+        assert_eq!(shell.state.note_draft, text.replace("a tree", "tree"));
+    }
+
+    #[test]
+    fn a_long_note_scrolls_with_the_caret() {
+        let text = "Quiet reading asks for patience. ".repeat(60);
+        let (mut shell, mut d) = open_note(&text);
+        let bottom = shell.text_scroll;
+        assert!(bottom > 0, "the end of the note is visible");
+        // Holding the finger above the text scrolls one line for each move.
+        let zone = shell.text_zone.as_ref().unwrap().touch;
+        let y = zone.y as i32 + 2;
+        shell.handle_input(InputEvent::TouchDown { x: 300, y }, &mut d);
+        for i in 0..100 {
+            shell.handle_input(InputEvent::TouchMove { x: 301 + i % 2, y }, &mut d);
+        }
+        shell.handle_input(InputEvent::TouchUp { x: 300, y }, &mut d);
+        assert_eq!(shell.text_scroll, 0);
+        shell.apply_action(Action::KeyChar('Z'), &mut d);
+        assert!(shell.state.note_draft[..60].contains('Z'));
+        assert_eq!(shell.text_scroll, 0, "typing does not jump to the end");
+    }
+
+    #[test]
+    fn caret_works_in_long_one_line_fields() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut d = TestDisplay::new(DeviceProfile::ClaraBw);
+        let url = format!("https://nostos.example.org/{}/end", "path/".repeat(30));
+        shell.apply_action(Action::OpenPair, &mut d);
+        shell.state.pair_editing_url = true;
+        shell.state.nostos_server_url = url.clone();
+        shell.render(&mut d, RefreshMode::Partial);
+        assert!(shell.text_scroll > 0 && url.ends_with("path//end"));
+        let p = stop(&shell, url.len() - 3);
+        touch(&mut shell, &mut d, p, 50);
+        let scroll = shell.text_scroll;
+        shell.apply_action(Action::KeyBackspace, &mut d);
+        assert!(shell.state.nostos_server_url.ends_with("path/end"));
+        assert!(shell.text_scroll <= scroll);
+        for _ in 0..url.len() {
+            shell.apply_action(Action::CaretLeft, &mut d);
+        }
+        assert_eq!(shell.text_scroll, 0);
+        shell.apply_action(Action::KeyChar('x'), &mut d);
+        assert!(shell.state.nostos_server_url.starts_with("xhttps"));
+
+        // Another field starts with the caret at its end.
+        shell.apply_action(Action::OpenWifi, &mut d);
+        shell.state.wifi_ssid_draft = "Studio".into();
+        shell.apply_action(Action::EditWifiField(WifiEditField::Ssid), &mut d);
+        shell.apply_action(Action::KeyChar('5'), &mut d);
+        assert_eq!(shell.state.wifi_ssid_draft, "Studio5");
+    }
+
+    #[test]
+    fn keyboard_types_all_ascii_and_has_no_dead_space_between_keys() {
+        let (mut shell, mut d) = open_note("");
+        let mut typed = std::collections::HashSet::new();
+        for (symbols, shift) in [(false, false), (false, true), (true, false), (true, true)] {
+            shell.state.kbd_symbols = symbols;
+            shell.state.kbd_shift = shift;
+            shell.render(&mut d, RefreshMode::Partial);
+            let spec = d.spec();
+            let top = spec.height as i32 - Metrics::for_dpi(spec.dpi).keyboard_h() as i32 + 1;
+            let keys = shell.hit_areas();
+            for y in (top..spec.height as i32).step_by(3) {
+                for x in (0..spec.width as i32).step_by(3) {
+                    let hits = keys.iter().filter(|(r, _)| r.contains(x, y)).count();
+                    assert_eq!(hits, 1, "one key at {x},{y}");
+                }
+            }
+            for (_, action) in keys {
+                if let Action::KeyChar(c) = action {
+                    typed.insert(c);
+                }
+            }
+        }
+        for c in ' '..='~' {
+            assert!(typed.contains(&c), "{c:?} is on the keyboard");
+        }
     }
 
     #[test]
