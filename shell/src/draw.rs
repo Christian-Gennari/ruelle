@@ -1633,6 +1633,86 @@ fn place_piece_len(
 
 /// Split one overlong word into pieces that each fit `max_width`, preferring
 /// to break after `/ - . _ ? & =` so URLs stay readable.
+/// One line of an editable text, with every place the caret can stand.
+pub(crate) struct EditLine {
+    /// Byte range in the text, without the line break.
+    pub start: usize,
+    pub end: usize,
+    /// Byte index and x offset of each caret position. A soft-wrapped line
+    /// leaves out its end, which is the start of the next line.
+    pub stops: Vec<(usize, f32)>,
+}
+
+impl EditLine {
+    pub fn x_of(&self, index: usize) -> f32 {
+        self.stops
+            .iter()
+            .take_while(|(i, _)| *i <= index)
+            .last()
+            .map_or(0.0, |(_, x)| *x)
+    }
+}
+
+/// Wrap text that is being edited. Unlike `wrap_text` it keeps every space
+/// and line break, so each character maps to one place on the screen.
+pub(crate) fn wrap_edit_text(
+    font: &FontArc,
+    text: &str,
+    size: f32,
+    max_width: f32,
+) -> Vec<EditLine> {
+    with_measurer(font, size, |measurer| {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        let mut stops = vec![(0, 0.0f32)];
+        let mut width = 0.0f32;
+        let mut prev = None;
+        // Place after the last space of the line.
+        let mut soft = None;
+        let mut i = 0;
+        while let Some(ch) = text[i..].chars().next() {
+            let next_i = i + ch.len_utf8();
+            if ch == '\n' {
+                lines.push(EditLine {
+                    start,
+                    end: i,
+                    stops: std::mem::replace(&mut stops, vec![(next_i, 0.0)]),
+                });
+                (start, width, prev, soft) = (next_i, 0.0, None, None);
+                i = next_i;
+                continue;
+            }
+            let shown = if ch.is_whitespace() { ' ' } else { ch };
+            let (next, id) = measurer.extend(width, prev, shown);
+            if next > max_width && shown != ' ' && i > start {
+                let cut = soft.unwrap_or(i);
+                stops.retain(|(at, _)| *at < cut);
+                lines.push(EditLine {
+                    start,
+                    end: cut,
+                    stops: std::mem::replace(&mut stops, vec![(cut, 0.0)]),
+                });
+                (start, width, prev, soft) = (cut, 0.0, None, None);
+                i = cut;
+                continue;
+            }
+            width = next;
+            prev = Some(id);
+            if shown == ' ' {
+                soft = Some(next_i);
+            }
+            stops.push((next_i, width));
+            i = next_i;
+        }
+        lines.push(EditLine {
+            start,
+            end: text.len(),
+            stops,
+        });
+        lines
+    })
+}
+
 fn break_long_word(measurer: &mut TextMeasurer<'_, '_>, word: &str, max_width: f32) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut rest: Vec<char> = word.chars().collect();

@@ -591,6 +591,8 @@ fn tap_size_exception(
         | Action::ToggleShift
         | Action::ToggleSymbols
         | Action::KeyWikilinkPrefix
+        | Action::CaretLeft
+        | Action::CaretRight
         | Action::ShowAccents(_)
         | Action::DismissAccents => Some("compact on-screen keyboard grid"),
         Action::GoToPageDigit(_) | Action::GoToPageBackspace | Action::CloseGoToPage => {

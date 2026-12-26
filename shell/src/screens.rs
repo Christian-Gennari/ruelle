@@ -4,14 +4,15 @@ use crate::draw::{
     draw_chevron, draw_hline, draw_pen_mark, draw_pixmap_fit, draw_ruelle_glyph, draw_ruelle_mark,
     draw_search_icon, draw_text, draw_text_centered, fill_circle, fill_rect, ink, measure_text,
     measure_tracked, stroke_rect, truncate_to_width, truncate_tracked_to_width, wrap_clamped,
-    wrap_clamped_len, wrap_text,
+    wrap_clamped_len, wrap_edit_text, wrap_text,
 };
 use crate::ui::{
     count_label, fit_wrapped_text, ButtonIcon, CoverStyle, Head, HeadRight, BANNER_H, BUTTON_H,
     CONTROL_COL, NAV_H, TAP_H,
 };
-use crate::{Action, FontPack, Metrics, NotesLayout, Shell, SliderKind, SliderZone};
+use crate::{Action, FontPack, Metrics, NotesLayout, Shell, SliderKind, SliderZone, TextZone};
 use ruelle_core::reader::{BookFormat, FooterProgress, Typeface};
+use ruelle_core::text_edit::TextField;
 use ruelle_core::{
     DisplayTab, DownloadPolicy, HighlightPlace, LibraryFilter, NotesFilter, PdfViewMode, PdfZoom,
     Screen, SettingsTab, SleepScreenMode, WifiEditField,
@@ -324,7 +325,7 @@ impl Shell {
             let url = self.state.nostos_server_url.clone();
             self.input_line(pixmap, m, y, &url, "https://app.nostos.page", true);
             let kbd_top = h - m.keyboard_h();
-            self.draw_eink_keyboard(pixmap, kbd_top, m, is_color, false);
+            self.draw_eink_keyboard(pixmap, kbd_top, m, is_color);
             return;
         }
 
@@ -565,9 +566,72 @@ impl Shell {
         }
     }
 
+    /// One line of the active text field: the part around the caret that fits
+    /// `width`, the caret, and the touch area that moves the caret.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_line(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        value: &str,
+        size: f32,
+        x: f32,
+        base: f32,
+        width: f32,
+        touch: (f32, f32),
+    ) {
+        let font = self.fonts.serif.clone();
+        let line = wrap_edit_text(&font, value, size, f32::INFINITY).swap_remove(0);
+        let stops = &line.stops;
+        let caret = self.state.caret.index(value);
+        let caret = stops.iter().rposition(|(i, _)| *i <= caret).unwrap_or(0);
+        let last = stops.len() - 1;
+        let span = |a: usize, b: usize| stops[b].1 - stops[a].1;
+        // Scroll only as far as the caret needs, so the text under the finger
+        // stays in place.
+        let mut first = self.text_scroll.min(caret);
+        while first < caret && span(first, caret) > width {
+            first += 1;
+        }
+        while first > 0 && span(first - 1, last) <= width {
+            first -= 1;
+        }
+        self.text_scroll = first;
+        let end = (first..=last)
+            .take_while(|&i| span(first, i) <= width)
+            .last()
+            .unwrap_or(first);
+        draw_text(
+            pixmap,
+            &font,
+            &value[stops[first].0..stops[end].0],
+            size,
+            x,
+            base,
+            ink::ink(),
+        );
+        draw_caret(pixmap, m, x + span(first, caret), base, size, caret == last);
+        // One hidden character on each side lets a drag scroll the text.
+        let reach = first.saturating_sub(1)..=(end + 1).min(last);
+        let stops = stops[reach]
+            .iter()
+            .map(|(i, sx)| (*i, x + sx - stops[first].1))
+            .collect();
+        let pad = m.px(16.0);
+        self.text_zone = Some(TextZone {
+            touch: Rect {
+                x: (x - pad).max(0.0) as u32,
+                y: touch.0 as u32,
+                width: (width + pad * 2.0) as u32,
+                height: touch.1 as u32,
+            },
+            lines: vec![(f32::INFINITY, stops)],
+        });
+    }
+
     /// Underlined single-line input with a caret while active.
     fn input_line(
-        &self,
+        &mut self,
         pixmap: &mut Pixmap,
         m: Metrics,
         top: f32,
@@ -594,7 +658,7 @@ impl Shell {
     /// or link can share the row without the value running under it.
     #[allow(clippy::too_many_arguments)]
     fn input_line_at(
-        &self,
+        &mut self,
         pixmap: &mut Pixmap,
         m: Metrics,
         x: f32,
@@ -619,19 +683,12 @@ impl Shell {
                 ink::faint(),
             );
         } else {
-            // Keep the end of long values (and the caret) visible.
-            let shown = tail_fitted_text(&self.fonts.serif, value, size, width - m.px(24.0));
-            draw_text(pixmap, &self.fonts.serif, &shown, size, x, base, ink::ink());
+            let avail = width - m.px(24.0);
             if active {
-                let cx = x + measure_text(&self.fonts.serif, &shown, size) + m.px(4.0);
-                fill_rect(
-                    pixmap,
-                    cx,
-                    base - size * 0.78,
-                    m.px(3.0),
-                    size * 0.96,
-                    ink::ink(),
-                );
+                self.edit_line(pixmap, m, value, size, x, base, avail, (top, row_h));
+            } else {
+                let shown = tail_fitted_text(&self.fonts.serif, value, size, avail);
+                draw_text(pixmap, &self.fonts.serif, &shown, size, x, base, ink::ink());
             }
         }
         fill_rect(
@@ -741,18 +798,12 @@ impl Shell {
                     field_w,
                     ink::faint(),
                 );
-                if show_keyboard {
-                    fill_rect(
-                        pixmap,
-                        field_x,
-                        qbase - qs * 0.76,
-                        m.px(3.0),
-                        qs * 0.94,
-                        ink::ink(),
-                    );
-                }
+            }
+            let avail = field_w - m.px(16.0);
+            if show_keyboard {
+                self.edit_line(pixmap, m, &query, qs, field_x, qbase, avail, (y, row_h));
             } else {
-                let shown = tail_fitted_text(&self.fonts.serif, &query, qs, field_w - m.px(16.0));
+                let shown = tail_fitted_text(&self.fonts.serif, &query, qs, avail);
                 draw_text(
                     pixmap,
                     &self.fonts.serif,
@@ -762,17 +813,6 @@ impl Shell {
                     qbase,
                     ink::ink(),
                 );
-                if show_keyboard {
-                    let cx = field_x + measure_text(&self.fonts.serif, &shown, qs) + m.px(4.0);
-                    fill_rect(
-                        pixmap,
-                        cx,
-                        qbase - qs * 0.76,
-                        m.px(3.0),
-                        qs * 0.94,
-                        ink::ink(),
-                    );
-                }
             }
             if !show_keyboard {
                 self.register_hit(
@@ -802,7 +842,7 @@ impl Shell {
         {
             self.draw_library_empty(pixmap, m, y, bottom, is_color);
             if show_keyboard {
-                self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+                self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color);
             }
             return;
         }
@@ -1037,7 +1077,7 @@ impl Shell {
                 Some(btn_action),
             );
             if show_keyboard {
-                self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+                self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color);
             }
             return;
         }
@@ -1240,7 +1280,7 @@ impl Shell {
         );
 
         if show_keyboard {
-            self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+            self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color);
         }
     }
 
@@ -5626,7 +5666,7 @@ impl Shell {
         }
 
         if kbd_open {
-            self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color, false);
+            self.draw_eink_keyboard(pixmap, h - m.keyboard_h(), m, is_color);
         }
     }
 
@@ -5880,7 +5920,7 @@ impl Shell {
             y += row_h;
         }
 
-        self.draw_eink_keyboard(pixmap, kbd_top, m, is_color, false);
+        self.draw_eink_keyboard(pixmap, kbd_top, m, is_color);
     }
 
     // =====================================================================
@@ -5983,82 +6023,59 @@ impl Shell {
 
         let es = m.sp(40.0);
         let line_h = es * 1.45;
-        let mut ly = y + m.px(28.0) + es;
-        let lines = {
-            let draft = self.state.note_draft.as_str();
-            let size_bits = es.to_bits();
-            let width_bits = max_w.to_bits();
-            let mut cache = self.note_wrap_cache.take();
-            let incremental = cache.as_ref().is_some_and(|c| {
-                c.size_bits == size_bits
-                    && c.width_bits == width_bits
-                    && draft.starts_with(&c.text)
-                    && draft[c.text.len()..].chars().count() == 1
-            });
-            let lines = if incremental {
-                let c = cache.as_mut().expect("checked");
-                let suffix = &draft[c.text.len()..];
-                let ch = suffix.chars().next().expect("one char");
-                if ch.is_whitespace() {
-                    c.text.push(ch);
-                } else {
-                    let mut tail = c.lines.pop().unwrap_or_default();
-                    if c.text.ends_with(char::is_whitespace) && !tail.is_empty() {
-                        tail.push(' ');
-                    }
-                    tail.push(ch);
-                    let wrapped = wrap_text(&self.fonts.serif_italic, &tail, es, max_w);
-                    c.lines.extend(wrapped);
-                    c.text.push(ch);
-                }
-                c.lines.clone()
-            } else if cache.as_ref().is_some_and(|c| {
-                c.size_bits == size_bits && c.width_bits == width_bits && c.text == draft
-            }) {
-                cache.as_ref().expect("checked").lines.clone()
-            } else {
-                let lines = wrap_text(&self.fonts.serif_italic, draft, es, max_w);
-                cache = Some(crate::NoteWrapCache {
-                    text: draft.to_string(),
-                    size_bits,
-                    width_bits,
-                    lines: lines.clone(),
-                });
-                lines
-            };
-            self.note_wrap_cache = cache;
-            lines
-        };
-        let max_lines = (((kbd_top - strip_h - y - m.px(28.0)) / line_h).floor() as usize).max(1);
-        let skip = lines.len().saturating_sub(max_lines);
-        let mut caret = (margin, ly);
-        for line in lines.iter().skip(skip) {
+        let font = self.fonts.serif_italic.clone();
+        let draft = self.state.note_draft.clone();
+        let lines = wrap_edit_text(&font, &draft, es, max_w);
+        let caret = self.state.caret.index(&draft);
+        let caret_line = lines.iter().rposition(|l| l.start <= caret).unwrap_or(0);
+        let text_top = y + m.px(28.0);
+        let max_lines = (((kbd_top - strip_h - text_top) / line_h).floor() as usize).max(1);
+        // Scroll only as far as the caret needs.
+        let first = self
+            .text_scroll
+            .min(lines.len().saturating_sub(max_lines))
+            .clamp((caret_line + 1).saturating_sub(max_lines), caret_line);
+        self.text_scroll = first;
+        let base_of = |i: usize| text_top + es + (i as f32 - first as f32) * line_h;
+        for (i, line) in lines.iter().enumerate().skip(first).take(max_lines) {
             draw_text(
                 pixmap,
-                &self.fonts.serif_italic,
-                line,
+                &font,
+                draft[line.start..line.end].trim_end(),
                 es,
                 margin,
-                ly,
+                base_of(i),
                 ink::ink(),
             );
-            caret = (
-                margin + measure_text(&self.fonts.serif_italic, line, es),
-                ly,
-            );
-            ly += line_h;
         }
-        if self.state.note_draft.ends_with(' ') {
-            caret.0 += measure_text(&self.fonts.serif_italic, " ", es);
-        }
-        fill_rect(
+        let caret_x = lines[caret_line].x_of(caret).min(max_w);
+        draw_caret(
             pixmap,
-            caret.0 + m.px(4.0),
-            caret.1 - es * 0.8,
-            m.px(3.0),
+            m,
+            margin + caret_x,
+            base_of(caret_line),
             es,
-            ink::ink(),
+            caret == draft.len(),
         );
+        // One hidden line on each side lets a drag scroll the note.
+        self.text_zone = Some(TextZone {
+            touch: Rect {
+                x: 0,
+                y: y as u32,
+                width: w as u32,
+                height: (kbd_top - strip_h - y).max(0.0) as u32,
+            },
+            lines: lines
+                .iter()
+                .enumerate()
+                .take(first + max_lines + 1)
+                .skip(first.saturating_sub(1))
+                .map(|(i, line)| {
+                    let stops = line.stops.iter().map(|(at, x)| (*at, margin + x)).collect();
+                    (base_of(i) + es * 0.35, stops)
+                })
+                .collect(),
+        });
 
         if let Some((_, suggestions)) = autocomplete {
             let sy = kbd_top - strip_h;
@@ -6092,7 +6109,7 @@ impl Shell {
             }
         }
 
-        self.draw_eink_keyboard(pixmap, kbd_top, m, is_color, true);
+        self.draw_eink_keyboard(pixmap, kbd_top, m, is_color);
     }
 
     // =====================================================================
@@ -7652,7 +7669,7 @@ impl Shell {
             let value_w = (w - margin - lw - m.px(20.0) - control_x).max(m.px(80.0));
             let vs = m.sp(36.0);
             let vbase = mid + vs * 0.34;
-            if value.is_empty() {
+            if value.is_empty() && !active {
                 draw_text(
                     pixmap,
                     &self.fonts.serif_italic,
@@ -7663,31 +7680,15 @@ impl Shell {
                     ink::faint(),
                 );
             } else if active {
-                let mut shown = value;
-                while measure_text(&self.fonts.serif, &shown, vs) > value_w - m.px(16.0)
-                    && !shown.is_empty()
-                {
-                    let mut chars = shown.chars();
-                    chars.next();
-                    shown = chars.as_str().to_string();
-                }
-                draw_text(
+                self.edit_line(
                     pixmap,
-                    &self.fonts.serif,
-                    &shown,
+                    m,
+                    &value,
                     vs,
                     control_x,
                     vbase,
-                    ink::ink(),
-                );
-                let cx = control_x + measure_text(&self.fonts.serif, &shown, vs) + m.px(4.0);
-                fill_rect(
-                    pixmap,
-                    cx,
-                    vbase - vs * 0.78,
-                    m.px(3.0),
-                    vs * 0.96,
-                    ink::ink(),
+                    value_w - m.px(16.0),
+                    (y, row_h),
                 );
             } else {
                 self.text_fit(
@@ -7746,7 +7747,7 @@ impl Shell {
                 Some(Action::EditWifiField(WifiEditField::None)),
             );
             let kbd_top = h - m.keyboard_h();
-            self.draw_eink_keyboard(pixmap, kbd_top, m, is_color, false);
+            self.draw_eink_keyboard(pixmap, kbd_top, m, is_color);
             return;
         }
         self.button_primary(
@@ -7916,7 +7917,6 @@ impl Shell {
         top_y: f32,
         m: Metrics,
         _is_color: bool,
-        show_wikilink_key: bool,
     ) {
         let w = pixmap.width() as f32;
         fill_rect(
@@ -7929,15 +7929,11 @@ impl Shell {
         );
         draw_hline(pixmap, 0.0, top_y, w, ink::ink(), m.px(2.0));
 
-        let rows: [&str; 3] = if self.state.kbd_symbols {
-            ["1234567890", "-/:;()\"'@", ".,?![]_+="]
-        } else if self.state.kbd_shift {
-            ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"]
-        } else {
-            ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
-        };
+        let symbols = self.state.kbd_symbols;
+        let shift = self.state.kbd_shift;
+        let rows = keyboard_rows(symbols, shift);
 
-        let mut accent_anchor: Option<(f32, f32, f32)> = None;
+        let mut accent_anchor: Option<(f32, f32, f32, usize, f32)> = None;
         let pad = m.px(14.0);
         let gap = m.px(8.0);
         let key_h = m.px(TAP_H);
@@ -7945,128 +7941,139 @@ impl Shell {
         let top_pad = m.px(12.0);
         let key_font = m.sp(36.0);
         let util_font = m.sp(24.0);
+        // Every row stands on the same ten columns.
+        let col = (w - pad * 2.0 - gap * 9.0) / 10.0;
+        let col_x = |c: f32| pad + c * (col + gap);
+        let span = |c: f32| c * (col + gap) - gap;
+        // Middle of the gap before column `c`.
+        let edge = |c: f32| (col_x(c) - gap / 2.0).ceil();
 
-        let key = |pixmap: &mut Pixmap, x: f32, y: f32, kw: f32, filled: bool| {
-            if filled {
-                fill_rect(pixmap, x, y, kw, key_h, ink::ink());
-            } else {
-                fill_rect(pixmap, x, y, kw, key_h, ink::paper());
-                stroke_rect(pixmap, x, y, kw, key_h, ink::rule(), m.px(2.0));
-            }
-        };
+        let word = |label: &'static str, cols: f32, action| (KeyFace::Word(label), cols, action);
+        let char_key = |ch: char| (KeyFace::Char(ch), 1.0, Action::KeyChar(ch));
+        let mut third = vec![word(
+            match (symbols, shift) {
+                (false, _) => "Shift",
+                (true, false) => "#+=",
+                (true, true) => "123",
+            },
+            1.5,
+            Action::ToggleShift,
+        )];
+        third.extend(rows[2].chars().map(char_key));
+        third.push(word("Delete", 1.5, Action::KeyBackspace));
 
-        for (r_idx, row) in rows.iter().enumerate() {
-            let count = row.chars().count() as f32;
-            let row_inset = pad
-                + if self.state.kbd_symbols {
-                    0.0
+        let field = self.state.active_text_field();
+        let mut bottom = vec![word(
+            if symbols { "ABC" } else { "123" },
+            1.5,
+            Action::ToggleSymbols,
+        )];
+        let mut space = 4.5;
+        if field == Some(TextField::Note) {
+            bottom.push(word("Topic", 1.0, Action::KeyWikilinkPrefix));
+            space -= 1.0;
+        }
+        bottom.push(char_key(if field == Some(TextField::PairUrl) {
+            '/'
+        } else {
+            ','
+        }));
+        bottom.push((KeyFace::Space, space, Action::KeyChar(' ')));
+        bottom.push(char_key('.'));
+        bottom.push((KeyFace::Arrow(-1.0), 1.0, Action::CaretLeft));
+        bottom.push((KeyFace::Arrow(1.0), 1.0, Action::CaretRight));
+
+        let layout = [
+            rows[0].chars().map(char_key).collect::<Vec<_>>(),
+            rows[1].chars().map(char_key).collect(),
+            third,
+            bottom,
+        ];
+        for (r, keys) in layout.into_iter().enumerate() {
+            let y = top_y + top_pad + r as f32 * (key_h + row_gap);
+            let used: f32 = keys.iter().map(|(_, cols, _)| cols).sum();
+            let mut c = (10.0 - used) / 2.0;
+            let last = keys.len() - 1;
+            for (i, (face, cols, action)) in keys.into_iter().enumerate() {
+                let (x, kw) = (col_x(c), span(cols));
+                let on = action == Action::ToggleShift && shift && !symbols;
+                if on {
+                    fill_rect(pixmap, x, y, kw, key_h, ink::ink());
                 } else {
-                    (r_idx as f32) * m.px(24.0)
-                };
-            let avail = w - row_inset * 2.0;
-            let key_w = (avail - gap * (count - 1.0)) / count;
-            let y = top_y + top_pad + (r_idx as f32) * (key_h + row_gap);
-            for (c_idx, ch) in row.chars().enumerate() {
-                let x = row_inset + (c_idx as f32) * (key_w + gap);
-                if self
-                    .accent_key
-                    .is_some_and(|b| b == ch.to_ascii_lowercase())
-                    && !self.state.kbd_symbols
-                {
-                    accent_anchor = Some((x, y, key_w));
+                    fill_rect(pixmap, x, y, kw, key_h, ink::paper());
+                    stroke_rect(pixmap, x, y, kw, key_h, ink::rule(), m.px(2.0));
                 }
-                key(pixmap, x, y, key_w, false);
-                draw_text_centered(
-                    pixmap,
-                    &self.fonts.sans,
-                    &ch.to_string(),
-                    key_font,
-                    x + key_w / 2.0,
-                    y + key_h / 2.0 + key_font * 0.34,
-                    ink::ink(),
-                );
-                self.register_hit(x, y, key_w, key_h, Action::KeyChar(ch));
+                let color = if on { ink::paper() } else { ink::ink() };
+                let (cx, cy) = (x + kw / 2.0, y + key_h / 2.0);
+                match face {
+                    KeyFace::Char(ch) => {
+                        if !symbols && self.accent_key == Some(ch.to_ascii_lowercase()) {
+                            accent_anchor = Some((x, y, kw, r, c));
+                        }
+                        draw_text_centered(
+                            pixmap,
+                            &self.fonts.sans,
+                            ch.encode_utf8(&mut [0; 4]),
+                            key_font,
+                            cx,
+                            cy + key_font * 0.34,
+                            color,
+                        );
+                    }
+                    KeyFace::Word(label) => draw_text_centered(
+                        pixmap,
+                        &self.fonts.sans_bold,
+                        label,
+                        util_font,
+                        cx,
+                        cy + util_font * 0.36,
+                        color,
+                    ),
+                    KeyFace::Space => draw_text_centered(
+                        pixmap,
+                        &self.fonts.sans,
+                        "space",
+                        util_font,
+                        cx,
+                        cy + util_font * 0.36,
+                        ink::muted(),
+                    ),
+                    KeyFace::Arrow(dir) => draw_arrow(pixmap, m, cx, cy, dir, color),
+                }
+                // The touch areas meet halfway between the keys, and the outer
+                // keys reach the edge of the screen.
+                let left = if i == 0 { 0.0 } else { edge(c) };
+                let right = if i == last { w } else { edge(c + cols) };
+                let top = if r == 0 {
+                    top_y.ceil()
+                } else {
+                    (y - row_gap / 2.0).ceil()
+                };
+                let base = if r == 3 {
+                    pixmap.height() as f32
+                } else {
+                    (y + key_h + row_gap / 2.0).ceil()
+                };
+                self.register_hit(left, top, right - left, base - top, action);
+                c += cols;
             }
         }
-
-        let y = top_y + top_pad + 3.0 * (key_h + row_gap);
-        let mut x = pad;
-        let label_in =
-            |shell: &Shell, pixmap: &mut Pixmap, x: f32, kw: f32, text: &str, c: Color| {
-                draw_text_centered(
-                    pixmap,
-                    &shell.fonts.sans_bold,
-                    text,
-                    util_font,
-                    x + kw / 2.0,
-                    y + key_h / 2.0 + util_font * 0.36,
-                    c,
-                );
-            };
-
-        if !self.state.kbd_symbols {
-            let sw = m.px(126.0);
-            let on = self.state.kbd_shift;
-            key(pixmap, x, y, sw, on);
-            label_in(
-                self,
-                pixmap,
-                x,
-                sw,
-                "Shift",
-                if on { ink::paper() } else { ink::ink() },
-            );
-            self.register_hit(x, y, sw, key_h, Action::ToggleShift);
-            x += sw + gap;
-        }
-        let sym_w = m.px(116.0);
-        key(pixmap, x, y, sym_w, false);
-        label_in(
-            self,
-            pixmap,
-            x,
-            sym_w,
-            if self.state.kbd_symbols { "ABC" } else { "123" },
-            ink::ink(),
-        );
-        self.register_hit(x, y, sym_w, key_h, Action::ToggleSymbols);
-        x += sym_w + gap;
-
-        if show_wikilink_key {
-            let wk = m.px(150.0);
-            key(pixmap, x, y, wk, true);
-            label_in(self, pixmap, x, wk, "[[ Topic", ink::paper());
-            self.register_hit(x, y, wk, key_h, Action::KeyWikilinkPrefix);
-            x += wk + gap;
-        }
-
-        let bk_w = m.px(148.0);
-        let space_w = (w - pad - bk_w - gap - x).max(m.px(140.0));
-        key(pixmap, x, y, space_w, false);
-        draw_text_centered(
-            pixmap,
-            &self.fonts.sans,
-            "space",
-            util_font,
-            x + space_w / 2.0,
-            y + key_h / 2.0 + util_font * 0.36,
-            ink::muted(),
-        );
-        self.register_hit(x, y, space_w, key_h, Action::KeyChar(' '));
-
-        let bk_x = w - pad - bk_w;
-        key(pixmap, bk_x, y, bk_w, false);
-        label_in(self, pixmap, bk_x, bk_w, "Delete", ink::ink());
-        self.register_hit(bk_x, y, bk_w, key_h, Action::KeyBackspace);
 
         // Accent row above a long-pressed letter. Taps outside it close it.
-        if let (Some(base), Some((ax, ay, aw))) = (self.accent_key, accent_anchor) {
+        if let (Some(base), Some((ax, ay, aw, r, c))) = (self.accent_key, accent_anchor) {
             let variants = crate::ui::accent_variants(base, self.state.kbd_shift);
             if !variants.is_empty() {
                 self.register_hit(0.0, 0.0, w, pixmap.height() as f32, Action::DismissAccents);
-                let cell = aw.max(m.px(TAP_H));
-                let total = cell * variants.len() as f32;
-                let px = (ax + aw / 2.0 - total / 2.0).clamp(pad, (w - pad - total).max(pad));
+                // The row covers whole keys of the row above.
+                let cell = col + gap;
+                let n = variants.len() as f32;
+                let offset = if r == 2 { 0.5 } else { 0.0 };
+                let first = (c + 0.5 - n / 2.0 - offset)
+                    .round()
+                    .clamp(0.0, (10.0 - n - offset * 2.0).max(0.0))
+                    + offset;
+                let total = cell * n;
+                let px = edge(first);
                 let py = ay - key_h - m.px(16.0);
                 fill_rect(pixmap, px, py, total, key_h, ink::paper());
                 for (i, v) in variants.iter().enumerate() {
@@ -8471,6 +8478,65 @@ fn roman(mut n: usize) -> String {
 
 /// Keep the end of a long single-line value visible, measuring only a bounded
 /// tail instead of rescanning a megabyte-long query for every removed char.
+enum KeyFace {
+    Char(char),
+    Word(&'static str),
+    Space,
+    /// -1 points left, 1 points right.
+    Arrow(f32),
+}
+
+/// Characters of the first three keyboard rows. `shift` selects capitals, or
+/// the second page of symbols. Together with the comma, the full stop and the
+/// space on the bottom row they cover all of printable ASCII, which Wi-Fi
+/// passwords need.
+fn keyboard_rows(symbols: bool, shift: bool) -> [&'static str; 3] {
+    match (symbols, shift) {
+        (false, false) => ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+        (false, true) => ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"],
+        (true, false) => ["1234567890", "-/:;()&@\"'", "?!#$*_+"],
+        (true, true) => ["[]{}<>^~|\\", "=%€£§°•…–—", "`“”„«»’"],
+    }
+}
+
+fn draw_arrow(pixmap: &mut Pixmap, m: Metrics, cx: f32, cy: f32, dir: f32, color: Color) {
+    let (reach, head) = (m.px(17.0) * dir, m.px(11.0));
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(cx - reach, cy);
+    pb.line_to(cx + reach, cy);
+    pb.move_to(cx + reach - head * dir, cy - head);
+    pb.line_to(cx + reach, cy);
+    pb.line_to(cx + reach - head * dir, cy + head);
+    if let Some(path) = pb.finish() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = tiny_skia::Stroke {
+            width: m.px(3.0),
+            ..Default::default()
+        };
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+}
+
+/// Caret at `x`: between two characters, or a little after the last one.
+fn draw_caret(pixmap: &mut Pixmap, m: Metrics, x: f32, base: f32, size: f32, at_end: bool) {
+    fill_rect(
+        pixmap,
+        x + m.px(if at_end { 4.0 } else { -2.0 }),
+        base - size * 0.8,
+        m.px(3.0),
+        size,
+        ink::ink(),
+    );
+}
+
 fn tail_fitted_text(font: &ab_glyph::FontArc, value: &str, size: f32, max_w: f32) -> String {
     const TAIL_CHARS: usize = 256;
     let mut shown = if value.chars().count() > TAIL_CHARS {
@@ -8949,6 +9015,8 @@ mod layout_tests {
                 | Action::ToggleShift
                 | Action::ToggleSymbols
                 | Action::KeyWikilinkPrefix
+                | Action::CaretLeft
+                | Action::CaretRight
         )
     }
 

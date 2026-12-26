@@ -1633,7 +1633,10 @@ fn is_backdrop(rect: Rect, action: &Action, spec: DisplaySpec) -> bool {
 fn is_small_target_exempt(action: &Action) -> bool {
     // Compact keyboard letter keys cannot be 9 mm wide ten across a 1072 px
     // screen; `register_hit` documents them as the one compact-target class.
-    matches!(action, Action::KeyChar(_))
+    matches!(
+        action,
+        Action::KeyChar(_) | Action::KeyWikilinkPrefix | Action::CaretLeft | Action::CaretRight
+    )
 }
 
 fn collect_sources(state: &AppState) -> Vec<String> {

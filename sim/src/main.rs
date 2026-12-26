@@ -3,6 +3,7 @@
 //! headless verification & screenshot inspection.
 
 use ruelle_core::reader::BookFormat;
+use ruelle_core::text_edit::CaretMove;
 use ruelle_core::AppState;
 use ruelle_platform::{DeviceProfile, Display, InputEvent, RefreshMode};
 use ruelle_protocol::{HighlightColour, SyncSummaryDto};
@@ -1042,6 +1043,15 @@ fn hard_tour(out_dir: &std::path::Path, profile: DeviceProfile) {
         s.state.note_draft.push_str("litude]] ");
         s.render(&mut d, RefreshMode::Full);
         shot(&d, "hard-note-long-committed-link.png");
+        // The caret in the middle of the note, and both symbol pages.
+        let middle = s.state.note_draft.find("caret").expect("word in the note");
+        s.state.move_caret(CaretMove::To(middle));
+        s.apply_action(Action::ToggleSymbols, &mut d);
+        shot(&d, "hard-note-caret-symbols.png");
+        s.apply_action(Action::ToggleShift, &mut d);
+        shot(&d, "hard-note-caret-symbols-more.png");
+        s.apply_action(Action::ToggleSymbols, &mut d);
+        shot(&d, "hard-note-caret.png");
     }
 
     // Topics: empty, long topic detail, and a topic with no passages.
