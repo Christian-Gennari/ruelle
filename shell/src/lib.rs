@@ -1129,30 +1129,33 @@ impl Shell {
                 // Commit a long-press+drag word-span highlight (#76).
                 if let Some(mut sel) = self.active_selection.filter(|s| s.dragged) {
                     self.active_selection = None;
-                    if let Some(word) =
+                    let stationary = start.is_some_and(|(sx, sy, _)| {
+                        (x - sx).abs() < long_press_jitter && (y - sy).abs() < long_press_jitter
+                    });
+                    let single_anchor_word =
+                        sel.focus_start == sel.anchor_start && sel.focus_end == sel.anchor_end;
+                    if stationary && single_anchor_word {
+                        let existing = start
+                            .and_then(|(sx, sy, _)| self.highlight_at(sx, sy))
+                            .or_else(|| self.highlight_at(x, y));
+                        if let Some(open) = existing {
+                            self.apply_action(open, display);
+                            return true;
+                        }
+                    } else if let Some(word) =
                         self.word_in_paragraph_near(sel.chapter_index, sel.paragraph_index, x, y)
                     {
                         sel.focus_start = word.start_char;
                         sel.focus_end = word.end_char;
                     }
                     let (start_char, end_char) = sel.char_range();
-                    let highlights_before = self.state.highlights.len();
-                    self.apply_action(
-                        Action::HighlightSpan {
-                            chapter_index: sel.chapter_index,
-                            paragraph_index: sel.paragraph_index,
-                            start_char,
-                            end_char,
-                        },
+                    self.highlight_long_pressed_span(
+                        sel.chapter_index,
+                        sel.paragraph_index,
+                        start_char,
+                        end_char,
                         display,
                     );
-                    if self.state.highlights.len() > highlights_before {
-                        self.state.transient_highlight_id = self
-                            .state
-                            .active_highlight_index
-                            .and_then(|idx| self.state.highlights.get(idx))
-                            .map(|hl| hl.id.clone());
-                    }
                     return true;
                 }
                 // Tap-start -> tap-end word selection mode (#76).
@@ -1231,23 +1234,13 @@ impl Shell {
                             ) {
                                 let start_char = start_word.start_char.min(end_word.start_char);
                                 let end_char = start_word.end_char.max(end_word.end_char);
-                                let highlights_before = self.state.highlights.len();
-                                self.apply_action(
-                                    Action::HighlightSpan {
-                                        chapter_index: start_word.chapter_index,
-                                        paragraph_index: start_word.paragraph_index,
-                                        start_char,
-                                        end_char,
-                                    },
+                                self.highlight_long_pressed_span(
+                                    start_word.chapter_index,
+                                    start_word.paragraph_index,
+                                    start_char,
+                                    end_char,
                                     display,
                                 );
-                                if self.state.highlights.len() > highlights_before {
-                                    self.state.transient_highlight_id = self
-                                        .state
-                                        .active_highlight_index
-                                        .and_then(|idx| self.state.highlights.get(idx))
-                                        .map(|hl| hl.id.clone());
-                                }
                                 return true;
                             }
                         }
@@ -1280,27 +1273,29 @@ impl Shell {
                             }
                         }
                     }
-                    // Long-press without drag on a reader paragraph creates/opens a whole-paragraph highlight
+                    // Long-press without drag on reader text opens an existing highlight
+                    // or selects the single word under the finger.
                     if self.state.screen == Screen::Reader
                         && !self.reader_has_modal()
                         && dx.abs() < long_press_jitter
                         && dy.abs() < long_press_jitter
                         && at_ms - started >= Self::LONG_PRESS_MS
                     {
-                        if let Some(open) = self.highlight_at(x, y) {
+                        if let Some(open) = self
+                            .highlight_at(sx, sy)
+                            .or_else(|| self.highlight_at(x, y))
+                        {
                             self.apply_action(open, display);
                             return true;
                         }
-                        if let Some(para_idx) = self.paragraph_at(x, y) {
-                            let highlights_before = self.state.highlights.len();
-                            self.apply_action(Action::HighlightParagraph(para_idx), display);
-                            if self.state.highlights.len() > highlights_before {
-                                self.state.transient_highlight_id = self
-                                    .state
-                                    .active_highlight_index
-                                    .and_then(|idx| self.state.highlights.get(idx))
-                                    .map(|hl| hl.id.clone());
-                            }
+                        if let Some(word) = self.word_at(sx, sy).or_else(|| self.word_at(x, y)) {
+                            self.highlight_long_pressed_span(
+                                word.chapter_index,
+                                word.paragraph_index,
+                                word.start_char,
+                                word.end_char,
+                                display,
+                            );
                             return true;
                         }
                     }
@@ -1547,6 +1542,33 @@ impl Shell {
         }
     }
 
+    fn highlight_long_pressed_span<D: Display>(
+        &mut self,
+        chapter_index: usize,
+        paragraph_index: usize,
+        start_char: usize,
+        end_char: usize,
+        display: &mut D,
+    ) {
+        let highlights_before = self.state.highlights.len();
+        self.apply_action(
+            Action::HighlightSpan {
+                chapter_index,
+                paragraph_index,
+                start_char,
+                end_char,
+            },
+            display,
+        );
+        if self.state.highlights.len() > highlights_before {
+            self.state.transient_highlight_id = self
+                .state
+                .active_highlight_index
+                .and_then(|idx| self.state.highlights.get(idx))
+                .map(|hl| hl.id.clone());
+        }
+    }
+
     fn paragraph_at(&self, x: i32, y: i32) -> Option<usize> {
         self.paragraph_zones
             .iter()
@@ -1590,12 +1612,14 @@ impl Shell {
             .map(|w| w.rect.y + w.rect.height)
             .max()
             .unwrap_or(top);
+        let line_h = words.iter().map(|w| w.rect.height).max().unwrap_or(0) as i32;
+        let clamp_margin = (line_h / 3).max(4);
         // A finger that crossed into another paragraph clamps the selection
         // to the first or last word of the paragraph where it started.
-        if y <= top as i32 {
+        if y < top as i32 - clamp_margin {
             return words.iter().min_by_key(|w| w.start_char).copied();
         }
-        if y >= bottom as i32 {
+        if y >= bottom as i32 + clamp_margin {
             return words.iter().max_by_key(|w| w.end_char).copied();
         }
         let mut best: Option<(i64, WordBox)> = None;
@@ -4811,7 +4835,9 @@ mod tests {
         assert_eq!(hl.start_char, Some(w2.start_char));
         assert_eq!(hl.end_char, Some(w3.end_char));
 
-        // Close sheet and verify whole-paragraph long-press without drag still works on paragraph 1.
+        // Close sheet and verify a plain long-press without drag or TouchMove
+        // selects only the single word under the finger, while "Whole paragraph"
+        // in Select words still expands to the full paragraph.
         shell.apply_action(Action::CloseAnnotationSheet, &mut display);
         let p1_word = shell
             .word_boxes
@@ -4823,15 +4849,142 @@ mod tests {
             (p1_word.rect.x + p1_word.rect.width / 2) as i32,
             (p1_word.rect.y + p1_word.rect.height / 2) as i32,
         );
-        shell.handle_input(InputEvent::TouchDown { x: px, y: py }, &mut display);
-        std::thread::sleep(Duration::from_millis(Shell::LONG_PRESS_MS as u64 + 30));
-        assert!(shell.handle_input(InputEvent::TouchUp { x: px, y: py }, &mut display));
+        shell.handle_input_at(InputEvent::TouchDown { x: px, y: py }, 1_000, &mut display);
+        assert!(shell.handle_input_at(
+            InputEvent::TouchUp { x: px, y: py },
+            1_000 + Shell::LONG_PRESS_MS + 30,
+            &mut display
+        ));
         assert!(shell.state.annotation_sheet_open);
-        let p1_hl = &shell.state.highlights[shell.state.active_highlight_index.unwrap()];
+        let p1_idx = shell.state.active_highlight_index.unwrap();
+        let p1_hl = &shell.state.highlights[p1_idx];
         assert_eq!(p1_hl.paragraph_index, 1);
         assert_eq!(
-            p1_hl.start_char, None,
-            "long-press without drag highlights whole paragraph"
+            p1_hl.start_char,
+            Some(p1_word.start_char),
+            "long-press without drag selects only the held word"
+        );
+        assert_eq!(p1_hl.end_char, Some(p1_word.end_char));
+        assert_eq!(
+            shell.state.transient_highlight_id.as_deref(),
+            Some(p1_hl.id.as_str())
+        );
+
+        // Whole-paragraph selection remains available via Select words -> Whole paragraph.
+        let (swx, swy) = shell
+            .hit_center(&Action::StartWordSelection)
+            .expect("Select words link");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: swx, y: swy }, &mut display));
+        let (wpx, wpy) = shell
+            .hit_center(&Action::SelectWholeParagraph)
+            .expect("Whole paragraph link");
+        assert!(shell.handle_input(InputEvent::TouchUp { x: wpx, y: wpy }, &mut display));
+        assert!(shell.state.annotation_sheet_open);
+        let p1_hl = &shell.state.highlights[p1_idx];
+        assert_eq!(p1_hl.start_char, None);
+        assert_eq!(p1_hl.end_char, None);
+    }
+
+    #[test]
+    fn stationary_long_press_selects_only_the_held_word_with_or_without_jitter() {
+        let fonts = FontPack::load_default().expect("fonts embedded");
+        let mut shell = Shell::new(AppState::sample(), fonts);
+        let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+        shell.apply_action(Action::OpenBook(0), &mut display);
+
+        let p0_words: Vec<WordBox> = shell
+            .word_boxes
+            .iter()
+            .copied()
+            .filter(|w| w.chapter_index == 0 && w.paragraph_index == 0)
+            .collect();
+        assert!(p0_words.len() >= 6);
+
+        // 1. Hold still on a word with no TouchMove at all (just TouchDown -> TouchUp).
+        let target = p0_words[2];
+        let (tx, ty) = (
+            (target.rect.x + target.rect.width / 2) as i32,
+            (target.rect.y + target.rect.height / 2) as i32,
+        );
+        shell.handle_input_at(InputEvent::TouchDown { x: tx, y: ty }, 100, &mut display);
+        assert!(shell.handle_input_at(
+            InputEvent::TouchUp { x: tx, y: ty },
+            100 + Shell::LONG_PRESS_MS + 20,
+            &mut display
+        ));
+        let hl = &shell.state.highlights[shell.state.active_highlight_index.unwrap()];
+        assert_eq!(hl.start_char, Some(target.start_char));
+        assert_eq!(hl.end_char, Some(target.end_char));
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+
+        // 2. Hold on a word on the first line of paragraph 0, receive a 1px TouchMove
+        // after LONG_PRESS_MS, then roll slightly above the first line on lift:
+        // must still select only that word rather than snapping to the start of the paragraph.
+        let first_line_y = p0_words.iter().map(|w| w.rect.y).min().unwrap();
+        let w_first_line = p0_words
+            .iter()
+            .copied()
+            .filter(|w| w.rect.y == first_line_y)
+            .nth(3)
+            .expect("fourth word on first line");
+        let (fx, fy) = (
+            (w_first_line.rect.x + w_first_line.rect.width / 2) as i32,
+            (w_first_line.rect.y + 4) as i32,
+        );
+        shell.handle_input_at(InputEvent::TouchDown { x: fx, y: fy }, 2_000, &mut display);
+        let _ = shell.handle_input_at(
+            InputEvent::TouchMove {
+                x: fx + 1,
+                y: fy - 1,
+            },
+            2_000 + Shell::LONG_PRESS_MS + 10,
+            &mut display,
+        );
+        assert!(shell.handle_input_at(
+            InputEvent::TouchUp {
+                x: fx + 2,
+                y: first_line_y as i32 - 6,
+            },
+            2_000 + Shell::LONG_PRESS_MS + 40,
+            &mut display
+        ));
+        let hl = &shell.state.highlights[shell.state.active_highlight_index.unwrap()];
+        assert_eq!(hl.start_char, Some(w_first_line.start_char));
+        assert_eq!(hl.end_char, Some(w_first_line.end_char));
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+
+        // 3. Long-pressing an already-highlighted word at the page edge with 1px
+        // jitter TouchMove opens the existing highlight instead of duplicating it.
+        let para = shell.word_boxes[0].paragraph_index;
+        shell.apply_action(Action::HighlightParagraph(para), &mut display);
+        shell.apply_action(Action::CloseAnnotationSheet, &mut display);
+        let count_before = shell.state.highlights.len();
+        let edge_word = shell
+            .word_boxes
+            .iter()
+            .copied()
+            .find(|w| w.paragraph_index == para && w.rect.x < 100)
+            .expect("left-edge word");
+        let (ex, ey) = (
+            (edge_word.rect.x + 4) as i32,
+            (edge_word.rect.y + edge_word.rect.height / 2) as i32,
+        );
+        shell.handle_input_at(InputEvent::TouchDown { x: ex, y: ey }, 4_000, &mut display);
+        let _ = shell.handle_input_at(
+            InputEvent::TouchMove { x: ex + 1, y: ey },
+            4_000 + Shell::LONG_PRESS_MS + 10,
+            &mut display,
+        );
+        assert!(shell.handle_input_at(
+            InputEvent::TouchUp { x: ex + 1, y: ey },
+            4_000 + Shell::LONG_PRESS_MS + 30,
+            &mut display
+        ));
+        assert!(shell.state.annotation_sheet_open);
+        assert_eq!(
+            shell.state.highlights.len(),
+            count_before,
+            "jittery long-press on an existing edge highlight should open it, not duplicate"
         );
     }
 
@@ -6858,11 +7011,6 @@ mod tests {
 
     fn long_press_word(shell: &mut Shell, display: &mut TestDisplay, x: i32, y: i32) {
         shell.handle_input_at(InputEvent::TouchDown { x, y }, 1_000, display);
-        let _ = shell.handle_input_at(
-            InputEvent::TouchMove { x, y },
-            1_000 + Shell::LONG_PRESS_MS + 20,
-            display,
-        );
         assert!(shell.handle_input_at(
             InputEvent::TouchUp { x, y },
             1_000 + Shell::LONG_PRESS_MS + 40,
