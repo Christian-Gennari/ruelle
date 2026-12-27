@@ -140,7 +140,7 @@ and more on [YouTube (@nostosapp)](https://www.youtube.com/@nostosapp).
 
 ## Status
 
-Ruelle OS 0.3.9 is a preview release. The **Clara BW** is the only model it has
+Ruelle OS 0.3.10 is a preview release. The **Clara BW** is the only model it has
 run on so far; the binary detects hardware at runtime with drivers for `hwtcon`
 (tested), `mxcfb`, and `sunxi`.
 
