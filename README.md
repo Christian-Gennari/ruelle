@@ -15,6 +15,21 @@
   natively to <a href="https://nostos.page">Nostos</a>.
 </p>
 
+<p align="center">
+  <a href="https://ruelle.nostos.page">Website</a> ·
+  <a href="https://www.youtube.com/watch?v=ezVPgTq4E3o">Watch the film (0:29)</a> ·
+  <a href="#get-ruelle-os">Download</a> ·
+  <a href="https://github.com/Christian-Gennari/ruelle/releases">Releases</a>
+</p>
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=ezVPgTq4E3o">
+    <img src="https://img.youtube.com/vi/ezVPgTq4E3o/maxresdefault.jpg" alt="Watch the Ruelle OS film: your Kobo, just for reading (0:29)" width="860">
+  </a>
+  <br>
+  <em>Watch the film on <a href="https://www.youtube.com/watch?v=ezVPgTq4E3o">YouTube (0:29)</a> or at <a href="https://ruelle.nostos.page">ruelle.nostos.page</a>.</em>
+</p>
+
 ## Why Ruelle
 
 - **One app owns the screen.** No Kobo store, Discover feed, recommendations,
@@ -116,6 +131,12 @@ Devices**).
 Ruelle works completely without any account or server: sideload books and export
 highlights over USB. The wire format is documented in
 [spec/02-sync-protocol.md](spec/02-sync-protocol.md).
+
+See how Ruelle OS, [Nostos](https://github.com/Christian-Gennari/Nostos) and
+[Carrel OS](https://github.com/Christian-Gennari/carrel) work together in the
+[Nostos overview film (0:53)](https://www.youtube.com/watch?v=dfCgDKaawdk), or
+watch the [Carrel OS film (0:29)](https://www.youtube.com/watch?v=-vKAnVZPSN4)
+and more on [YouTube (@nostosapp)](https://www.youtube.com/@nostosapp).
 
 ## Status
 
