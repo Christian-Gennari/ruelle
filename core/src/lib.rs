@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use store::{
-    NewAnnotation, RuelleStore, StoredAnnotation, StoredBook, StoredHighlightRow, StoredProgress,
-    StoredTopic,
+    LookupResumeOffer, NewAnnotation, RuelleStore, StoredAnnotation, StoredBook,
+    StoredHighlightRow, StoredProgress, StoredTopic,
 };
 use uuid::Uuid;
 
@@ -1398,6 +1398,55 @@ pub struct DefinitionTarget {
     pub selected_text: String,
 }
 
+/// One temporary "Undo" after "Read from here" moved the saved place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceMovedUndo {
+    pub book_id: String,
+    pub previous: Option<StoredProgress>,
+    pub previous_page: usize,
+    pub previous_percent: u8,
+    pub previous_status: String,
+    pub previous_chapter_title: String,
+    pub previous_saved_progress: Option<StoredProgress>,
+}
+
+/// Open-reader lookup session: jumps, notes and searches never move the saved
+/// reading place until the reader explicitly chooses "Read from here".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LookupState {
+    /// True while the reader is looking up away from the saved place.
+    pub active: bool,
+    /// True for a finished book opened for reference: never saves progress
+    /// until the reader confirms "Read again".
+    pub finished: bool,
+    /// Exact saved progress snapshot before the lookup session (None for an
+    /// unstarted book).
+    pub saved_place: Option<StoredProgress>,
+    pub saved_page: Option<usize>,
+    pub saved_chapter_title: Option<String>,
+    /// Set after five or more consecutive single-page turns in one direction.
+    pub emphasize_read_from_here: bool,
+    /// Clean confirmation overlay on a finished book before "Read again".
+    pub confirm_read_again: bool,
+    pub consecutive_turns: u8,
+    /// +1 for NextPage, -1 for PrevPage, 0 before any turn.
+    pub last_turn_direction: i8,
+    /// One-time resume offer shown when the book opens at its saved place.
+    pub resume_offer: Option<LookupResumeOffer>,
+    /// Temporary "Place moved | Undo" strip after "Read from here".
+    pub place_moved_undo: Option<PlaceMovedUndo>,
+}
+
+impl LookupState {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn has_strip(&self) -> bool {
+        self.active || self.place_moved_undo.is_some() || self.resume_offer.is_some()
+    }
+}
+
 /// `sync_kv` key holding the remembered edition choice per work (JSON map).
 const EDITION_CHOICES_KEY: &str = "edition_choices";
 
@@ -1545,6 +1594,8 @@ pub struct AppState {
     jump_back_turns: u8,
     /// Page turns while the Nostos remote-progress notice is shown.
     remote_progress_turns: u8,
+    /// Lookup mode, resume offer, and temporary "Place moved | Undo" state.
+    pub lookup: LookupState,
 }
 
 /// The "Back to p. N" strip goes away on its own after a few page turns.
@@ -1800,6 +1851,7 @@ impl AppState {
             remote_progress_dismissed_books: Vec::new(),
             jump_back_turns: 0,
             remote_progress_turns: 0,
+            lookup: LookupState::default(),
         })
     }
 
@@ -1975,6 +2027,8 @@ impl AppState {
                     remote_percent: remote_pct,
                     remote_updated_at: remote_pct.map(|_| "2026-12-06T14:20:00Z".into()),
                     dirty: false,
+
+                    reopen_pending: false,
                 })
                 .expect("seed progress");
 
@@ -2238,6 +2292,7 @@ impl AppState {
             remote_progress_dismissed_books: Vec::new(),
             jump_back_turns: 0,
             remote_progress_turns: 0,
+            lookup: LookupState::default(),
         }
     }
 
@@ -2492,6 +2547,11 @@ impl AppState {
     /// Re-hydrate books, topics, highlights, and Nostos pairing/sync metadata
     /// from SQLite after an out-of-process `ruelled` sync, USB session, or re-index.
     pub fn reload_from_store(&mut self) -> store::Result<()> {
+        if self.lookup.active {
+            self.leave_lookup_restore(true);
+        } else {
+            self.lookup = LookupState::default();
+        }
         let prev_book_id = self.active_book().map(|b| b.id.clone());
         let prev_hl_id = self
             .active_highlight_index
@@ -2621,7 +2681,14 @@ impl AppState {
         let Some(book_idx) = self.books.iter().position(|b| b.id == hl.book_id) else {
             return false;
         };
-        self.ensure_book_loaded(book_idx);
+        let same_active = self.active_book_index == book_idx;
+        if self.lookup.active && !same_active {
+            self.leave_lookup_restore(true);
+        }
+        let came_from_reader_same =
+            !self.lookup.active && self.screen == Screen::Reader && same_active;
+        self.ensure_book_loaded_inner(book_idx, false);
+        self.enter_lookup_for_reference(book_idx, came_from_reader_same);
         let page_only = hl.selected_text.trim().is_empty()
             && matches!(
                 hl.place,
@@ -2673,7 +2740,13 @@ impl AppState {
             return false;
         };
         let same_book = self.screen == Screen::Reader && self.active_book_index == book_idx;
-        self.ensure_book_loaded(book_idx);
+        if self.lookup.active && self.active_book_index != book_idx {
+            self.leave_lookup_restore(true);
+        }
+        if !self.lookup.active {
+            self.enter_lookup_for_reference(book_idx, same_book);
+        }
+        self.ensure_book_loaded_inner(book_idx, false);
         self.active_book_index = book_idx;
         let Some(hl) = self.highlights.get(highlight_idx).cloned() else {
             return false;
@@ -2805,6 +2878,10 @@ impl AppState {
     /// Parse and paginate book `idx` if needed, restoring its saved position,
     /// and drop every other book's document so only one is in memory.
     pub fn ensure_book_loaded(&mut self, idx: usize) {
+        self.ensure_book_loaded_inner(idx, true);
+    }
+
+    fn ensure_book_loaded_inner(&mut self, idx: usize, allow_progress_writes: bool) {
         if idx >= self.books.len() {
             return;
         }
@@ -2874,34 +2951,46 @@ impl AppState {
             None
         };
         let book = &mut self.books[idx];
+        let finished_book = book.reading_status.eq_ignore_ascii_case("finished");
         let migrated = match (prog.as_ref(), legacy_pages.as_ref()) {
-            (Some(saved), Some(old_pages)) => book.place_at_legacy_progress(saved, old_pages),
+            (Some(saved), Some(old_pages)) if !finished_book => {
+                book.place_at_legacy_progress(saved, old_pages)
+            }
             _ => false,
         };
         if !migrated {
             book.place_at_saved_progress(prog.as_ref());
-        } else if let (Some(saved), Some(page)) = (prog.as_ref(), book.active_page()) {
-            // Keep the new pagination on disk so the next launch does not
-            // migrate the same old position twice. The reader did not move,
-            // so this must not win over a newer position from sync.
-            let _ = self.store.save_progress(&StoredProgress {
-                book_id: book.id.clone(),
-                locator: page.locator.clone(),
-                chapter_index: page.chapter_index,
-                page_index: book.current_page,
-                total_pages: book.total_pages,
-                percent: book.percent,
-                updated_at: saved.updated_at.clone(),
-                remote_locator: saved.remote_locator.clone(),
-                remote_percent: saved.remote_percent,
-                remote_updated_at: saved.remote_updated_at.clone(),
-                dirty: saved.dirty,
-            });
+        } else if allow_progress_writes && !finished_book {
+            if let (Some(saved), Some(page)) = (prog.as_ref(), book.active_page()) {
+                // Keep the new pagination on disk so the next launch does not
+                // migrate the same old position twice. The reader did not move,
+                // so this must not win over a newer position from sync.
+                let _ = self.store.save_progress(&StoredProgress {
+                    book_id: book.id.clone(),
+                    locator: page.locator.clone(),
+                    chapter_index: page.chapter_index,
+                    page_index: book.current_page,
+                    total_pages: book.total_pages,
+                    percent: book.percent,
+                    updated_at: saved.updated_at.clone(),
+                    remote_locator: saved.remote_locator.clone(),
+                    remote_percent: saved.remote_percent,
+                    remote_updated_at: saved.remote_updated_at.clone(),
+                    dirty: saved.dirty,
+
+                    reopen_pending: false,
+                });
+            }
         }
         // Saved reading positions from the paragraph-only locator format were
         // written by the legacy paginator. Map the old page's first words to
         // the new page; positions already using the `/1:` page locator stay.
-        if !migrated {
+        if allow_progress_writes
+            && !migrated
+            && !self.books[idx]
+                .reading_status
+                .eq_ignore_ascii_case("finished")
+        {
             if let Some(saved) = prog.as_ref() {
                 let old_locator = !saved.locator.contains("/1:");
                 let locator_chapter_exists =
@@ -2999,6 +3088,8 @@ impl AppState {
                                 remote_percent: saved.remote_percent,
                                 remote_updated_at: saved.remote_updated_at.clone(),
                                 dirty: saved.dirty,
+
+                                reopen_pending: false,
                             });
                         }
                     }
@@ -3122,11 +3213,19 @@ impl AppState {
 
     pub fn open_book(&mut self, idx: usize) {
         if idx < self.books.len() {
+            if self.lookup.active {
+                self.leave_lookup_restore(true);
+            }
+            self.lookup = LookupState::default();
             self.cancel_book_search_job();
             self.book_search_marker = None;
             let switched = idx != self.active_book_index;
             self.ensure_book_loaded(idx);
             self.active_book_index = idx;
+            if self.books[idx].saved_progress.is_none() {
+                self.books[idx].saved_progress =
+                    self.store.get_progress(&self.books[idx].id).ok().flatten();
+            }
             let book_id = self.books[idx].id.clone();
             let now = self
                 .store
@@ -3171,6 +3270,16 @@ impl AppState {
                     self.books[idx].current_page = self.books[idx]
                         .current_page
                         .min(self.books[idx].total_pages.saturating_sub(1));
+                }
+            }
+            if self.books[idx]
+                .reading_status
+                .eq_ignore_ascii_case("finished")
+            {
+                self.enter_finished_lookup_on_open(idx);
+            } else if let Ok(Some(offer)) = self.store.take_lookup_resume_offer(&book_id) {
+                if offer.book_id == book_id {
+                    self.lookup.resume_offer = Some(offer);
                 }
             }
             self.request_active_pdf_page();
@@ -3249,6 +3358,7 @@ impl AppState {
         };
         let book_id = book.id.clone();
         let pdf_page = book.current_pdf_page();
+        let had_place = book.saved_progress.is_some() || book.percent > 0 || book.current_page > 0;
         if mode == PdfViewMode::Text {
             let text_ready = book.pdf_text_loaded;
             let text_page = if text_ready {
@@ -3288,7 +3398,9 @@ impl AppState {
         self.pdf_view_modes
             .insert(book_id, mode.as_str().to_string());
         self.persist_pdf_view_modes();
-        self.persist_active_progress();
+        if had_place || self.lookup.active {
+            self.persist_active_progress();
+        }
         self.request_active_pdf_page();
         true
     }
@@ -3398,7 +3510,14 @@ impl AppState {
             }
         }
         if idx == self.active_book_index {
-            self.persist_open_book();
+            // Background text extraction must not turn an unstarted book into
+            // a started one (a saved place at page 1 with 0 %).
+            let book = &self.books[idx];
+            let has_place =
+                book.saved_progress.is_some() || book.percent > 0 || book.current_page > 0;
+            if has_place || self.lookup.active {
+                self.persist_open_book();
+            }
         }
         self.resolve_book_highlights(idx);
         if let Some(hi) = self.pending_highlight {
@@ -3717,7 +3836,12 @@ impl AppState {
         if book.is_pdf_page_view() {
             book.pdf_part = 0;
         }
-        self.persist_active_progress();
+        if self.lookup.active {
+            self.after_lookup_page_turn(1);
+        } else {
+            self.lookup.place_moved_undo = None;
+            self.persist_active_progress();
+        }
         self.request_active_pdf_page();
         self.note_reader_page_turn();
         true
@@ -3746,7 +3870,12 @@ impl AppState {
                 0
             };
         }
-        self.persist_active_progress();
+        if self.lookup.active {
+            self.after_lookup_page_turn(-1);
+        } else {
+            self.lookup.place_moved_undo = None;
+            self.persist_active_progress();
+        }
         self.request_active_pdf_page();
         self.note_reader_page_turn();
         true
@@ -3758,14 +3887,24 @@ impl AppState {
     /// Jump to `target_page` (0-indexed) in the active book, recording the
     /// previous page for the "Back to p. N" chip when moving at least 3 pages.
     pub fn jump_to_page(&mut self, target_page: usize) -> bool {
-        let Some(book) = self.books.get_mut(self.active_book_index) else {
+        let Some((from, target)) = self.books.get(self.active_book_index).map(|book| {
+            (
+                book.current_page,
+                target_page.min(book.total_pages.saturating_sub(1)),
+            )
+        }) else {
             return false;
         };
-        let target = target_page.min(book.total_pages.saturating_sub(1));
-        let from = book.current_page;
         if target == from {
             return false;
         }
+        if !self.lookup.active {
+            self.enter_lookup_for_jump();
+        }
+        self.lookup.place_moved_undo = None;
+        let Some(book) = self.books.get_mut(self.active_book_index) else {
+            return false;
+        };
         if target.abs_diff(from) >= Self::JUMP_BACK_THRESHOLD {
             book.jump_back_page = Some(from);
             self.jump_back_turns = 0;
@@ -3773,6 +3912,13 @@ impl AppState {
         book.current_page = target;
         if book.is_pdf_page_view() {
             book.pdf_part = 0;
+        }
+        if self.lookup.active {
+            if book.is_pdf_page_view() {
+                book.chapter_title = format!("Page {}", book.current_page + 1);
+            } else if let Some(p) = book.pages.get(book.current_page) {
+                book.chapter_title = p.chapter_title.clone();
+            }
         }
         self.reader_overlay_open = false;
         self.toc_open = false;
@@ -3902,6 +4048,17 @@ impl AppState {
     }
 
     fn persist_active_progress(&mut self) {
+        if self.lookup.active {
+            let idx = self.active_book_index;
+            if let Some(book) = self.books.get_mut(idx) {
+                if book.is_pdf_page_view() {
+                    book.chapter_title = format!("Page {}", book.current_page + 1);
+                } else if let Some(p) = book.pages.get(book.current_page) {
+                    book.chapter_title = p.chapter_title.clone();
+                }
+            }
+            return;
+        }
         let Some(book) = self.books.get_mut(self.active_book_index) else {
             return;
         };
@@ -3933,7 +4090,7 @@ impl AppState {
             book.chapter_title = chapter_title;
             let now = Utc::now().to_rfc3339();
             book.last_opened_at = now.clone();
-            let _ = self.store.save_progress(&StoredProgress {
+            let progress = StoredProgress {
                 book_id: book.id.clone(),
                 locator: format!("pdf:page:{page_num}"),
                 chapter_index,
@@ -3945,7 +4102,11 @@ impl AppState {
                 remote_percent: book.remote_percent,
                 remote_updated_at: None,
                 dirty: true,
-            });
+                reopen_pending: false,
+            };
+            if self.store.save_progress(&progress).is_ok() {
+                book.saved_progress = Some(progress);
+            }
             sync_reading_status_from_progress(book);
             return;
         }
@@ -3980,7 +4141,7 @@ impl AppState {
         book.percent = pct;
         let now = Utc::now().to_rfc3339();
         book.last_opened_at = now.clone();
-        let _ = self.store.save_progress(&StoredProgress {
+        let progress = StoredProgress {
             book_id: book.id.clone(),
             locator,
             chapter_index,
@@ -3992,7 +4153,11 @@ impl AppState {
             remote_percent: book.remote_percent,
             remote_updated_at: None,
             dirty: true,
-        });
+            reopen_pending: false,
+        };
+        if self.store.save_progress(&progress).is_ok() {
+            book.saved_progress = Some(progress);
+        }
         sync_reading_status_from_progress(book);
     }
 
@@ -4965,6 +5130,9 @@ impl AppState {
         if !matches!(status, "unread" | "reading" | "finished") {
             return;
         }
+        if self.lookup.active && self.active_book_index == idx {
+            self.lookup = LookupState::default();
+        }
         let Some(book) = self.books.get_mut(idx) else {
             return;
         };
@@ -4990,6 +5158,641 @@ impl AppState {
             }
         }
         book.saved_progress = self.store.get_progress(&book.id).ok().flatten();
+    }
+
+    // ---- Lookup mode -------------------------------------------------------
+
+    pub fn lookup_state(&self) -> &LookupState {
+        &self.lookup
+    }
+
+    fn saved_progress_snapshot(&self, idx: usize) -> Option<StoredProgress> {
+        let book = self.books.get(idx)?;
+        if let Some(progress) = &book.saved_progress {
+            return Some(progress.clone());
+        }
+        self.store.get_progress(&book.id).ok().flatten()
+    }
+
+    fn synth_saved_place(&self, idx: usize) -> Option<StoredProgress> {
+        let book = self.books.get(idx)?;
+        let page = book.pages.get(book.current_page);
+        let locator = if book.is_pdf_page_view() {
+            format!("pdf:page:{}", book.current_page + 1)
+        } else {
+            page.map(|p| p.locator.clone()).unwrap_or_default()
+        };
+        Some(StoredProgress {
+            book_id: book.id.clone(),
+            locator,
+            chapter_index: page.map(|p| p.chapter_index).unwrap_or(0),
+            page_index: book.current_page,
+            total_pages: book.total_pages.max(1),
+            percent: book.percent,
+            updated_at: book.last_opened_at.clone(),
+            remote_locator: book.remote_locator.clone(),
+            remote_percent: book.remote_percent,
+            remote_updated_at: None,
+            dirty: false,
+            reopen_pending: false,
+        })
+    }
+
+    fn progress_for_current_page(&self, idx: usize) -> Option<StoredProgress> {
+        let book = self.books.get(idx)?;
+        if !book.loaded || book.open_failed || book.needs_download {
+            return None;
+        }
+        let now = Utc::now().to_rfc3339();
+        if book.is_pdf_page_view() {
+            let total = book.pdf_page_count().max(1);
+            let page = book.current_page.min(total.saturating_sub(1));
+            let denom = total.saturating_sub(1).max(1);
+            let percent = ((page * 100) / denom).min(100) as u8;
+            let chapter_index = book
+                .document
+                .chapters
+                .iter()
+                .rposition(|c| c.spine_index <= page)
+                .unwrap_or(0);
+            return Some(StoredProgress {
+                book_id: book.id.clone(),
+                locator: format!("pdf:page:{}", page + 1),
+                chapter_index,
+                page_index: page,
+                total_pages: total,
+                percent,
+                updated_at: now,
+                remote_locator: book.remote_locator.clone(),
+                remote_percent: book.remote_percent,
+                remote_updated_at: None,
+                dirty: true,
+                reopen_pending: false,
+            });
+        }
+        let page = book.pages.get(book.current_page);
+        let mut locator = page
+            .map(|p| p.locator.clone())
+            .unwrap_or_else(|| "epubcfi(/6/2!/4/2)".into());
+        if book.is_pdf() {
+            if let Some((tp, pdf_page)) = book.pdf_anchor {
+                if tp == book.current_page {
+                    locator = format!("pdf:page:{}", pdf_page + 1);
+                }
+            }
+        }
+        let chapter_index = page.map(|p| p.chapter_index).unwrap_or(0);
+        let total = book.total_pages.max(1);
+        let denom = total.saturating_sub(1).max(1);
+        let percent = ((book.current_page * 100) / denom).min(100) as u8;
+        Some(StoredProgress {
+            book_id: book.id.clone(),
+            locator,
+            chapter_index,
+            page_index: book.current_page,
+            total_pages: total,
+            percent,
+            updated_at: now,
+            remote_locator: book.remote_locator.clone(),
+            remote_percent: book.remote_percent,
+            remote_updated_at: None,
+            dirty: true,
+            reopen_pending: false,
+        })
+    }
+
+    fn restore_to_saved_place(
+        &mut self,
+        idx: usize,
+        saved: Option<&StoredProgress>,
+        page_hint: Option<usize>,
+    ) {
+        let Some(book) = self.books.get_mut(idx) else {
+            return;
+        };
+        if let Some(p) = saved {
+            let target = if book.total_pages == p.total_pages
+                && book
+                    .pages
+                    .get(p.page_index)
+                    .is_some_and(|pg| pg.locator == p.locator)
+            {
+                Some(p.page_index)
+            } else if let Some(i) = book.pages.iter().position(|pg| pg.locator == p.locator) {
+                Some(i)
+            } else if let Some(i) = page_hint {
+                Some(i)
+            } else {
+                let mut probe = book.clone();
+                probe.place_at_saved_progress(Some(p));
+                Some(probe.current_page)
+            };
+            if let Some(target) = target {
+                let last = if book.is_pdf_page_view() {
+                    book.pdf_page_count().saturating_sub(1)
+                } else {
+                    book.total_pages.saturating_sub(1)
+                };
+                book.current_page = target.min(last);
+            }
+            book.percent = p.percent;
+            book.saved_progress = Some(p.clone());
+        } else {
+            let last = book.total_pages.saturating_sub(1);
+            book.current_page = page_hint.unwrap_or(0).min(last);
+            book.percent = 0;
+            book.saved_progress = None;
+        }
+        if book.is_pdf_page_view() {
+            book.chapter_title = format!("Page {}", book.current_page + 1);
+        } else if let Some(pg) = book.pages.get(book.current_page) {
+            book.chapter_title = pg.chapter_title.clone();
+        } else if book.is_pdf() {
+            book.chapter_title = book.page_title_at(book.current_page);
+        }
+        book.reflow_anchor = None;
+    }
+
+    fn flush_current_progress_if_needed(&mut self, idx: usize) {
+        if self.lookup.active || self.active_book_index != idx {
+            return;
+        }
+        let needs = {
+            let Some(book) = self.books.get(idx) else {
+                return;
+            };
+            if !book.loaded || book.open_failed || book.needs_download {
+                return;
+            }
+            let Some(saved) = &book.saved_progress else {
+                return;
+            };
+            match self.progress_for_current_page(idx) {
+                Some(current) => {
+                    saved.page_index != current.page_index
+                        || saved.total_pages != current.total_pages
+                        || saved.locator != current.locator
+                }
+                None => false,
+            }
+        };
+        if needs {
+            self.persist_active_progress();
+        }
+    }
+
+    fn lookup_strip_state(&self, idx: usize) -> (bool, bool) {
+        let finished = self
+            .books
+            .get(idx)
+            .is_some_and(|b| b.reading_status.eq_ignore_ascii_case("finished"));
+        let snapshot = self.saved_progress_snapshot(idx);
+        let started = finished
+            || snapshot.is_some()
+            || self
+                .books
+                .get(idx)
+                .is_some_and(|b| b.percent > 0 || b.current_page > 0);
+        (finished, started)
+    }
+
+    fn enter_lookup_for_reference(&mut self, idx: usize, came_from_reader_same: bool) {
+        if idx >= self.books.len() {
+            return;
+        }
+        if self.lookup.active && self.active_book_index == idx {
+            return;
+        }
+        if self.lookup.active {
+            self.leave_lookup_restore(true);
+        }
+        self.ensure_book_loaded_inner(idx, false);
+        if came_from_reader_same && !self.lookup.active {
+            self.flush_current_progress_if_needed(idx);
+        }
+        let (finished, started) = self.lookup_strip_state(idx);
+        let snapshot = self.saved_progress_snapshot(idx);
+        let saved_page = if started {
+            if came_from_reader_same {
+                Some(self.books[idx].current_page)
+            } else if let Some(p) = &snapshot {
+                let mut probe = self.books[idx].clone();
+                probe.place_at_saved_progress(Some(p));
+                Some(probe.current_page)
+            } else {
+                Some(self.books[idx].current_page)
+            }
+        } else {
+            None
+        };
+        let saved_place = if started {
+            snapshot.or_else(|| self.synth_saved_place(idx))
+        } else {
+            None
+        };
+        let saved_chapter_title = saved_page
+            .and_then(|p| self.books[idx].pages.get(p))
+            .map(|p| p.chapter_title.clone())
+            .or_else(|| Some(self.books[idx].chapter_title.clone()));
+        self.active_book_index = idx;
+        self.lookup = LookupState {
+            active: true,
+            finished,
+            saved_place,
+            saved_page,
+            saved_chapter_title,
+            ..Default::default()
+        };
+    }
+
+    fn enter_lookup_for_jump(&mut self) {
+        if self.lookup.active {
+            return;
+        }
+        let idx = self.active_book_index;
+        if idx >= self.books.len() {
+            return;
+        }
+        let (finished, has_place) = {
+            let book = &self.books[idx];
+            let finished = book.reading_status.eq_ignore_ascii_case("finished");
+            let has_place = self.saved_progress_snapshot(idx).is_some()
+                || book.percent > 0
+                || book.current_page > 0
+                || finished;
+            (finished, has_place)
+        };
+        if !has_place {
+            return;
+        }
+        if !finished {
+            self.flush_current_progress_if_needed(idx);
+        }
+        let snapshot = self.saved_progress_snapshot(idx);
+        let saved_place = if finished || has_place {
+            snapshot.or_else(|| self.synth_saved_place(idx))
+        } else {
+            None
+        };
+        let saved_page = saved_place.as_ref().map(|_| self.books[idx].current_page);
+        let saved_chapter_title = saved_page
+            .and_then(|p| self.books[idx].pages.get(p))
+            .map(|p| p.chapter_title.clone());
+        self.lookup = LookupState {
+            active: true,
+            finished,
+            saved_place,
+            saved_page,
+            saved_chapter_title,
+            ..Default::default()
+        };
+    }
+
+    fn enter_finished_lookup_on_open(&mut self, idx: usize) {
+        if idx >= self.books.len() {
+            return;
+        }
+        let snapshot = self.saved_progress_snapshot(idx);
+        let saved_place = snapshot.or_else(|| self.synth_saved_place(idx));
+        let saved_page = Some(self.books[idx].current_page);
+        let saved_chapter_title = saved_page
+            .and_then(|p| self.books[idx].pages.get(p))
+            .map(|p| p.chapter_title.clone())
+            .or_else(|| Some(self.books[idx].chapter_title.clone()));
+        self.lookup = LookupState {
+            active: true,
+            finished: true,
+            saved_place,
+            saved_page,
+            saved_chapter_title,
+            ..Default::default()
+        };
+    }
+
+    fn enter_lookup_for_resume(&mut self, idx: usize) {
+        self.ensure_book_loaded_inner(idx, false);
+        self.active_book_index = idx;
+        let (finished, started) = self.lookup_strip_state(idx);
+        let snapshot = self.saved_progress_snapshot(idx);
+        let saved_place = if started {
+            snapshot.or_else(|| self.synth_saved_place(idx))
+        } else {
+            None
+        };
+        let saved_page = if started {
+            Some(self.books[idx].current_page)
+        } else {
+            None
+        };
+        let saved_chapter_title = saved_page
+            .and_then(|p| self.books[idx].pages.get(p))
+            .map(|p| p.chapter_title.clone());
+        self.lookup = LookupState {
+            active: true,
+            finished,
+            saved_place,
+            saved_page,
+            saved_chapter_title,
+            ..Default::default()
+        };
+    }
+
+    fn leave_lookup_restore(&mut self, store_resume_offer: bool) {
+        if !self.lookup.active {
+            return;
+        }
+        let idx = self.active_book_index;
+        if store_resume_offer && !self.lookup.finished && self.lookup.emphasize_read_from_here {
+            if let Some(book) = self.books.get(idx) {
+                let progress = self.progress_for_current_page(idx);
+                let percent = progress.as_ref().map(|p| p.percent).unwrap_or_else(|| {
+                    let total = book.total_pages.max(1);
+                    let denom = total.saturating_sub(1).max(1);
+                    ((book.current_page * 100) / denom).min(100) as u8
+                });
+                let offer = LookupResumeOffer {
+                    book_id: book.id.clone(),
+                    page_index: book.current_page,
+                    percent,
+                    locator: progress.map(|p| p.locator),
+                };
+                let _ = self.store.set_lookup_resume_offer(&offer);
+            }
+        }
+        let saved = self.lookup.saved_place.clone();
+        let page_hint = self.lookup.saved_page;
+        self.restore_to_saved_place(idx, saved.as_ref(), page_hint);
+        if let Some(book) = self.books.get_mut(idx) {
+            book.jump_back_page = None;
+        }
+        self.jump_back_turns = 0;
+        self.lookup = LookupState::default();
+    }
+
+    /// Finish any active lookup session when the book closes (restoring the
+    /// saved place without writing progress and keeping a sustained-read
+    /// resume offer when the reader turned five or more pages).
+    pub fn close_active_book(&mut self) {
+        if self.lookup.active {
+            self.leave_lookup_restore(true);
+        } else if self.lookup.place_moved_undo.is_some() || self.lookup.resume_offer.is_some() {
+            self.lookup = LookupState::default();
+        }
+    }
+
+    /// Restore the saved place before sleep: lookup never moves it.
+    pub fn leave_reader_for_sleep(&mut self) {
+        if self.lookup.active {
+            self.leave_lookup_restore(true);
+        } else if self.lookup.place_moved_undo.is_some() {
+            self.lookup.place_moved_undo = None;
+        }
+    }
+
+    /// "Go back": return to the exact saved place with zero progress writes.
+    pub fn lookup_go_back(&mut self) -> bool {
+        if !self.lookup.active {
+            return false;
+        }
+        let idx = self.active_book_index;
+        let saved = self.lookup.saved_place.clone();
+        let page_hint = self.lookup.saved_page;
+        self.restore_to_saved_place(idx, saved.as_ref(), page_hint);
+        if let Some(book) = self.books.get_mut(idx) {
+            book.jump_back_page = None;
+        }
+        self.jump_back_turns = 0;
+        self.lookup = LookupState::default();
+        true
+    }
+
+    /// "Read from here": commit the current lookup page as the new saved
+    /// place and offer a temporary Undo for the previous saved place.
+    pub fn lookup_read_from_here(&mut self) -> bool {
+        if !self.lookup.active || self.lookup.finished {
+            return false;
+        }
+        let idx = self.active_book_index;
+        let Some(mut next) = self.progress_for_current_page(idx) else {
+            return false;
+        };
+        next.updated_at = Utc::now().to_rfc3339();
+        next.dirty = true;
+        next.reopen_pending = false;
+        let previous = self.lookup.saved_place.clone();
+        let previous_page = self.lookup.saved_page.unwrap_or(0);
+        let previous_percent = previous.as_ref().map(|p| p.percent).unwrap_or(0);
+        let previous_status = self.books[idx].reading_status.clone();
+        let previous_chapter_title = self.lookup.saved_chapter_title.clone().unwrap_or_default();
+        let previous_saved_progress = previous
+            .clone()
+            .or_else(|| self.books[idx].saved_progress.clone());
+        if self.store.save_progress(&next).is_err() {
+            return false;
+        }
+        if let Some(book) = self.books.get_mut(idx) {
+            let page = book.pages.get(book.current_page);
+            if let Some(p) = page {
+                book.chapter_title = p.chapter_title.clone();
+            } else if book.is_pdf_page_view() {
+                book.chapter_title = format!("Page {}", book.current_page + 1);
+            }
+            book.percent = next.percent;
+            book.last_opened_at = next.updated_at.clone();
+            book.saved_progress = Some(next.clone());
+            book.jump_back_page = None;
+            sync_reading_status_from_progress(book);
+        }
+        self.jump_back_turns = 0;
+        self.lookup = LookupState {
+            place_moved_undo: Some(PlaceMovedUndo {
+                book_id: next.book_id.clone(),
+                previous,
+                previous_page,
+                previous_percent,
+                previous_status,
+                previous_chapter_title,
+                previous_saved_progress,
+            }),
+            ..Default::default()
+        };
+        true
+    }
+
+    /// Undo a "Read from here" and write the previous saved place back.
+    pub fn place_moved_undo(&mut self) -> bool {
+        let Some(undo) = self.lookup.place_moved_undo.take() else {
+            return false;
+        };
+        let idx = self
+            .books
+            .iter()
+            .position(|b| b.id == undo.book_id)
+            .unwrap_or(self.active_book_index);
+        let Some(book) = self.books.get_mut(idx) else {
+            return false;
+        };
+        let last = if book.is_pdf_page_view() {
+            book.pdf_page_count().saturating_sub(1)
+        } else {
+            book.total_pages.saturating_sub(1)
+        };
+        book.current_page = undo.previous_page.min(last);
+        book.percent = undo.previous_percent;
+        book.reading_status = undo.previous_status.clone();
+        book.saved_progress = undo.previous_saved_progress.clone();
+        if !undo.previous_chapter_title.is_empty() {
+            book.chapter_title = undo.previous_chapter_title.clone();
+        } else if let Some(pg) = book.pages.get(book.current_page) {
+            book.chapter_title = pg.chapter_title.clone();
+        }
+        book.jump_back_page = None;
+        book.reflow_anchor = None;
+        match &undo.previous {
+            Some(prev) => {
+                let mut restored = prev.clone();
+                restored.updated_at = Utc::now().to_rfc3339();
+                restored.dirty = true;
+                restored.reopen_pending = false;
+                if self.store.save_progress(&restored).is_ok() {
+                    if let Some(book) = self.books.get_mut(idx) {
+                        book.saved_progress = Some(restored);
+                    }
+                }
+            }
+            None => {
+                let _ = self.store.delete_progress(&undo.book_id);
+                let _ = self
+                    .store
+                    .set_book_status_only(&undo.book_id, &undo.previous_status);
+            }
+        }
+        true
+    }
+
+    pub fn dismiss_place_moved_undo(&mut self) -> bool {
+        self.lookup.place_moved_undo.take().is_some()
+    }
+
+    pub fn lookup_request_read_again(&mut self) -> bool {
+        if self.lookup.active && self.lookup.finished {
+            self.lookup.confirm_read_again = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn lookup_cancel_read_again(&mut self) -> bool {
+        let was = self.lookup.confirm_read_again;
+        self.lookup.confirm_read_again = false;
+        was
+    }
+
+    /// Confirm "Read again" on a finished book: clear finished atomically,
+    /// set `reopen_pending`, keep the new place for sync, and leave lookup.
+    pub fn lookup_confirm_read_again(&mut self) -> bool {
+        if !self.lookup.active || !self.lookup.finished || !self.lookup.confirm_read_again {
+            return false;
+        }
+        let idx = self.active_book_index;
+        let Some(mut next) = self.progress_for_current_page(idx) else {
+            return false;
+        };
+        next.updated_at = Utc::now().to_rfc3339();
+        next.dirty = true;
+        next.reopen_pending = true;
+        if self.store.reopen_book_progress(&next).is_err() {
+            return false;
+        }
+        if let Some(book) = self.books.get_mut(idx) {
+            if let Some(pg) = book.pages.get(book.current_page) {
+                book.chapter_title = pg.chapter_title.clone();
+            } else if book.is_pdf_page_view() {
+                book.chapter_title = format!("Page {}", book.current_page + 1);
+            }
+            book.percent = next.percent;
+            book.reading_status = "reading".into();
+            book.last_opened_at = next.updated_at.clone();
+            book.saved_progress = Some(next);
+            book.jump_back_page = None;
+        }
+        self.jump_back_turns = 0;
+        self.lookup = LookupState::default();
+        true
+    }
+
+    pub fn resume_offer_continue(&mut self) -> bool {
+        let Some(offer) = self.lookup.resume_offer.take() else {
+            return false;
+        };
+        let Some(idx) = self.books.iter().position(|b| b.id == offer.book_id) else {
+            return false;
+        };
+        if idx != self.active_book_index && self.screen != Screen::Reader {
+            return false;
+        }
+        self.enter_lookup_for_resume(idx);
+        if let Some(book) = self.books.get_mut(idx) {
+            let last = if book.is_pdf_page_view() {
+                book.pdf_page_count().saturating_sub(1)
+            } else {
+                book.total_pages.saturating_sub(1)
+            };
+            book.current_page = offer.page_index.min(last);
+            if book.is_pdf_page_view() {
+                book.chapter_title = format!("Page {}", book.current_page + 1);
+            } else if let Some(pg) = book.pages.get(book.current_page) {
+                book.chapter_title = pg.chapter_title.clone();
+            }
+            book.jump_back_page = None;
+        }
+        true
+    }
+
+    pub fn resume_offer_dismiss(&mut self) -> bool {
+        self.lookup.resume_offer.take().is_some()
+    }
+
+    fn after_lookup_page_turn(&mut self, direction: i8) {
+        if !self.lookup.active {
+            return;
+        }
+        let idx = self.active_book_index;
+        if let Some(book) = self.books.get_mut(idx) {
+            if book.is_pdf_page_view() {
+                book.chapter_title = format!("Page {}", book.current_page + 1);
+            } else if let Some(p) = book.pages.get(book.current_page) {
+                book.chapter_title = p.chapter_title.clone();
+            }
+        }
+        if self.lookup.last_turn_direction == direction {
+            self.lookup.consecutive_turns = self.lookup.consecutive_turns.saturating_add(1);
+        } else {
+            self.lookup.last_turn_direction = direction;
+            self.lookup.consecutive_turns = 1;
+        }
+        if self.lookup.consecutive_turns >= 5 {
+            self.lookup.emphasize_read_from_here = true;
+        }
+        if !self.lookup.finished {
+            if let Some(saved_page) = self.lookup.saved_page {
+                let landed = self.books.get(idx).map(|b| b.current_page);
+                if landed == Some(saved_page) && self.lookup.saved_place.is_some() {
+                    let saved = self.lookup.saved_place.clone();
+                    if let Some(book) = self.books.get_mut(idx) {
+                        if let Some(p) = &saved {
+                            book.percent = p.percent;
+                            book.saved_progress = Some(p.clone());
+                        }
+                        if let Some(pg) = book.pages.get(book.current_page) {
+                            book.chapter_title = pg.chapter_title.clone();
+                        }
+                    }
+                    self.lookup = LookupState::default();
+                }
+            }
+        }
     }
 
     pub fn set_full_refresh_interval(&mut self, pages: u32) {
@@ -6821,6 +7624,8 @@ mod tests {
             remote_percent: None,
             remote_updated_at: None,
             dirty: false,
+
+            reopen_pending: false,
         };
         book.place_at_saved_progress(Some(&pulled));
         assert_eq!(book.current_page, 44 * (book.total_pages - 1) / 100);
@@ -6919,6 +7724,8 @@ mod tests {
             remote_percent: None,
             remote_updated_at: None,
             dirty: false,
+
+            reopen_pending: false,
         };
         book.place_at_saved_progress(Some(&prog));
         assert_eq!(book.pages[book.current_page].chapter_index, 1);
@@ -7249,6 +8056,8 @@ mod tests {
             remote_percent: None,
             remote_updated_at: None,
             dirty: false,
+
+            reopen_pending: false,
         };
         assert!(book.place_at_legacy_progress(&prog, &old_pages));
         let shown = book
@@ -7318,6 +8127,8 @@ mod tests {
             remote_percent: None,
             remote_updated_at: None,
             dirty: false,
+
+            reopen_pending: false,
         };
         book.place_at_saved_progress(Some(&saved));
         assert_eq!(book.current_page, 0, "char 150 now lives on the first page");
@@ -7690,6 +8501,8 @@ mod tests {
                 remote_percent: None,
                 remote_updated_at: None,
                 dirty: false,
+
+                reopen_pending: false,
             })
             .unwrap();
         let mut state = AppState::from_store(store, 1072, 1448).unwrap();
@@ -7822,6 +8635,8 @@ mod tests {
                 remote_percent: None,
                 remote_updated_at: None,
                 dirty: true,
+
+                reopen_pending: false,
             })
             .unwrap();
         let ids = vec![state.books[1].id.clone(), state.books[2].id.clone()];
@@ -7858,5 +8673,534 @@ mod tests {
             0
         );
         assert!(state.books[3].is_downloaded());
+    }
+
+    fn lookup_test_state(started_page: Option<usize>) -> AppState {
+        let mut state = AppState::sample();
+        state.screen = Screen::Library;
+        state.books[0].remote_percent = None;
+        let paragraphs: Vec<String> = (0..90)
+            .map(|i| {
+                format!(
+                    "Lookup paragraph {i}: the reader turns pages without ever losing the saved place in this book."
+                )
+            })
+            .collect();
+        let doc =
+            BookDocument::from_paragraphs("Meditations", "Marcus Aurelius", "Book IV", paragraphs);
+        let typo = state.typography.clone();
+        {
+            let book = &mut state.books[0];
+            book.document = Arc::new(doc);
+            book.pages = Arc::new(Vec::new());
+            book.loaded = true;
+            book.needs_download = false;
+            book.open_failed = false;
+            book.file_path = Some("/lookup-test.epub".into());
+            book.repaginate(1072, 1448, &typo);
+        }
+        let total = state.books[0].total_pages;
+        assert!(total >= 12, "fixture needs enough pages, got {total}");
+        let book_id = state.books[0].id.clone();
+        match started_page {
+            Some(page) => {
+                let page = page.min(total - 1);
+                let p = state.books[0].pages[page].clone();
+                let percent = ((page * 100) / (total - 1)).min(100) as u8;
+                let prog = StoredProgress {
+                    book_id: book_id.clone(),
+                    locator: p.locator,
+                    chapter_index: p.chapter_index,
+                    page_index: page,
+                    total_pages: total,
+                    percent,
+                    updated_at: "2026-12-21T10:00:00Z".into(),
+                    remote_locator: None,
+                    remote_percent: None,
+                    remote_updated_at: None,
+                    dirty: false,
+                    reopen_pending: false,
+                };
+                state.store.save_progress(&prog).unwrap();
+                let book = &mut state.books[0];
+                book.current_page = page;
+                book.percent = percent;
+                book.chapter_title = p.chapter_title;
+                book.saved_progress = Some(prog);
+                book.reading_status = "reading".into();
+                state
+                    .store
+                    .set_book_status_only(&book_id, "reading")
+                    .unwrap();
+            }
+            None => {
+                state.store.delete_progress(&book_id).unwrap();
+                state
+                    .store
+                    .set_book_status_only(&book_id, "unread")
+                    .unwrap();
+                let book = &mut state.books[0];
+                book.current_page = 0;
+                book.percent = 0;
+                book.saved_progress = None;
+                book.reading_status = "unread".into();
+                book.chapter_title = book
+                    .pages
+                    .first()
+                    .map(|p| p.chapter_title.clone())
+                    .unwrap_or_default();
+            }
+        }
+        state
+    }
+
+    fn mark_book_finished(state: &mut AppState, page: usize) {
+        let book_id = state.books[0].id.clone();
+        let total = state.books[0].total_pages;
+        let p = state.books[0].pages[page].clone();
+        let prog = StoredProgress {
+            book_id: book_id.clone(),
+            locator: p.locator,
+            chapter_index: p.chapter_index,
+            page_index: page.min(total - 1),
+            total_pages: total,
+            percent: 100,
+            updated_at: "2026-12-21T10:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+            reopen_pending: false,
+        };
+        state.store.save_progress(&prog).unwrap();
+        state
+            .store
+            .set_book_status_only(&book_id, "finished")
+            .unwrap();
+        let book = &mut state.books[0];
+        book.current_page = page.min(total - 1);
+        book.percent = 100;
+        book.saved_progress = Some(prog);
+        book.reading_status = "finished".into();
+        book.chapter_title = p.chapter_title;
+    }
+
+    #[test]
+    fn lookup_jumps_preserve_the_saved_place_and_write_zero_progress() {
+        let mut state = lookup_test_state(Some(5));
+        state.open_book(0);
+        assert!(
+            !state.lookup.active,
+            "direct library open is normal reading"
+        );
+        assert_eq!(state.books[0].current_page, 5);
+        let book_id = state.books[0].id.clone();
+        let saved = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert!(!saved.dirty);
+
+        // An in-reader jump captures the saved place and enters lookup.
+        assert!(state.jump_to_page(9));
+        assert!(state.lookup.active);
+        assert_eq!(state.lookup.saved_page, Some(5));
+        assert_eq!(state.lookup.saved_place.as_ref().unwrap().page_index, 5);
+        // Local state is off the saved page, but SQLite and dirty rows stay put.
+        assert_eq!(state.books[0].current_page, 9);
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+
+        // Single-page turns during lookup also write nothing.
+        assert!(state.next_page());
+        assert_eq!(state.books[0].current_page, 10);
+        assert!(state.prev_page());
+        assert_eq!(state.books[0].current_page, 9);
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+
+        // Subsequent jumps keep the ORIGINAL saved place.
+        assert!(state.jump_to_page(12));
+        assert!(state.lookup.active);
+        assert_eq!(state.lookup.saved_page, Some(5));
+        assert_eq!(state.lookup.saved_place.as_ref().unwrap().page_index, 5);
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+
+        // Go back restores the exact saved place with zero writes.
+        assert!(state.lookup_go_back());
+        assert!(!state.lookup.active);
+        assert_eq!(state.books[0].current_page, 5);
+        assert_eq!(state.books[0].percent, saved.percent);
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lookup_auto_returns_on_single_page_turn_but_not_on_jumps() {
+        let mut state = lookup_test_state(Some(5));
+        state.open_book(0);
+        assert!(state.jump_to_page(7));
+        assert!(state.lookup.active);
+        // A jump landing on the saved page keeps lookup active.
+        assert!(state.jump_to_page(5));
+        assert!(state.lookup.active);
+        // Normal page turns back to the saved page quietly exit lookup.
+        assert!(state.next_page());
+        assert_eq!(state.books[0].current_page, 6);
+        assert!(state.lookup.active);
+        assert!(state.prev_page());
+        assert_eq!(state.books[0].current_page, 5);
+        assert!(!state.lookup.active);
+        assert_eq!(
+            state.books[0].percent,
+            state.books[0].saved_progress.as_ref().unwrap().percent
+        );
+        let book_id = state.books[0].id.clone();
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+        assert_eq!(
+            state
+                .store
+                .get_progress(&book_id)
+                .unwrap()
+                .unwrap()
+                .page_index,
+            5
+        );
+    }
+
+    #[test]
+    fn read_from_here_commits_place_and_undo_restores_it() {
+        let mut state = lookup_test_state(Some(5));
+        state.open_book(0);
+        let book_id = state.books[0].id.clone();
+        let saved = state.store.get_progress(&book_id).unwrap().unwrap();
+
+        assert!(state.jump_to_page(10));
+        assert!(state.lookup.active);
+        assert!(state.lookup_read_from_here());
+        assert!(!state.lookup.active);
+        assert!(state.lookup.place_moved_undo.is_some());
+        let committed = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert_eq!(committed.page_index, 10);
+        assert_eq!(committed.locator, state.books[0].pages[10].locator);
+        assert!(committed.dirty);
+        assert!(!committed.reopen_pending);
+        assert_eq!(
+            state
+                .store
+                .get_book(&book_id)
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "reading"
+        );
+
+        // Undo writes the previous saved place back to SQLite.
+        assert!(state.place_moved_undo());
+        assert!(state.lookup.place_moved_undo.is_none());
+        let undone = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert_eq!(undone.page_index, saved.page_index);
+        assert_eq!(undone.locator, saved.locator);
+        assert_eq!(undone.percent, saved.percent);
+        assert!(undone.dirty);
+        assert_eq!(state.books[0].current_page, saved.page_index);
+        assert_eq!(state.books[0].percent, saved.percent);
+
+        // Any normal page turn clears the temporary Undo state.
+        assert!(state.jump_to_page(10));
+        assert!(state.lookup.active);
+        assert!(state.lookup_read_from_here());
+        assert!(state.lookup.place_moved_undo.is_some());
+        assert!(state.next_page());
+        assert!(state.lookup.place_moved_undo.is_none());
+        assert_eq!(
+            state
+                .store
+                .get_progress(&book_id)
+                .unwrap()
+                .unwrap()
+                .page_index,
+            11
+        );
+    }
+
+    #[test]
+    fn finished_book_stays_finished_in_lookup_and_read_again_confirms() {
+        let mut state = lookup_test_state(Some(5));
+        mark_book_finished(&mut state, 5);
+        let book_id = state.books[0].id.clone();
+        state.open_book(0);
+        assert!(state.lookup.active);
+        assert!(state.lookup.finished);
+        assert_eq!(state.lookup.saved_page, Some(5));
+        let saved = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert!(!saved.dirty);
+        assert_eq!(
+            state
+                .store
+                .get_book(&book_id)
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "finished",
+            "opening a finished book must not dirty or alter its status"
+        );
+
+        // Page turns and jumps keep finished lookup and write zero progress.
+        assert!(state.next_page());
+        assert!(state.jump_to_page(10));
+        assert!(state.lookup.active && state.lookup.finished);
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+        assert_eq!(
+            state
+                .store
+                .get_book(&book_id)
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "finished"
+        );
+
+        // Sleeping restores the saved page and the book stays finished.
+        state.leave_reader_for_sleep();
+        assert!(!state.lookup.active);
+        assert_eq!(state.books[0].current_page, 5);
+        assert_eq!(state.books[0].reading_status, "finished");
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+
+        // Reopening enters finished lookup again.
+        state.open_book(0);
+        assert!(state.lookup.active && state.lookup.finished);
+        assert_eq!(
+            state
+                .store
+                .get_book(&book_id)
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "finished"
+        );
+        assert!(!state.store.get_progress(&book_id).unwrap().unwrap().dirty);
+
+        // Read again asks for confirmation; Cancel changes nothing.
+        assert!(state.jump_to_page(10));
+        assert!(state.lookup_request_read_again());
+        assert!(state.lookup.confirm_read_again);
+        assert!(state.lookup_cancel_read_again());
+        assert!(!state.lookup.confirm_read_again);
+        assert_eq!(
+            state
+                .store
+                .get_book(&book_id)
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "finished"
+        );
+        assert!(state
+            .store
+            .dirty_progress()
+            .unwrap()
+            .iter()
+            .all(|p| p.book_id != book_id));
+
+        // Confirming Read again clears finished and marks reopen_pending.
+        assert!(state.lookup_request_read_again());
+        assert!(state.lookup_confirm_read_again());
+        assert!(!state.lookup.active);
+        assert_eq!(state.books[0].reading_status, "reading");
+        assert_eq!(
+            state
+                .store
+                .get_book(&book_id)
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "reading"
+        );
+        let reopened = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert_eq!(reopened.page_index, 10);
+        assert_eq!(reopened.locator, state.books[0].pages[10].locator);
+        assert!(reopened.dirty);
+        assert!(reopened.reopen_pending);
+        assert!(state
+            .store
+            .dirty_progress()
+            .unwrap()
+            .iter()
+            .any(|p| { p.book_id == book_id && p.reopen_pending }));
+    }
+
+    #[test]
+    fn sustained_lookup_stores_a_once_only_resume_offer() {
+        let mut state = lookup_test_state(Some(5));
+        state.open_book(0);
+        let book_id = state.books[0].id.clone();
+        let saved = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert!(state.jump_to_page(8));
+        for expected in 9..=13 {
+            assert!(state.next_page());
+            assert_eq!(state.books[0].current_page, expected);
+        }
+        assert!(state.lookup.active);
+        assert!(state.lookup.emphasize_read_from_here);
+        assert_eq!(state.lookup.consecutive_turns, 5);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+
+        // Closing without acting restores the saved place and keeps the offer.
+        state.close_active_book();
+        assert!(!state.lookup.active);
+        assert_eq!(state.books[0].current_page, 5);
+        assert_eq!(state.books[0].percent, saved.percent);
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+        let key = format!("lookup_resume_offer:{book_id}");
+        assert!(state.store.get_kv(&key).unwrap().is_some());
+
+        // Next open shows it once and consumes the local KV entry.
+        state.open_book(0);
+        assert_eq!(state.books[0].current_page, 5);
+        let offer = state.lookup.resume_offer.clone().expect("resume offer");
+        assert_eq!(offer.page_index, 13);
+        assert!(!state.lookup.active);
+        assert!(state.store.get_kv(&key).unwrap().is_none());
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+
+        // Continue enters lookup at the offered page, still not moving place.
+        assert!(state.resume_offer_continue());
+        assert!(state.lookup.active);
+        assert_eq!(state.books[0].current_page, 13);
+        assert_eq!(state.lookup.saved_page, Some(5));
+        let during = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert_eq!(during.page_index, saved.page_index);
+        assert_eq!(during.locator, saved.locator);
+        assert_eq!(during.percent, saved.percent);
+        assert!(!during.dirty);
+        assert!(!during.reopen_pending);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+        assert!(state.lookup_go_back());
+        assert_eq!(state.books[0].current_page, 5);
+
+        // Dismiss clears another offer without moving the saved place.
+        state
+            .store
+            .set_lookup_resume_offer(&LookupResumeOffer {
+                book_id: book_id.clone(),
+                page_index: 11,
+                percent: 50,
+                locator: None,
+            })
+            .unwrap();
+        state.open_book(0);
+        assert!(state.lookup.resume_offer.is_some());
+        assert_eq!(state.books[0].current_page, 5);
+        assert!(state.resume_offer_dismiss());
+        assert!(state.lookup.resume_offer.is_none());
+        assert!(!state.lookup.active);
+        assert_eq!(state.books[0].current_page, 5);
+        state.open_book(0);
+        assert!(state.lookup.resume_offer.is_none(), "offer is once-only");
+    }
+
+    #[test]
+    fn reference_open_lookup_handles_started_and_unstarted_books() {
+        // Started book: opening a highlight from Notes preserves 5 / 56 %.
+        let mut state = lookup_test_state(Some(5));
+        let book_id = state.books[0].id.clone();
+        let saved = state.store.get_progress(&book_id).unwrap().unwrap();
+        let para_idx = state.books[0].document.chapters[0].paragraphs.len() - 1;
+        let para = state.books[0].document.chapters[0].paragraphs[para_idx].clone();
+        let hl_idx = state.add_highlight(
+            book_id.clone(),
+            (0, para_idx),
+            para,
+            String::new(),
+            HighlightColour::Sage,
+            vec![],
+        );
+        state.annotation_sheet_open = false;
+        state.screen = Screen::Notes;
+        assert!(state.open_highlight(hl_idx));
+        assert!(state.lookup.active);
+        assert!(!state.lookup.finished);
+        assert_eq!(state.lookup.saved_page, Some(5));
+        assert_eq!(state.lookup.saved_place.as_ref().unwrap().page_index, 5);
+        assert!(state.books[0].current_page > 5);
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+        assert!(state.lookup_go_back());
+        assert_eq!(state.books[0].current_page, 5);
+
+        // Unstarted book: lookup has no saved place and writes zero rows.
+        let mut state = lookup_test_state(None);
+        let book_id = state.books[0].id.clone();
+        let para_idx = state.books[0].document.chapters[0].paragraphs.len() - 1;
+        let para = state.books[0].document.chapters[0].paragraphs[para_idx].clone();
+        let hl_idx = state.add_highlight(
+            book_id.clone(),
+            (0, para_idx),
+            para,
+            String::new(),
+            HighlightColour::Sage,
+            vec![],
+        );
+        state.annotation_sheet_open = false;
+        state.screen = Screen::Library;
+        assert!(state.open_highlight(hl_idx));
+        assert!(state.lookup.active);
+        assert!(state.lookup.saved_place.is_none());
+        assert!(state.lookup.saved_page.is_none());
+        assert_eq!(state.books[0].percent, 0);
+        assert!(state.store.get_progress(&book_id).unwrap().is_none());
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+        assert!(state.lookup_go_back());
+        assert!(!state.lookup.active);
+        assert_eq!(state.books[0].current_page, 0);
+        assert!(state.store.get_progress(&book_id).unwrap().is_none());
+
+        // Unstarted book opened directly from Library: jumps are normal reading.
+        let mut state = lookup_test_state(None);
+        let book_id = state.books[0].id.clone();
+        state.open_book(0);
+        assert!(state.jump_to_page(5));
+        assert!(!state.lookup.active);
+        let saved = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert_eq!(saved.page_index, 5);
+        assert!(saved.dirty);
+        assert_eq!(
+            state
+                .store
+                .get_book(&book_id)
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "reading"
+        );
+    }
+
+    #[test]
+    fn touch_book_opened_never_marks_finished_or_started_progress_dirty() {
+        let mut state = lookup_test_state(Some(5));
+        let book_id = state.books[0].id.clone();
+        state.store.touch_book_opened(&book_id).unwrap();
+        let prog = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert!(!prog.dirty);
+        assert!(!prog.reopen_pending);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
+
+        mark_book_finished(&mut state, 5);
+        state.store.touch_book_opened(&book_id).unwrap();
+        let prog = state.store.get_progress(&book_id).unwrap().unwrap();
+        assert!(!prog.dirty);
+        assert!(!prog.reopen_pending);
+        assert_eq!(
+            state
+                .store
+                .get_book(&book_id)
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "finished"
+        );
+        assert!(state.store.dirty_progress().unwrap().is_empty());
     }
 }

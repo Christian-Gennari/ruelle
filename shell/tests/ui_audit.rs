@@ -506,6 +506,13 @@ enum Scenario {
     ReaderHighlightsEmpty,
     ReaderGotoValid,
     ReaderGotoInvalid,
+    ReaderLookup,
+    ReaderLookupAlone,
+    ReaderLookupUnstarted,
+    ReaderLookupFinished,
+    ReaderLookupConfirm,
+    ReaderLookupUndo,
+    ReaderLookupResume,
     Annotation,
     AnnotationManyTopics,
     AnnotationEmptyNote,
@@ -606,6 +613,13 @@ impl Scenario {
             Self::ReaderHighlightsEmpty => "reader-highlights-empty",
             Self::ReaderGotoValid => "reader-goto-valid",
             Self::ReaderGotoInvalid => "reader-goto-invalid",
+            Self::ReaderLookup => "reader-lookup",
+            Self::ReaderLookupAlone => "reader-lookup-alone",
+            Self::ReaderLookupUnstarted => "reader-lookup-unstarted",
+            Self::ReaderLookupFinished => "reader-lookup-finished",
+            Self::ReaderLookupConfirm => "reader-lookup-confirm",
+            Self::ReaderLookupUndo => "reader-lookup-undo",
+            Self::ReaderLookupResume => "reader-lookup-resume",
             Self::Annotation => "annotation-sheet",
             Self::AnnotationManyTopics => "annotation-many-topics",
             Self::AnnotationEmptyNote => "annotation-empty-note",
@@ -706,6 +720,13 @@ const ALL_SCENARIOS: &[Scenario] = &[
     Scenario::ReaderHighlightsEmpty,
     Scenario::ReaderGotoValid,
     Scenario::ReaderGotoInvalid,
+    Scenario::ReaderLookup,
+    Scenario::ReaderLookupAlone,
+    Scenario::ReaderLookupUnstarted,
+    Scenario::ReaderLookupFinished,
+    Scenario::ReaderLookupConfirm,
+    Scenario::ReaderLookupUndo,
+    Scenario::ReaderLookupResume,
     Scenario::Annotation,
     Scenario::AnnotationManyTopics,
     Scenario::AnnotationEmptyNote,
@@ -1060,6 +1081,49 @@ fn build_scenario(
             state.reader_overlay_open = true;
             state.goto_page_open = true;
             state.goto_page_draft = "999".into();
+        }
+        Scenario::ReaderLookup => {
+            add_long_reader_book(&mut state);
+            open_reader(&mut state, 0);
+            state.jump_to_page(4);
+        }
+        Scenario::ReaderLookupAlone => {
+            add_long_reader_book(&mut state);
+            open_reader(&mut state, 0);
+            state.jump_to_page(4);
+            state.dismiss_jump_back();
+        }
+        Scenario::ReaderLookupUnstarted => {
+            open_reader(&mut state, 0);
+            state.lookup = ruelle_core::LookupState {
+                active: true,
+                ..Default::default()
+            };
+        }
+        Scenario::ReaderLookupFinished => {
+            open_reader(&mut state, 3);
+            assert!(state.lookup.active && state.lookup.finished);
+        }
+        Scenario::ReaderLookupConfirm => {
+            open_reader(&mut state, 3);
+            state.lookup_request_read_again();
+            assert!(state.lookup.confirm_read_again);
+        }
+        Scenario::ReaderLookupUndo => {
+            add_long_reader_book(&mut state);
+            open_reader(&mut state, 0);
+            state.jump_to_page(4);
+            assert!(state.lookup_read_from_here());
+        }
+        Scenario::ReaderLookupResume => {
+            open_reader(&mut state, 0);
+            let book_id = state.books[0].id.clone();
+            state.lookup.resume_offer = Some(ruelle_core::store::LookupResumeOffer {
+                book_id,
+                page_index: 12,
+                percent: 70,
+                locator: None,
+            });
         }
         Scenario::Annotation => {
             open_reader(&mut state, 0);

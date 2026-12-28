@@ -43,6 +43,7 @@ fn progress(
         remote_percent: None,
         remote_updated_at: None,
         dirty,
+        reopen_pending: false,
     }
 }
 

@@ -370,6 +370,8 @@ fn saved_reading_position_beyond_the_end_is_clamped() {
             remote_percent: None,
             remote_updated_at: None,
             dirty: false,
+
+            reopen_pending: false,
         })
         .unwrap();
     state.reload_from_store().unwrap();
@@ -392,6 +394,8 @@ fn saved_reading_position_beyond_the_end_is_clamped() {
         remote_percent: None,
         remote_updated_at: None,
         dirty: false,
+
+        reopen_pending: false,
     }));
     assert!(book.current_page < book.pages.len());
 }

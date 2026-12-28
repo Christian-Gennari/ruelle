@@ -121,6 +121,20 @@ pub struct StoredProgress {
     pub remote_percent: Option<u8>,
     pub remote_updated_at: Option<String>,
     pub dirty: bool,
+    #[serde(default)]
+    pub reopen_pending: bool,
+}
+
+/// A once-only local offer to resume a sustained lookup location the next
+/// time the book opens, stored in the local `sync_kv` table (never synced and
+/// never part of reading progress).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupResumeOffer {
+    pub book_id: String,
+    pub page_index: usize,
+    pub percent: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,6 +520,7 @@ impl RuelleStore {
                 remote_percent INTEGER,
                 remote_updated_at TEXT,
                 dirty INTEGER NOT NULL DEFAULT 1,
+                reopen_pending INTEGER NOT NULL DEFAULT 0,
                 revision INTEGER NOT NULL DEFAULT 0
             );
 
@@ -610,6 +625,11 @@ impl RuelleStore {
                 ))?;
             }
         }
+        if !table_has_column(&tx, "progress", "reopen_pending")? {
+            tx.execute_batch(
+                "ALTER TABLE progress ADD COLUMN reopen_pending INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         tx.execute_batch("PRAGMA user_version = 4;")?;
         tx.commit()?;
 
@@ -656,6 +676,42 @@ impl RuelleStore {
         self.conn
             .execute("DELETE FROM sync_kv WHERE key = ?1", params![key])?;
         Ok(())
+    }
+
+    fn lookup_resume_key(book_id: &str) -> String {
+        format!("lookup_resume_offer:{book_id}")
+    }
+
+    /// Store a once-only resume offer for a sustained lookup location.
+    pub fn set_lookup_resume_offer(&self, offer: &LookupResumeOffer) -> Result<()> {
+        let json = serde_json::to_string(offer)
+            .map_err(|e| StoreError::Integrity(format!("encode resume offer: {e}")))?;
+        set_kv_on(&self.conn, &Self::lookup_resume_key(&offer.book_id), &json)
+    }
+
+    /// Read and consume the resume offer for `book_id` (once-only).
+    pub fn take_lookup_resume_offer(&self, book_id: &str) -> Result<Option<LookupResumeOffer>> {
+        let key = Self::lookup_resume_key(book_id);
+        let tx = immediate_tx(&self.conn)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM sync_kv WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM sync_kv WHERE key = ?1", params![key])?;
+        tx.commit()?;
+        Ok(serde_json::from_str(&raw).ok())
+    }
+
+    /// Remove any pending resume offer for `book_id`.
+    pub fn clear_lookup_resume_offer(&self, book_id: &str) -> Result<()> {
+        self.delete_kv(&Self::lookup_resume_key(book_id))
     }
 
     // ---- Books ----
@@ -851,37 +907,7 @@ impl RuelleStore {
             None
         };
         let tx = immediate_tx(&self.conn)?;
-        tx.execute(
-            "INSERT INTO progress(
-                book_id, locator, chapter_index, page_index, total_pages, percent,
-                updated_at, remote_locator, remote_percent, remote_updated_at, dirty, revision
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)
-             ON CONFLICT(book_id) DO UPDATE SET
-                locator = excluded.locator,
-                chapter_index = excluded.chapter_index,
-                page_index = excluded.page_index,
-                total_pages = excluded.total_pages,
-                percent = excluded.percent,
-                updated_at = excluded.updated_at,
-                remote_locator = COALESCE(excluded.remote_locator, progress.remote_locator),
-                remote_percent = COALESCE(excluded.remote_percent, progress.remote_percent),
-                remote_updated_at = COALESCE(excluded.remote_updated_at, progress.remote_updated_at),
-                dirty = excluded.dirty,
-                revision = progress.revision + 1",
-            params![
-                progress.book_id,
-                progress.locator,
-                progress.chapter_index as i64,
-                progress.page_index as i64,
-                progress.total_pages as i64,
-                progress.percent as i64,
-                progress.updated_at,
-                progress.remote_locator,
-                progress.remote_percent.map(|p| p as i64),
-                progress.remote_updated_at,
-                if progress.dirty { 1 } else { 0 },
-            ],
-        )?;
+        save_progress_tx(&tx, progress)?;
         if let Some(reading_status) = reading_status {
             tx.execute(
                 "UPDATE books SET reading_status = ?2 WHERE id = ?1 AND reading_status != 'finished'",
@@ -889,6 +915,40 @@ impl RuelleStore {
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Commit a new reading place and atomically clear a book's finished
+    /// state ("Read again") while marking the change for sync with
+    /// `reopen_pending = 1`.
+    pub fn reopen_book_progress(&self, progress: &StoredProgress) -> Result<()> {
+        let tx = immediate_tx(&self.conn)?;
+        let mut reopened = progress.clone();
+        reopened.dirty = true;
+        reopened.reopen_pending = true;
+        save_progress_tx(&tx, &reopened)?;
+        tx.execute(
+            "UPDATE books SET reading_status = 'reading' WHERE id = ?1",
+            params![progress.book_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete a book's saved progress row (used when undoing a Read from here
+    /// on a book that had no saved place before).
+    pub fn delete_progress(&self, book_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM progress WHERE book_id = ?1", params![book_id])?;
+        Ok(())
+    }
+
+    /// Update just the books row's reading status (no progress write).
+    pub fn set_book_status_only(&self, book_id: &str, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE books SET reading_status = ?2 WHERE id = ?1",
+            params![book_id, status],
+        )?;
         Ok(())
     }
 
@@ -907,7 +967,8 @@ impl RuelleStore {
                 updated_at, dirty, revision
              ) VALUES (?1, '', 0, 0, 1, 0, ?2, 1, 1)
              ON CONFLICT(book_id) DO UPDATE SET
-                updated_at = ?2, dirty = 1, revision = progress.revision + 1",
+                updated_at = ?2, dirty = 1, reopen_pending = 0,
+                revision = progress.revision + 1",
             params![book_id, now],
         )?;
         if status == "unread" {
@@ -931,7 +992,8 @@ impl RuelleStore {
     pub fn list_progress(&self) -> Result<HashMap<String, StoredProgress>> {
         let mut stmt = self.conn.prepare(
             "SELECT book_id, locator, chapter_index, page_index, total_pages, percent,
-                    updated_at, remote_locator, remote_percent, remote_updated_at, dirty
+                    updated_at, remote_locator, remote_percent, remote_updated_at, dirty,
+                    reopen_pending
              FROM progress",
         )?;
         let rows = stmt.query_map([], row_to_progress)?;
@@ -955,10 +1017,10 @@ impl RuelleStore {
         let mut stmt = self.conn.prepare(
             "SELECT book_id, locator, chapter_index, page_index, total_pages, percent,
                     updated_at, remote_locator, remote_percent, remote_updated_at, dirty,
-                    revision
+                    reopen_pending, revision
              FROM progress WHERE dirty = 1",
         )?;
-        let rows = stmt.query_map([], |r| Ok((row_to_progress(r)?, r.get::<_, i64>(11)?)))?;
+        let rows = stmt.query_map([], |r| Ok((row_to_progress(r)?, r.get::<_, i64>(12)?)))?;
         let mut out = Vec::new();
         for r in rows {
             let (row, revision) = r?;
@@ -983,7 +1045,7 @@ impl RuelleStore {
             .and_then(|mut seen| seen.progress.remove(book_id));
         if let Some(revision) = revision {
             self.conn.execute(
-                "UPDATE progress SET dirty = 0, revision = revision + 1
+                "UPDATE progress SET dirty = 0, reopen_pending = 0, revision = revision + 1
                  WHERE book_id = ?1 AND revision = ?2 AND dirty = 1",
                 params![book_id, revision],
             )?;
@@ -1001,7 +1063,9 @@ impl RuelleStore {
             params![book_id, now],
         )?;
         tx.execute(
-            "UPDATE progress SET updated_at = ?2, revision = revision + 1 WHERE book_id = ?1",
+            "UPDATE progress SET updated_at = ?2, revision = revision + 1
+             WHERE book_id = ?1
+               AND EXISTS(SELECT 1 FROM books WHERE id = ?1 AND reading_status != 'finished')",
             params![book_id, now],
         )?;
         tx.commit()?;
@@ -1040,7 +1104,7 @@ impl RuelleStore {
         let tx = immediate_tx(&self.conn)?;
         for item in pushed {
             tx.execute(
-                "UPDATE progress SET dirty = 0, revision = revision + 1
+                "UPDATE progress SET dirty = 0, reopen_pending = 0, revision = revision + 1
                  WHERE book_id = ?1 AND revision = ?2 AND dirty = 1",
                 params![item.row.book_id, item.revision],
             )?;
@@ -1091,7 +1155,7 @@ impl RuelleStore {
                 "UPDATE progress
                  SET locator = ?2, percent = ?3, updated_at = ?4,
                      remote_locator = NULL, remote_percent = NULL, remote_updated_at = NULL,
-                     dirty = 0, revision = revision + 1
+                     dirty = 0, reopen_pending = 0, revision = revision + 1
                  WHERE book_id = ?1",
                 params![book_id, prog.locator, prog.percent as i64, prog.updated_at],
             )?;
@@ -2436,6 +2500,7 @@ fn salvaged_progress(map: &HashMap<String, rusqlite::types::Value>) -> Option<St
         }),
         remote_updated_at: salvage_opt_string(map, "remote_updated_at"),
         dirty: salvage_bool(map, "dirty", true),
+        reopen_pending: salvage_bool(map, "reopen_pending", false),
     })
 }
 
@@ -2782,37 +2847,7 @@ fn import_salvaged_tx(tx: &rusqlite::Transaction<'_>, salvage: &SalvagedData) ->
         {
             continue;
         }
-        tx.execute(
-            "INSERT INTO progress(
-                book_id, locator, chapter_index, page_index, total_pages, percent,
-                updated_at, remote_locator, remote_percent, remote_updated_at, dirty, revision
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)
-             ON CONFLICT(book_id) DO UPDATE SET
-                locator = excluded.locator,
-                chapter_index = excluded.chapter_index,
-                page_index = excluded.page_index,
-                total_pages = excluded.total_pages,
-                percent = excluded.percent,
-                updated_at = excluded.updated_at,
-                remote_locator = excluded.remote_locator,
-                remote_percent = excluded.remote_percent,
-                remote_updated_at = excluded.remote_updated_at,
-                dirty = excluded.dirty,
-                revision = progress.revision + 1",
-            params![
-                progress.book_id,
-                progress.locator,
-                progress.chapter_index as i64,
-                progress.page_index as i64,
-                progress.total_pages as i64,
-                progress.percent as i64,
-                progress.updated_at,
-                progress.remote_locator,
-                progress.remote_percent.map(|p| p as i64),
-                progress.remote_updated_at,
-                if progress.dirty { 1 } else { 0 },
-            ],
-        )?;
+        save_progress_salvage_tx(tx, progress)?;
     }
 
     for ann in &salvage.annotations {
@@ -2953,10 +2988,90 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
+fn save_progress_tx(tx: &rusqlite::Transaction<'_>, progress: &StoredProgress) -> Result<()> {
+    tx.execute(
+        "INSERT INTO progress(
+            book_id, locator, chapter_index, page_index, total_pages, percent,
+            updated_at, remote_locator, remote_percent, remote_updated_at, dirty,
+            reopen_pending, revision
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+         ON CONFLICT(book_id) DO UPDATE SET
+            locator = excluded.locator,
+            chapter_index = excluded.chapter_index,
+            page_index = excluded.page_index,
+            total_pages = excluded.total_pages,
+            percent = excluded.percent,
+            updated_at = excluded.updated_at,
+            remote_locator = COALESCE(excluded.remote_locator, progress.remote_locator),
+            remote_percent = COALESCE(excluded.remote_percent, progress.remote_percent),
+            remote_updated_at = COALESCE(excluded.remote_updated_at, progress.remote_updated_at),
+            dirty = excluded.dirty,
+            reopen_pending = excluded.reopen_pending,
+            revision = progress.revision + 1",
+        params![
+            progress.book_id,
+            progress.locator,
+            progress.chapter_index as i64,
+            progress.page_index as i64,
+            progress.total_pages as i64,
+            progress.percent as i64,
+            progress.updated_at,
+            progress.remote_locator,
+            progress.remote_percent.map(|p| p as i64),
+            progress.remote_updated_at,
+            if progress.dirty { 1 } else { 0 },
+            if progress.reopen_pending { 1 } else { 0 },
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_progress_salvage_tx(
+    tx: &rusqlite::Transaction<'_>,
+    progress: &StoredProgress,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO progress(
+            book_id, locator, chapter_index, page_index, total_pages, percent,
+            updated_at, remote_locator, remote_percent, remote_updated_at, dirty,
+            reopen_pending, revision
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+         ON CONFLICT(book_id) DO UPDATE SET
+            locator = excluded.locator,
+            chapter_index = excluded.chapter_index,
+            page_index = excluded.page_index,
+            total_pages = excluded.total_pages,
+            percent = excluded.percent,
+            updated_at = excluded.updated_at,
+            remote_locator = excluded.remote_locator,
+            remote_percent = excluded.remote_percent,
+            remote_updated_at = excluded.remote_updated_at,
+            dirty = excluded.dirty,
+            reopen_pending = excluded.reopen_pending,
+            revision = progress.revision + 1",
+        params![
+            progress.book_id,
+            progress.locator,
+            progress.chapter_index as i64,
+            progress.page_index as i64,
+            progress.total_pages as i64,
+            progress.percent as i64,
+            progress.updated_at,
+            progress.remote_locator,
+            progress.remote_percent.map(|p| p as i64),
+            progress.remote_updated_at,
+            if progress.dirty { 1 } else { 0 },
+            if progress.reopen_pending { 1 } else { 0 },
+        ],
+    )?;
+    Ok(())
+}
+
 fn get_progress_on(conn: &Connection, book_id: &str) -> Result<Option<StoredProgress>> {
     conn.query_row(
         "SELECT book_id, locator, chapter_index, page_index, total_pages, percent,
-                updated_at, remote_locator, remote_percent, remote_updated_at, dirty
+                updated_at, remote_locator, remote_percent, remote_updated_at, dirty,
+                reopen_pending
          FROM progress WHERE book_id = ?1",
         params![book_id],
         row_to_progress,
@@ -3392,6 +3507,7 @@ fn row_to_progress(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredProgress> {
         remote_percent: r.get::<_, Option<i64>>(8)?.map(|v| v.clamp(0, 100) as u8),
         remote_updated_at: r.get(9)?,
         dirty: r.get::<_, i64>(10)? != 0,
+        reopen_pending: r.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -3613,6 +3729,8 @@ mod tests {
                 remote_percent: None,
                 remote_updated_at: None,
                 dirty: true,
+
+                reopen_pending: false,
             })
             .unwrap();
 
@@ -3737,5 +3855,217 @@ mod tests {
             .unwrap();
         assert!(!reopened.is_book_removed_from_device("old-edition").unwrap());
         assert!(!reopened.is_book_removed_from_device("new-edition").unwrap());
+    }
+
+    #[test]
+    fn old_progress_table_gains_reopen_pending_without_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ruelle.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    file_path TEXT,
+                    file_sha256 TEXT NOT NULL DEFAULT '',
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    cover_sha256 TEXT,
+                    shelf_tags_json TEXT NOT NULL DEFAULT '[]',
+                    reading_status TEXT NOT NULL DEFAULT 'unread',
+                    updated_at TEXT NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE progress (
+                    book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+                    locator TEXT NOT NULL,
+                    chapter_index INTEGER NOT NULL DEFAULT 0,
+                    page_index INTEGER NOT NULL DEFAULT 0,
+                    total_pages INTEGER NOT NULL DEFAULT 1,
+                    percent INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    remote_locator TEXT,
+                    remote_percent INTEGER,
+                    remote_updated_at TEXT,
+                    dirty INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO books(id, title, author, format, updated_at, reading_status)
+                VALUES ('old-book', 'Old Book', 'Author', 'epub', '2026-12-01T00:00:00Z', 'reading');
+                INSERT INTO progress(book_id, locator, chapter_index, page_index, total_pages, percent, updated_at, dirty)
+                VALUES ('old-book', 'loc-1', 1, 4, 20, 21, '2026-12-01T00:00:00Z', 0);
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let store = RuelleStore::open(&db).unwrap();
+        let prog = store.get_progress("old-book").unwrap().unwrap();
+        assert_eq!(prog.percent, 21);
+        assert_eq!(prog.locator, "loc-1");
+        assert!(!prog.reopen_pending);
+        assert!(table_has_column(&store.conn, "progress", "reopen_pending").unwrap());
+        // Existing rows remain usable after the column migration.
+        let mut updated = prog;
+        updated.reopen_pending = true;
+        updated.dirty = true;
+        store.save_progress(&updated).unwrap();
+        assert!(
+            store
+                .get_progress("old-book")
+                .unwrap()
+                .unwrap()
+                .reopen_pending
+        );
+    }
+
+    #[test]
+    fn save_and_sync_clear_reopen_pending_only_with_dirty() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        store.upsert_book(&sample_book("b1")).unwrap();
+        let mut prog = StoredProgress {
+            book_id: "b1".into(),
+            locator: "loc-2".into(),
+            chapter_index: 1,
+            page_index: 5,
+            total_pages: 20,
+            percent: 25,
+            updated_at: "2026-12-20T10:00:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: true,
+            reopen_pending: true,
+        };
+        store.save_progress(&prog).unwrap();
+        let stored = store.get_progress("b1").unwrap().unwrap();
+        assert!(stored.dirty && stored.reopen_pending);
+
+        let sent = store.dirty_progress_versions().unwrap();
+        assert!(sent[0].row.reopen_pending);
+        store.mark_progress_synced("b1").unwrap();
+        let stored = store.get_progress("b1").unwrap().unwrap();
+        assert!(!stored.dirty);
+        assert!(!stored.reopen_pending);
+
+        prog.updated_at = "2026-12-20T11:00:00Z".into();
+        store.save_progress(&prog).unwrap();
+        let sent = store.dirty_progress_versions().unwrap();
+        assert!(sent[0].row.reopen_pending);
+        store.apply_progress_sync(&sent, &[], "cursor").unwrap();
+        let stored = store.get_progress("b1").unwrap().unwrap();
+        assert!(!stored.dirty);
+        assert!(!stored.reopen_pending);
+    }
+
+    #[test]
+    fn reopen_book_progress_clears_finished_atomically_but_save_progress_does_not() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        let mut finished = sample_book("finished-book");
+        finished.reading_status = "finished".into();
+        store.upsert_book(&finished).unwrap();
+        store
+            .save_progress(&StoredProgress {
+                book_id: "finished-book".into(),
+                locator: "loc-end".into(),
+                chapter_index: 3,
+                page_index: 19,
+                total_pages: 20,
+                percent: 100,
+                updated_at: "2026-12-20T10:00:00Z".into(),
+                remote_locator: None,
+                remote_percent: None,
+                remote_updated_at: None,
+                dirty: false,
+                reopen_pending: false,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .get_book("finished-book")
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "finished"
+        );
+
+        // Ordinary reading saves never clear a finished status.
+        store
+            .save_progress(&StoredProgress {
+                book_id: "finished-book".into(),
+                locator: "loc-mid".into(),
+                chapter_index: 1,
+                page_index: 3,
+                total_pages: 20,
+                percent: 15,
+                updated_at: "2026-12-20T10:05:00Z".into(),
+                remote_locator: None,
+                remote_percent: None,
+                remote_updated_at: None,
+                dirty: true,
+                reopen_pending: false,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .get_book("finished-book")
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "finished"
+        );
+
+        // Read again clears finished and marks the reopen for sync.
+        let again = StoredProgress {
+            book_id: "finished-book".into(),
+            locator: "loc-again".into(),
+            chapter_index: 0,
+            page_index: 2,
+            total_pages: 20,
+            percent: 10,
+            updated_at: "2026-12-20T10:10:00Z".into(),
+            remote_locator: None,
+            remote_percent: None,
+            remote_updated_at: None,
+            dirty: false,
+            reopen_pending: false,
+        };
+        store.reopen_book_progress(&again).unwrap();
+        assert_eq!(
+            store
+                .get_book("finished-book")
+                .unwrap()
+                .unwrap()
+                .reading_status,
+            "reading"
+        );
+        let stored = store.get_progress("finished-book").unwrap().unwrap();
+        assert_eq!(stored.locator, "loc-again");
+        assert_eq!(stored.percent, 10);
+        assert!(stored.dirty);
+        assert!(stored.reopen_pending);
+    }
+
+    #[test]
+    fn lookup_resume_offer_is_local_kv_and_once_only() {
+        let store = RuelleStore::open_in_memory().unwrap();
+        store.upsert_book(&sample_book("b1")).unwrap();
+        let offer = LookupResumeOffer {
+            book_id: "b1".into(),
+            page_index: 12,
+            percent: 48,
+            locator: Some("loc-12".into()),
+        };
+        store.set_lookup_resume_offer(&offer).unwrap();
+        assert!(store.get_kv("lookup_resume_offer:b1").unwrap().is_some());
+        assert!(store.get_progress("b1").unwrap().is_none());
+        assert!(store.dirty_progress().unwrap().is_empty());
+        let taken = store.take_lookup_resume_offer("b1").unwrap().unwrap();
+        assert_eq!(taken, offer);
+        assert!(store.get_kv("lookup_resume_offer:b1").unwrap().is_none());
+        assert!(store.take_lookup_resume_offer("b1").unwrap().is_none());
+        store.set_lookup_resume_offer(&offer).unwrap();
+        store.clear_lookup_resume_offer("b1").unwrap();
+        assert!(store.get_kv("lookup_resume_offer:b1").unwrap().is_none());
     }
 }

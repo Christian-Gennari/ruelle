@@ -57,5 +57,6 @@ fn progress(page: usize, now: &str) -> StoredProgress {
         remote_percent: None,
         remote_updated_at: None,
         dirty: true,
+        reopen_pending: false,
     }
 }

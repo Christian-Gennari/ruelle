@@ -1009,6 +1009,8 @@ fn legacy_progress_and_highlight_open_at_the_same_words() {
                 remote_percent: None,
                 remote_updated_at: None,
                 dirty: false,
+
+                reopen_pending: false,
             })
             .unwrap();
         store

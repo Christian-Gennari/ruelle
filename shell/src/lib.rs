@@ -67,6 +67,15 @@ pub enum Action {
     ConfirmGoToPage,
     JumpBack,
     DismissJumpBack,
+    LookupGoBack,
+    LookupReadFromHere,
+    LookupReadAgain,
+    LookupConfirmReadAgain,
+    LookupCancelReadAgain,
+    PlaceMovedUndo,
+    DismissPlaceMovedUndo,
+    ResumeOfferContinue,
+    ResumeOfferDismiss,
     ToggleToc,
     TocPrevPage,
     TocNextPage,
@@ -942,6 +951,7 @@ impl Shell {
     /// Render a calm full-refresh sleep screen right before suspending Kobo
     /// hardware to RAM (or for visual preview in `ruelle-sim`).
     pub fn render_sleep_screen<D: Display>(&mut self, display: &mut D) {
+        self.state.leave_reader_for_sleep();
         let spec = display.spec();
         let m = Metrics::for_dpi(spec.dpi);
         let mut pixmap = match self.work_pixmap.take() {
@@ -1555,7 +1565,8 @@ impl Shell {
     }
 
     fn reader_has_modal(&self) -> bool {
-        self.state.reader_overlay_open
+        self.state.lookup.confirm_read_again
+            || self.state.reader_overlay_open
             || self.state.toc_open
             || self.state.typography_sheet_open
             || self.state.highlights_panel_open
@@ -1758,6 +1769,21 @@ impl Shell {
     pub fn apply_action<D: Display>(&mut self, action: Action, display: &mut D) {
         if !matches!(action, Action::ShowAccents(_)) {
             self.accent_key = None;
+        }
+        let leaves_book = matches!(
+            action,
+            Action::OpenLibrary
+                | Action::OpenPair
+                | Action::OpenTopics
+                | Action::OpenTopicDetail(_)
+                | Action::OpenNotes
+                | Action::OpenSync
+                | Action::OpenSettings
+                | Action::OpenWifi
+                | Action::OpenStorage
+        );
+        if leaves_book && self.state.screen.in_book() {
+            self.state.close_active_book();
         }
         match action {
             Action::ShowAccents(base) => {
@@ -2085,6 +2111,7 @@ impl Shell {
                 self.render(display, RefreshMode::Partial);
             }
             Action::CloseReaderModal => {
+                self.state.lookup.confirm_read_again = false;
                 self.state.reader_overlay_open = false;
                 self.state.toc_open = false;
                 self.state.typography_sheet_open = false;
@@ -2165,6 +2192,51 @@ impl Shell {
             Action::DismissJumpBack => {
                 self.state.dismiss_jump_back();
                 self.render(display, RefreshMode::Partial);
+            }
+            Action::LookupGoBack => {
+                if self.state.lookup_go_back() {
+                    self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::LookupReadFromHere => {
+                if self.state.lookup_read_from_here() {
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::LookupReadAgain => {
+                if self.state.lookup_request_read_again() {
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::LookupConfirmReadAgain => {
+                if self.state.lookup_confirm_read_again() {
+                    self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::LookupCancelReadAgain => {
+                if self.state.lookup_cancel_read_again() {
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::PlaceMovedUndo => {
+                if self.state.place_moved_undo() {
+                    self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::DismissPlaceMovedUndo => {
+                if self.state.dismiss_place_moved_undo() {
+                    self.render(display, RefreshMode::Partial);
+                }
+            }
+            Action::ResumeOfferContinue => {
+                if self.state.resume_offer_continue() {
+                    self.render(display, RefreshMode::Full);
+                }
+            }
+            Action::ResumeOfferDismiss => {
+                if self.state.resume_offer_dismiss() {
+                    self.render(display, RefreshMode::Partial);
+                }
             }
             Action::ToggleToc => {
                 self.state.toc_open = !self.state.toc_open;
@@ -5657,6 +5729,8 @@ mod tests {
                 remote_percent: None,
                 remote_updated_at: None,
                 dirty: false,
+
+                reopen_pending: false,
             })
             .expect("save finished progress");
         store
@@ -6288,6 +6362,8 @@ mod tests {
                 remote_percent: None,
                 remote_updated_at: None,
                 dirty: true,
+
+                reopen_pending: false,
             })
             .unwrap();
         store

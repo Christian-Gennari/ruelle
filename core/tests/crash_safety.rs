@@ -75,6 +75,8 @@ fn sigkill_crash_preserves_all_committed_highlights_notes_topics_and_progress() 
                 remote_percent: None,
                 remote_updated_at: None,
                 dirty: true,
+
+                reopen_pending: false,
             })
             .expect("commit progress");
 
