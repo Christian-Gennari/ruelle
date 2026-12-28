@@ -4077,3 +4077,55 @@ fn read_again_syncs_reopen_true_and_clears_reopen_pending_after_sync() {
         .unwrap();
     assert_eq!(again.progress_pushed, 0);
 }
+
+#[test]
+fn read_again_followed_by_page_turn_still_syncs_reopen_true() {
+    let mut initial = MockNostosState::new(vec![b'R'; 2048]);
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    seed_lookup_sync_book(&store, "finished");
+    drop(store);
+
+    let (mut app, idx, _saved_locator, _saved_prog) =
+        prepare_lookup_sync_app(&paths.db_path(), "finished", 5, true);
+    app.open_book(idx);
+    assert!(app.lookup.active && app.lookup.finished);
+    assert!(app.jump_to_page(10));
+    assert!(app.lookup_request_read_again());
+    assert!(app.lookup_confirm_read_again());
+    assert!(!app.lookup.active);
+
+    // Turning a page before the next sync must preserve reopen_pending = true.
+    app.next_page();
+    let expected = app.store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(expected.page_index, 11);
+    assert!(expected.dirty);
+    assert!(
+        expected.reopen_pending,
+        "ordinary page turn after Read again must preserve reopen_pending until sync"
+    );
+    drop(app);
+
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(summary.progress_pushed, 1);
+    {
+        let st = state.lock().unwrap();
+        let pushed = &st.progress["book-meditations"];
+        assert_eq!(pushed.reopen, Some(true));
+        assert_eq!(pushed.reading_status.as_deref(), Some("reading"));
+        assert_eq!(pushed.locator, expected.locator);
+    }
+    let local = store.get_progress("book-meditations").unwrap().unwrap();
+    assert!(!local.dirty);
+    assert!(!local.reopen_pending);
+}

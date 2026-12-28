@@ -460,3 +460,93 @@ fn lookup_state_strip_helpers() {
     let state = lookup_state(None, false);
     assert_eq!(state.lookup, LookupState::default());
 }
+
+#[test]
+fn read_from_here_at_end_then_undo_restores_reading_status_in_sqlite() {
+    let fonts = FontPack::load_default().expect("fonts");
+    let mut shell = Shell::new(lookup_state(Some(5), false), fonts);
+    let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+    shell.render(&mut display, RefreshMode::Full);
+    let saved = normalize_saved(&mut shell, false);
+    let saved_page = saved.page_index;
+    let book_id = shell.state.books[0].id.clone();
+
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    let last_page = shell.state.books[0].total_pages - 1;
+    assert!(shell.state.jump_to_page(last_page));
+    shell.render(&mut display, RefreshMode::Full);
+    assert!(shell.state.lookup.active);
+
+    // Committing "Read from here" at the last page marks the book finished in SQLite.
+    tap_action(&mut shell, &mut display, &Action::LookupReadFromHere);
+    assert!(!shell.state.lookup.active);
+    assert_eq!(shell.state.books[0].reading_status, "finished");
+    assert_eq!(
+        shell
+            .state
+            .store
+            .get_book(&book_id)
+            .unwrap()
+            .unwrap()
+            .reading_status,
+        "finished"
+    );
+    assert!(shell.state.lookup.place_moved_undo.is_some());
+
+    // Undo must restore both the saved page AND the persisted reading status.
+    tap_action(&mut shell, &mut display, &Action::PlaceMovedUndo);
+    assert_eq!(shell.state.books[0].current_page, saved_page);
+    assert_eq!(shell.state.books[0].reading_status, "reading");
+    assert_eq!(
+        shell
+            .state
+            .store
+            .get_book(&book_id)
+            .unwrap()
+            .unwrap()
+            .reading_status,
+        "reading"
+    );
+    assert_eq!(
+        shell
+            .state
+            .store
+            .get_progress(&book_id)
+            .unwrap()
+            .unwrap()
+            .page_index,
+        saved_page
+    );
+}
+
+#[test]
+fn finished_book_keeps_lookup_strip_and_zero_writes_across_sleep() {
+    let fonts = FontPack::load_default().expect("fonts");
+    let mut shell = Shell::new(lookup_state(Some(5), true), fonts);
+    let mut display = TestDisplay::new(DeviceProfile::ClaraBw);
+    shell.render(&mut display, RefreshMode::Full);
+    let saved = normalize_saved(&mut shell, true);
+    let saved_page = saved.page_index;
+    let book_id = shell.state.books[0].id.clone();
+
+    shell.apply_action(Action::OpenBook(0), &mut display);
+    assert!(shell.state.lookup.active && shell.state.lookup.finished);
+    assert!(shell.state.jump_to_page(saved_page + 4));
+    shell.render(&mut display, RefreshMode::Full);
+
+    // Sleep and wake while reading a finished book must keep lookup mode active.
+    shell.state.leave_reader_for_sleep();
+    shell.render(&mut display, RefreshMode::Full);
+    assert!(shell.state.lookup.active && shell.state.lookup.finished);
+    assert_eq!(shell.state.books[0].current_page, saved_page);
+    assert!(shell.hit_center(&Action::LookupReadAgain).is_some());
+
+    // Turning a page after wake must still write zero progress.
+    shell.apply_action(Action::NextPage, &mut display);
+    assert!(shell.state.lookup.active && shell.state.lookup.finished);
+    assert_eq!(
+        shell.state.store.get_progress(&book_id).unwrap().unwrap(),
+        saved
+    );
+    assert!(shell.state.store.dirty_progress().unwrap().is_empty());
+}

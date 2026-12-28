@@ -3006,7 +3006,7 @@ fn save_progress_tx(tx: &rusqlite::Transaction<'_>, progress: &StoredProgress) -
             remote_percent = COALESCE(excluded.remote_percent, progress.remote_percent),
             remote_updated_at = COALESCE(excluded.remote_updated_at, progress.remote_updated_at),
             dirty = excluded.dirty,
-            reopen_pending = excluded.reopen_pending,
+            reopen_pending = MAX(progress.reopen_pending, excluded.reopen_pending),
             revision = progress.revision + 1",
         params![
             progress.book_id,

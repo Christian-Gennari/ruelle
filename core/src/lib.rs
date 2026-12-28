@@ -2431,6 +2431,16 @@ impl AppState {
             }
             self.repaginate_book(i);
         }
+        if self.lookup.active {
+            if let (Some(saved), Some(book)) = (
+                self.lookup.saved_place.clone(),
+                self.books.get(self.active_book_index),
+            ) {
+                let mut probe = book.clone();
+                probe.place_at_saved_progress(Some(&saved));
+                self.lookup.saved_page = Some(probe.current_page);
+            }
+        }
     }
 
     pub fn pending_sync_count(&self) -> usize {
@@ -5541,9 +5551,26 @@ impl AppState {
     }
 
     /// Restore the saved place before sleep: lookup never moves it.
+    /// Finished books remain in finished lookup mode across sleep/wake so
+    /// turning pages after waking still requires an explicit "Read again".
     pub fn leave_reader_for_sleep(&mut self) {
         if self.lookup.active {
-            self.leave_lookup_restore(true);
+            if self.lookup.finished {
+                let idx = self.active_book_index;
+                let saved = self.lookup.saved_place.clone();
+                let page_hint = self.lookup.saved_page;
+                self.restore_to_saved_place(idx, saved.as_ref(), page_hint);
+                if let Some(book) = self.books.get_mut(idx) {
+                    book.jump_back_page = None;
+                }
+                self.jump_back_turns = 0;
+                self.lookup.confirm_read_again = false;
+                self.lookup.consecutive_turns = 0;
+                self.lookup.last_turn_direction = 0;
+                self.lookup.emphasize_read_from_here = false;
+            } else {
+                self.leave_lookup_restore(true);
+            }
         } else if self.lookup.place_moved_undo.is_some() {
             self.lookup.place_moved_undo = None;
         }
@@ -5655,6 +5682,9 @@ impl AppState {
                 restored.dirty = true;
                 restored.reopen_pending = false;
                 if self.store.save_progress(&restored).is_ok() {
+                    let _ = self
+                        .store
+                        .set_book_status_only(&undo.book_id, &undo.previous_status);
                     if let Some(book) = self.books.get_mut(idx) {
                         book.saved_progress = Some(restored);
                     }
@@ -8959,10 +8989,13 @@ mod tests {
             "finished"
         );
 
-        // Sleeping restores the saved page and the book stays finished.
+        // Sleeping restores the saved page while keeping finished lookup active across wake.
         state.leave_reader_for_sleep();
-        assert!(!state.lookup.active);
+        assert!(state.lookup.active && state.lookup.finished);
         assert_eq!(state.books[0].current_page, 5);
+        assert!(state.next_page());
+        assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
+        assert!(state.store.dirty_progress().unwrap().is_empty());
         assert_eq!(state.books[0].reading_status, "finished");
         assert_eq!(state.store.get_progress(&book_id).unwrap().unwrap(), saved);
         assert!(state.store.dirty_progress().unwrap().is_empty());
