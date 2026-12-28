@@ -198,6 +198,8 @@ impl MockNostosState {
                 percent: 58.0,
                 reading_status: Some("reading".into()),
                 updated_at: "2026-12-07T08:00:00Z".into(),
+
+                reopen: None,
             },
         );
 
@@ -815,6 +817,8 @@ fn end_to_end_nostos_sync_pairing_resume_topics_conflict_delete_progress_and_ipc
             remote_percent: None,
             remote_updated_at: None,
             dirty: true,
+
+            reopen_pending: false,
         })
         .unwrap();
 
@@ -1856,6 +1860,8 @@ fn automatic_downloads_use_one_preferred_edition_per_work_and_keep_existing_file
             remote_percent: None,
             remote_updated_at: None,
             dirty: false,
+
+            reopen_pending: false,
         })
         .unwrap();
     store
@@ -2004,6 +2010,8 @@ fn seed_offline_work(store: &RuelleStore, book_id: &str) -> String {
             remote_percent: None,
             remote_updated_at: None,
             dirty: true,
+
+            reopen_pending: false,
         })
         .unwrap();
     store
@@ -2531,6 +2539,8 @@ fn unknown_schema_fields_and_a_far_off_server_clock_do_not_lose_local_work() {
             percent: 58.0,
             reading_status: Some("reading".into()),
             updated_at: "2099-01-01T00:00:00Z".into(),
+
+            reopen: None,
         },
     );
     let state = Arc::new(Mutex::new(initial));
@@ -3136,6 +3146,8 @@ fn progress_edit_during_blocked_sync_stays_local_and_is_pushed_next() {
             remote_percent: None,
             remote_updated_at: None,
             dirty: true,
+
+            reopen_pending: false,
         })
         .unwrap();
     gate.release();
@@ -3286,6 +3298,8 @@ fn cursor_is_only_saved_with_all_rows_and_injected_failure_rolls_back() {
                         percent: 66.0,
                         reading_status: Some("reading".into()),
                         updated_at: "2026-12-20T00:00:00Z".into(),
+
+                        reopen: None,
                     },
                 );
                 "progress_cursor"
@@ -3652,6 +3666,8 @@ fn two_connection_stress_with_random_edits_and_failed_syncs_converges_exactly() 
                                 remote_percent: None,
                                 remote_updated_at: None,
                                 dirty: true,
+
+                                reopen_pending: false,
                             })
                             .unwrap();
                     }
@@ -3822,4 +3838,294 @@ fn two_connection_stress_with_random_edits_and_failed_syncs_converges_exactly() 
     let local_book = store.get_book("book-meditations").unwrap().unwrap();
     assert_eq!(local_book.reading_status, st.books[0].reading_status);
     let _ = final_summary;
+}
+
+fn seed_lookup_sync_book(store: &RuelleStore, status: &str) {
+    store
+        .upsert_book(&StoredBook {
+            id: "book-meditations".into(),
+            title: "Meditations".into(),
+            author: "Marcus Aurelius".into(),
+            format: "epub".into(),
+            file_path: None,
+            file_sha256: String::new(),
+            file_size: 0,
+            cover_sha256: None,
+            shelf_tags: vec!["kobo".into()],
+            reading_status: status.into(),
+            updated_at: "2026-12-18T10:00:00Z".into(),
+            deleted: false,
+            work_id: None,
+            has_file: true,
+        })
+        .unwrap();
+}
+
+fn prepare_lookup_sync_app(
+    db: &std::path::Path,
+    status: &str,
+    saved_page: usize,
+    finished: bool,
+) -> (ruelle_core::AppState, usize, String, StoredProgress) {
+    let mut app = ruelle_core::AppState::open(db, 1072, 1448).unwrap();
+    let idx = app
+        .books
+        .iter()
+        .position(|b| b.id == "book-meditations")
+        .expect("seeded book");
+    let paragraphs: Vec<String> = (0..90)
+        .map(|i| {
+            format!(
+                "Lookup sync paragraph {i}: a calm page turn never loses the reading place in this book."
+            )
+        })
+        .collect();
+    let doc = ruelle_core::reader::BookDocument::from_paragraphs(
+        "Meditations",
+        "Marcus Aurelius",
+        "Book IV",
+        paragraphs,
+    );
+    let typo = app.typography.clone();
+    {
+        let book = &mut app.books[idx];
+        book.document = Arc::new(doc);
+        book.pages = Arc::new(Vec::new());
+        book.loaded = true;
+        book.needs_download = false;
+        book.open_failed = false;
+        book.file_path = Some("/lookup-sync.epub".into());
+        book.repaginate(1072, 1448, &typo);
+    }
+    let total = app.books[idx].total_pages;
+    assert!(total >= 12);
+    let page = saved_page.min(total - 1);
+    let rendered = app.books[idx].pages[page].clone();
+    let percent = if finished {
+        100
+    } else {
+        ((page * 100) / (total - 1)).min(100) as u8
+    };
+    let prog = StoredProgress {
+        book_id: "book-meditations".into(),
+        locator: rendered.locator.clone(),
+        chapter_index: rendered.chapter_index,
+        page_index: page,
+        total_pages: total,
+        percent,
+        updated_at: "2026-12-18T12:00:00Z".into(),
+        remote_locator: None,
+        remote_percent: None,
+        remote_updated_at: None,
+        dirty: false,
+        reopen_pending: false,
+    };
+    app.store.save_progress(&prog).unwrap();
+    app.store
+        .set_book_status_only("book-meditations", status)
+        .unwrap();
+    {
+        let book = &mut app.books[idx];
+        book.current_page = page;
+        book.percent = percent;
+        book.chapter_title = rendered.chapter_title;
+        book.saved_progress = Some(prog.clone());
+        book.reading_status = status.into();
+    }
+    (app, idx, rendered.locator, prog)
+}
+
+#[test]
+fn offline_lookup_jumping_and_closing_sends_zero_progress_entries() {
+    let mut initial = MockNostosState::new(vec![b'L'; 2048]);
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    seed_lookup_sync_book(&store, "reading");
+    drop(store);
+
+    let (mut app, idx, saved_locator, saved_prog) =
+        prepare_lookup_sync_app(&paths.db_path(), "reading", 5, false);
+    app.open_book(idx);
+    assert!(!app.lookup.active, "direct library open is normal reading");
+    let page_after_open = app.books[idx].current_page;
+    let before = app.store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(before.page_index, saved_prog.page_index);
+    assert_eq!(before.locator, saved_prog.locator);
+    assert_eq!(before.percent, saved_prog.percent);
+    assert!(!before.dirty);
+    assert!(!before.reopen_pending);
+
+    // Offline lookup: jump, turn pages, then close the book from the library.
+    assert!(app.jump_to_page(page_after_open + 4));
+    assert!(app.lookup.active);
+    assert!(app.next_page());
+    assert!(app.prev_page());
+    assert_eq!(
+        app.store.get_progress("book-meditations").unwrap().unwrap(),
+        before
+    );
+    assert!(app.store.dirty_progress().unwrap().is_empty());
+    app.close_active_book();
+    assert!(!app.lookup.active);
+    assert_eq!(app.books[idx].current_page, page_after_open);
+    assert_eq!(
+        app.store.get_progress("book-meditations").unwrap().unwrap(),
+        before
+    );
+    assert!(app.store.dirty_progress().unwrap().is_empty());
+    drop(app);
+
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(
+        summary.progress_pushed, 0,
+        "offline lookup must push zero progress entries"
+    );
+    let pushed = state
+        .lock()
+        .unwrap()
+        .progress_pushes
+        .get("book-meditations")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(pushed, 0, "no /progress/sync entry for lookup-only book");
+    assert_eq!(
+        state.lock().unwrap().progress["book-meditations"].locator,
+        "epubcfi(/6/6!/4/12)",
+        "server position is untouched by offline lookup"
+    );
+    let local = store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(local.locator, saved_locator);
+    assert_eq!(local.page_index, saved_prog.page_index);
+    assert!(!local.dirty);
+    assert!(!local.reopen_pending);
+}
+
+#[test]
+fn read_again_syncs_reopen_true_and_clears_reopen_pending_after_sync() {
+    let mut initial = MockNostosState::new(vec![b'R'; 2048]);
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    seed_lookup_sync_book(&store, "finished");
+    drop(store);
+
+    let (mut app, idx, _saved_locator, saved_prog) =
+        prepare_lookup_sync_app(&paths.db_path(), "finished", 5, true);
+    app.open_book(idx);
+    assert!(app.lookup.active && app.lookup.finished);
+    assert!(app.jump_to_page(10));
+    assert!(app.lookup_request_read_again());
+    assert!(app.lookup_confirm_read_again());
+    assert!(!app.lookup.active);
+    let expected = app.store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(expected.page_index, 10);
+    assert_ne!(expected.locator, saved_prog.locator);
+    assert!(expected.dirty);
+    assert!(expected.reopen_pending);
+    assert_eq!(
+        app.store
+            .get_book("book-meditations")
+            .unwrap()
+            .unwrap()
+            .reading_status,
+        "reading"
+    );
+    assert_eq!(app.books[idx].reading_status, "reading");
+    drop(app);
+
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(summary.progress_pushed, 1);
+    {
+        let st = state.lock().unwrap();
+        let pushed = &st.progress["book-meditations"];
+        assert_eq!(pushed.reopen, Some(true));
+        assert_eq!(pushed.reading_status.as_deref(), Some("reading"));
+        assert_eq!(pushed.locator, expected.locator);
+        assert!((pushed.percent - expected.percent as f32).abs() < 0.01);
+    }
+    let local = store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(local.locator, expected.locator);
+    assert_eq!(local.page_index, expected.page_index);
+    assert!(!local.dirty);
+    assert!(
+        !local.reopen_pending,
+        "sync clears reopen_pending with dirty"
+    );
+
+    // A following sync has nothing more to push for this book.
+    let again = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(again.progress_pushed, 0);
+}
+
+#[test]
+fn read_again_followed_by_page_turn_still_syncs_reopen_true() {
+    let mut initial = MockNostosState::new(vec![b'R'; 2048]);
+    initial.truncate_first_download = false;
+    let state = Arc::new(Mutex::new(initial));
+    let server_url = spawn_mock_nostos(Arc::clone(&state));
+    let dir = tempdir().unwrap();
+    let paths = env_paths(&dir);
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let client = fast_client(&paths);
+    let mut radio = CountingRadio::default();
+    pair_fast(&client, &mut radio, &store, &server_url);
+    seed_lookup_sync_book(&store, "finished");
+    drop(store);
+
+    let (mut app, idx, _saved_locator, _saved_prog) =
+        prepare_lookup_sync_app(&paths.db_path(), "finished", 5, true);
+    app.open_book(idx);
+    assert!(app.lookup.active && app.lookup.finished);
+    assert!(app.jump_to_page(10));
+    assert!(app.lookup_request_read_again());
+    assert!(app.lookup_confirm_read_again());
+    assert!(!app.lookup.active);
+
+    // Turning a page before the next sync must preserve reopen_pending = true.
+    app.next_page();
+    let expected = app.store.get_progress("book-meditations").unwrap().unwrap();
+    assert_eq!(expected.page_index, 11);
+    assert!(expected.dirty);
+    assert!(
+        expected.reopen_pending,
+        "ordinary page turn after Read again must preserve reopen_pending until sync"
+    );
+    drop(app);
+
+    let store = RuelleStore::open(paths.db_path()).unwrap();
+    let summary = client
+        .sync_all(&mut radio, &store, SyncReason::BookClosed)
+        .unwrap();
+    assert_eq!(summary.progress_pushed, 1);
+    {
+        let st = state.lock().unwrap();
+        let pushed = &st.progress["book-meditations"];
+        assert_eq!(pushed.reopen, Some(true));
+        assert_eq!(pushed.reading_status.as_deref(), Some("reading"));
+        assert_eq!(pushed.locator, expected.locator);
+    }
+    let local = store.get_progress("book-meditations").unwrap().unwrap();
+    assert!(!local.dirty);
+    assert!(!local.reopen_pending);
 }

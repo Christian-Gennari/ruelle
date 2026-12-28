@@ -830,6 +830,7 @@ impl SyncClient {
                 locator: p.locator.clone(),
                 percent,
                 reading_status: Some(status.to_string()),
+                reopen: if p.reopen_pending { Some(true) } else { None },
                 updated_at: p.updated_at.clone(),
             });
         }

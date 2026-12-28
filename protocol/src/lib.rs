@@ -382,6 +382,10 @@ pub struct ProgressEntryDto {
     pub percent: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading_status: Option<String>,
+    /// `Some(true)` clears the book's finished state atomically on Nostos
+    /// ("Read again"). `None` preserves it on finished books.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen: Option<bool>,
     pub updated_at: String,
 }
 

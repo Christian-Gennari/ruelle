@@ -462,6 +462,8 @@ fn build_state(scenario: Scenario, dir: &Path, width: u32, height: u32) -> AppSt
                         remote_percent: None,
                         remote_updated_at: None,
                         dirty: true,
+
+                        reopen_pending: false,
                     })
                     .unwrap();
                 store
@@ -1080,8 +1082,36 @@ fn check_reopened(shell: &Shell, fresh: &RuelleStore) -> Result<(), String> {
         }
         let saved_progress = progress.get(&lb.id);
         // Reopened position must match the reading place or progress saved by
-        // the live state.
-        if idx == live.active_book_index
+        // the live state. During a lookup session the live page may be far
+        // from the saved place, but SQLite must still hold the saved place.
+        if idx == live.active_book_index && live.lookup.active {
+            match (&live.lookup.saved_place, saved_progress) {
+                (Some(expected), Some(fresh_p)) => {
+                    if fresh_p.locator != expected.locator
+                        || fresh_p.page_index != expected.page_index
+                        || fresh_p.percent != expected.percent
+                    {
+                        return Err(format!(
+                            "book {} lookup changed saved progress: expected {:?} reopened {:?}",
+                            lb.id, expected, fresh_p
+                        ));
+                    }
+                }
+                (Some(expected), None) => {
+                    return Err(format!(
+                        "book {} lookup lost saved progress {:?}",
+                        lb.id, expected
+                    ));
+                }
+                (None, Some(fresh_p)) => {
+                    return Err(format!(
+                        "book {} unstarted lookup wrote progress {:?}",
+                        lb.id, fresh_p
+                    ));
+                }
+                (None, None) => {}
+            }
+        } else if idx == live.active_book_index
             && lb.loaded
             && !lb.needs_download
             && lb.file_path.is_some()
@@ -1896,7 +1926,7 @@ fn poll_pdf_text(shell: &mut Shell, display: &mut TestDisplay, idx: usize) {
 }
 
 #[test]
-fn jumping_to_a_highlight_saves_reading_position() {
+fn jumping_to_a_highlight_preserves_the_saved_reading_position() {
     let dir = tempfile::tempdir().unwrap();
     let fonts = FontPack::load_default().unwrap();
     let profile = DeviceProfile::ClaraBw;
@@ -1928,10 +1958,24 @@ fn jumping_to_a_highlight_saves_reading_position() {
     shell.apply_action(Action::OpenHighlight(hl_idx), &mut display);
     let live_page = shell.state.books[epub_idx].current_page;
     assert!(live_page > 0, "highlight jump must move to a later page");
+    assert!(
+        shell.state.lookup.active,
+        "highlight jump enters lookup mode"
+    );
+    assert!(
+        shell.state.lookup.saved_place.is_none(),
+        "this book had no saved place yet"
+    );
+    assert_eq!(
+        reopened_current_page(&db, "b-epub", profile, &fonts),
+        0,
+        "looking up a highlight must not move the saved reading place"
+    );
+    assert!(shell.state.lookup_read_from_here());
     assert_eq!(
         reopened_current_page(&db, "b-epub", profile, &fonts),
         live_page,
-        "jumping to a highlight must persist the new reading position"
+        "Read from here commits the lookup page as the saved place"
     );
 }
 

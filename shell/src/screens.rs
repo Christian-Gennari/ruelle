@@ -2243,8 +2243,25 @@ impl Shell {
             || (book.is_pdf() && book.pdf.is_some() && !book.pdf_text_ready())
         {
             self.draw_pdf_page(pixmap, m, &book);
+            let lookup_visible = !self.state.annotation_sheet_open
+                && !definition_open
+                && !self.state.reader_overlay_open
+                && !self.word_select_mode
+                && !self.state.lookup.confirm_read_again
+                && self.state.lookup.has_strip();
+            if lookup_visible {
+                let include_back = self.state.lookup.active
+                    && !self.state.lookup.finished
+                    && self.state.lookup.place_moved_undo.is_none()
+                    && self.state.lookup.resume_offer.is_none()
+                    && book.jump_back_page.is_some();
+                self.draw_lookup_strip(pixmap, m, w, margin, &book, &[], include_back);
+            }
             if self.state.reader_overlay_open {
                 self.draw_reader_overlay(pixmap, m, &book, is_color, &[]);
+            }
+            if self.state.lookup.confirm_read_again {
+                self.draw_lookup_confirm_overlay(pixmap, m, w, h);
             }
             return;
         }
@@ -2593,7 +2610,16 @@ impl Shell {
             && !self.state.reader_overlay_open
             && !self.word_select_mode;
         if strips_visible {
-            if let Some(back_page) = book.jump_back_page {
+            if self.state.lookup.confirm_read_again {
+                // The confirmation overlay covers the page; no footer strip.
+            } else if self.state.lookup.has_strip() {
+                let include_back = self.state.lookup.active
+                    && !self.state.lookup.finished
+                    && self.state.lookup.place_moved_undo.is_none()
+                    && self.state.lookup.resume_offer.is_none()
+                    && book.jump_back_page.is_some();
+                self.draw_lookup_strip(pixmap, m, w, margin, &book, &line_bands, include_back);
+            } else if let Some(back_page) = book.jump_back_page {
                 self.draw_jump_back_strip(pixmap, m, w, margin, back_page, &line_bands);
             } else if let Some(remote_pct) = remote_banner_pct {
                 self.draw_remote_progress_strip(pixmap, m, w, margin, remote_pct, &line_bands);
@@ -2620,6 +2646,309 @@ impl Shell {
                 self.draw_annotation_sheet(pixmap, m, &book.id, &hl, sheet_h, is_color);
             }
         }
+        if self.state.lookup.confirm_read_again {
+            self.draw_lookup_confirm_overlay(pixmap, m, w, h);
+        }
+    }
+
+    /// Persistent calm lookup strip in the bottom notice band, plus optional
+    /// jump-back controls in the same band so old and new navigation coexist
+    /// without covering book text or shifting pagination.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lookup_strip(
+        &mut self,
+        pixmap: &mut Pixmap,
+        m: Metrics,
+        w: f32,
+        margin: f32,
+        book: &ruelle_core::Book,
+        line_bands: &[(f32, f32)],
+        include_back: bool,
+    ) {
+        let h = pixmap.height() as f32;
+        let (strip_top, strip_h) = reader_banner_strip(m, h);
+        erase_lines_overlapping(pixmap, line_bands, strip_top, h, 0.0, w);
+        fill_rect(pixmap, 0.0, strip_top, w, strip_h, ink::paper());
+        self.register_hit(0.0, strip_top, w, strip_h, Action::Noop);
+        draw_hline(
+            pixmap,
+            margin,
+            strip_top,
+            w - margin,
+            ink::wash(),
+            m.px(2.0),
+        );
+
+        let sans_bold = self.fonts.sans_bold.clone();
+        let serif_italic = self.fonts.serif_italic.clone();
+        let ls = m.sp(24.0);
+        let ts = m.sp(29.0);
+        let mid = strip_top + strip_h / 2.0;
+        let base = mid + ls * 0.34;
+        let min_w = m.px(TAP_H);
+
+        let mut label = String::new();
+        let mut actions: Vec<(String, Action, bool, bool)> = Vec::new();
+        let lookup = &self.state.lookup;
+        if lookup.place_moved_undo.is_some() {
+            label.push_str("Place moved");
+            actions.push(("Undo".into(), Action::PlaceMovedUndo, false, false));
+        } else if let Some(offer) = &lookup.resume_offer {
+            label = format!("Continue from p. {}?", offer.page_index.saturating_add(1));
+            actions.push(("Continue".into(), Action::ResumeOfferContinue, false, false));
+            actions.push(("Dismiss".into(), Action::ResumeOfferDismiss, false, true));
+        } else if lookup.active {
+            if lookup.finished {
+                label.push_str("Finished");
+                actions.push(("Read again".into(), Action::LookupReadAgain, false, false));
+            } else if let Some(saved) = &lookup.saved_place {
+                label = format!("Your place: {}%", saved.percent.min(100));
+                actions.push(("Go back".into(), Action::LookupGoBack, false, false));
+                actions.push((
+                    "Read from here".into(),
+                    Action::LookupReadFromHere,
+                    lookup.emphasize_read_from_here,
+                    false,
+                ));
+            } else {
+                label.push_str("Not started");
+                actions.push((
+                    "Read from here".into(),
+                    Action::LookupReadFromHere,
+                    lookup.emphasize_read_from_here,
+                    false,
+                ));
+            }
+        }
+
+        let gap = m.px(8.0);
+        let widths: Vec<f32> = actions
+            .iter()
+            .map(|(text, _, _, _)| (measure_text(&sans_bold, text, ls) + m.px(30.0)).max(min_w))
+            .collect();
+        let actions_total: f32 =
+            widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+        let buttons_left = (w - margin - actions_total).max(margin + m.px(40.0));
+        let mut positions: Vec<(f32, f32)> = vec![(0.0, 0.0); actions.len()];
+        let mut cx = w - margin;
+        for i in (0..actions.len()).rev() {
+            let bw = widths[i];
+            let bx = (cx - bw).max(buttons_left);
+            positions[i] = (bx, bw);
+            cx = bx - gap;
+        }
+
+        // Optional jump-back chip stays in the same bottom band, on the left.
+        let mut label_x = margin + m.px(8.0);
+        if include_back {
+            if let Some(back_page) = book.jump_back_page {
+                let back_label = format!("Back to p. {}", back_page + 1);
+                let close_w = min_w;
+                let avail = (buttons_left - m.px(16.0) - label_x).max(min_w);
+                let want_back = (measure_text(&sans_bold, &back_label, ls) + m.px(48.0)).max(min_w);
+                let back_w = want_back.min((avail - close_w - m.px(10.0)).max(min_w));
+                draw_chevron(
+                    pixmap,
+                    margin + m.px(26.0),
+                    mid,
+                    m.px(18.0),
+                    true,
+                    ink::ink(),
+                    m.px(3.0),
+                );
+                let fitted = truncate_to_width(
+                    &sans_bold,
+                    &back_label,
+                    ls,
+                    (back_w - m.px(44.0)).max(m.px(20.0)),
+                );
+                draw_text(
+                    pixmap,
+                    &sans_bold,
+                    &fitted,
+                    ls,
+                    margin + m.px(46.0),
+                    base,
+                    ink::ink(),
+                );
+                self.register_hit(margin, strip_top, back_w, strip_h, Action::JumpBack);
+                let close_x = margin + back_w + m.px(4.0);
+                if close_x + close_w < buttons_left - m.px(8.0) {
+                    draw_text_centered(
+                        pixmap,
+                        &sans_bold,
+                        "×",
+                        m.sp(30.0),
+                        close_x + close_w / 2.0,
+                        mid + m.sp(30.0) * 0.30,
+                        ink::muted(),
+                    );
+                    fill_rect(
+                        pixmap,
+                        close_x - m.px(2.0),
+                        strip_top + m.px(26.0),
+                        m.px(2.0),
+                        strip_h - m.px(52.0),
+                        ink::wash(),
+                    );
+                    self.register_hit(
+                        close_x,
+                        strip_top,
+                        close_w,
+                        strip_h,
+                        Action::DismissJumpBack,
+                    );
+                    label_x = close_x + close_w + m.px(14.0);
+                }
+            }
+        }
+
+        let label_max = (buttons_left - m.px(12.0) - label_x).max(0.0);
+        if !label.is_empty() && label_max > m.px(18.0) {
+            let fitted = truncate_to_width(&serif_italic, &label, ts, label_max);
+            draw_text(
+                pixmap,
+                &serif_italic,
+                &fitted,
+                ts,
+                label_x,
+                mid + ts * 0.32,
+                ink::ink(),
+            );
+            if self.state.lookup.place_moved_undo.is_some() {
+                self.register_hit(
+                    label_x,
+                    strip_top,
+                    label_max.max(min_w),
+                    strip_h,
+                    Action::DismissPlaceMovedUndo,
+                );
+            }
+        }
+
+        for (i, (text, action, emphasized, muted)) in actions.into_iter().enumerate() {
+            let (bx, bw) = positions[i];
+            if emphasized {
+                fill_rect(
+                    pixmap,
+                    bx,
+                    strip_top + m.px(14.0),
+                    bw,
+                    strip_h - m.px(28.0),
+                    ink::ink(),
+                );
+                draw_text_centered(
+                    pixmap,
+                    &sans_bold,
+                    &text,
+                    ls,
+                    bx + bw / 2.0,
+                    base,
+                    ink::paper(),
+                );
+            } else {
+                let color = if muted { ink::muted() } else { ink::ink() };
+                draw_text_centered(pixmap, &sans_bold, &text, ls, bx + bw / 2.0, base, color);
+            }
+            self.register_hit(bx, strip_top, bw, strip_h, action);
+        }
+    }
+
+    /// Clean, calm confirmation overlay for "Read again" on a finished book.
+    fn draw_lookup_confirm_overlay(&mut self, pixmap: &mut Pixmap, m: Metrics, w: f32, h: f32) {
+        fill_rect(pixmap, 0.0, 0.0, w, h, ink::paper());
+        self.register_hit(0.0, 0.0, w, h, Action::Noop);
+        let margin = m.margin(w);
+        let card_w = (w - margin * 2.0).min(m.px(760.0));
+        let x = (w - card_w) / 2.0;
+        let top = (h * 0.5 - m.px(230.0)).max(m.px(48.0));
+        draw_hline(pixmap, x, top, x + card_w, ink::ink(), m.px(4.0));
+        draw_hline(
+            pixmap,
+            x,
+            top + m.px(12.0),
+            x + card_w,
+            ink::ink(),
+            m.px(1.5),
+        );
+
+        let sans_bold = self.fonts.sans_bold.clone();
+        let serif_italic = self.fonts.serif_italic.clone();
+        let display = self.fonts.display.clone();
+        let title_s = m.sp(58.0);
+        let title = truncate_to_width(&display, "Read this book again?", title_s, card_w);
+        draw_text(
+            pixmap,
+            &display,
+            &title,
+            title_s,
+            x,
+            top + m.px(112.0),
+            ink::ink(),
+        );
+
+        let page = self
+            .state
+            .active_book()
+            .map(|b| b.current_page + 1)
+            .unwrap_or(1);
+        let body_s = m.sp(30.0);
+        let body = format!("Clear Finished and start again from p. {page}?");
+        let body = truncate_to_width(&serif_italic, &body, body_s, card_w);
+        draw_text(
+            pixmap,
+            &serif_italic,
+            &body,
+            body_s,
+            x,
+            top + m.px(196.0),
+            ink::muted(),
+        );
+
+        let btn_h = m.px(TAP_H);
+        let btn_y = top + m.px(360.0);
+        draw_hline(
+            pixmap,
+            x,
+            btn_y - m.px(20.0),
+            x + card_w,
+            ink::wash(),
+            m.px(2.0),
+        );
+        let ls = m.sp(24.0);
+        let base = btn_y + btn_h / 2.0 + ls * 0.34;
+        let cancel_w = (measure_text(&sans_bold, "Cancel", ls) + m.px(44.0)).max(m.px(TAP_H));
+        let again_text = "Read again";
+        let again_w = (measure_text(&sans_bold, again_text, ls) + m.px(44.0)).max(m.px(TAP_H));
+        let gap = m.px(24.0);
+        let total = cancel_w + gap + again_w;
+        let bx = x + card_w - total;
+        draw_text_centered(
+            pixmap,
+            &sans_bold,
+            "Cancel",
+            ls,
+            bx + cancel_w / 2.0,
+            base,
+            ink::muted(),
+        );
+        self.register_hit(bx, btn_y, cancel_w, btn_h, Action::LookupCancelReadAgain);
+        draw_text_centered(
+            pixmap,
+            &sans_bold,
+            again_text,
+            ls,
+            bx + cancel_w + gap + again_w / 2.0,
+            base,
+            ink::ink(),
+        );
+        self.register_hit(
+            bx + cancel_w + gap,
+            btn_y,
+            again_w,
+            btn_h,
+            Action::LookupConfirmReadAgain,
+        );
     }
 
     /// Nostos remote-progress row in the transient bottom notice strip:

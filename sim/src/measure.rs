@@ -590,6 +590,8 @@ fn generate_dataset(dir: &Path) -> Result<(), String> {
                     remote_percent: None,
                     remote_updated_at: None,
                     dirty: false,
+
+                    reopen_pending: false,
                 })
                 .map_err(|e| e.to_string())?;
         } else if i % 3 == 0 || i % 11 == 0 {
@@ -611,6 +613,8 @@ fn generate_dataset(dir: &Path) -> Result<(), String> {
                     remote_percent: None,
                     remote_updated_at: None,
                     dirty: false,
+
+                    reopen_pending: false,
                 })
                 .map_err(|e| e.to_string())?;
         }

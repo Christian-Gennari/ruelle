@@ -219,3 +219,50 @@ fn annotations_accept_audio_and_unknown_anchor_kinds() {
         SourceAnchorKind::Unknown
     );
 }
+
+#[test]
+fn progress_reopen_is_omitted_when_none_and_round_trips_when_true() {
+    use ruelle_protocol::ProgressEntryDto;
+
+    let preserved = ProgressEntryDto {
+        book_id: "book-1".into(),
+        locator: "epubcfi(/6/10!/4/4,/1:0)".into(),
+        percent: 56.0,
+        reading_status: Some("finished".into()),
+        reopen: None,
+        updated_at: "2026-12-28T10:00:00Z".into(),
+    };
+    let json = serde_json::to_string(&preserved).unwrap();
+    assert!(
+        !json.contains("\"reopen\""),
+        "None must be omitted from JSON: {json}"
+    );
+    let parsed: ProgressEntryDto = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.reopen, None);
+
+    let old_server_true = r#"{
+        "book_id": "book-1",
+        "locator": "epubcfi(/6/10!/4/4,/1:0)",
+        "percent": 12,
+        "reading_status": "reading",
+        "reopen": true,
+        "updated_at": "2026-12-28T10:05:00Z"
+    }"#;
+    let parsed: ProgressEntryDto = serde_json::from_str(old_server_true).unwrap();
+    assert_eq!(parsed.reopen, Some(true));
+    let round_trip = serde_json::to_string(&parsed).unwrap();
+    assert!(round_trip.contains("\"reopen\":true"), "{round_trip}");
+    let again: ProgressEntryDto = serde_json::from_str(&round_trip).unwrap();
+    assert_eq!(again, parsed);
+
+    let old_server_omitted = r#"{
+        "book_id": "book-1",
+        "locator": "epubcfi(/6/10!/4/4,/1:0)",
+        "percent": 56,
+        "reading_status": "finished",
+        "updated_at": "2026-12-07T10:05:00Z"
+    }"#;
+    let parsed: ProgressEntryDto = serde_json::from_str(old_server_omitted).unwrap();
+    assert_eq!(parsed.reopen, None);
+    assert_eq!(parsed.reading_status.as_deref(), Some("finished"));
+}

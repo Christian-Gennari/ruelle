@@ -941,6 +941,8 @@ fn old_saved_position_and_old_highlight_land_at_the_right_pdf_page() {
             remote_percent: None,
             remote_updated_at: None,
             dirty: true,
+
+            reopen_pending: false,
         })
         .unwrap();
     // Old PDF highlight: source anchor is the page number, no CFI range.
